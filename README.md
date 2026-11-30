@@ -1,6 +1,7 @@
 # Ethereon
 
 [![CI](https://github.com/MartinSchubert04/Ethereon/actions/workflows/desktop.yml/badge.svg?branch=main)](https://github.com/MartinSchubert04/Ethereon/actions/workflows/desktop.yml)
+[![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/MartinSchubert04/Ethereon/badges/coverage.json)](https://github.com/MartinSchubert04/Ethereon/actions/workflows/coverage.yml)
 [![Release](https://img.shields.io/github/v/release/MartinSchubert04/Ethereon)](https://github.com/MartinSchubert04/Ethereon/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/MartinSchubert04/Ethereon/total)](https://github.com/MartinSchubert04/Ethereon/releases)
 ![Windows](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows)

@@ -1,0 +1,61 @@
+name: Coverage
+
+# En cada push a main que toque Rust: corre los tests de Rust con cargo-llvm-cov (los mismos de
+# desktop.yml, en Windows como alla) y publica el porcentaje de lineas cubiertas en la rama
+# `badges`, que es de donde lo lee el badge del README (.github/scripts/coverage-badge.sh).
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/desktop/src-tauri/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/coverage.yml'
+      - '.github/scripts/coverage-badge.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  coverage:
+    name: Coverage de Rust
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          key: coverage
+
+      - run: npm ci
+
+      - name: Tests con coverage
+        run: cargo llvm-cov -p ethereon -p ethereon-core --json --summary-only --output-path coverage.json
+
+      - name: Publicar el badge
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PCT=$(node -p 'require("./coverage.json").data[0].totals.lines.percent')
+          echo "Lineas cubiertas: $PCT%" >> "$GITHUB_STEP_SUMMARY"
+          bash .github/scripts/coverage-badge.sh "$PCT"
