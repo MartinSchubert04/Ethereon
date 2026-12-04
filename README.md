@@ -60,7 +60,9 @@ credential. It sits in the tray and is lightweight with the window closed.
   host into a group where the agent doesn't ask, requires confirmation.
 - **Drag-and-drop groups:** hosts move from one group to another by dragging the card.
 - **Approvals:** approve, reject, edit the command or allow a pattern for the rest of the
-  session. Desktop notification.
+  session. On a request that only reads, **Allow reads for N min** lets the host's read-only
+  commands and downloads run without asking for that long (it remembers the last minutes);
+  commands that change something, sudo, uploads and console typing still ask. Desktop notification.
 - **Fingerprints:** the first connection asks to confirm the host's fingerprint; if it changes, it blocks and warns.
 - **Audit:** every request with device, host, command, result and output hash, in a
   signed chain that detects if someone edits it. Search and CSV export.

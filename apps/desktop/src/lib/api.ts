@@ -200,6 +200,8 @@ export interface Settings {
   keep_alive_minutes: number;
   /** 0 a 100; 0 = mudo. */
   sound_volume: number;
+  /** Los ultimos minutos elegidos en "Allow reads for" de una aprobacion. */
+  read_window_minutes: number;
 }
 
 /** El archivo de "Export settings" (ver export.rs). `app` y `ui` los arma y los lee la interfaz. */
@@ -245,6 +247,15 @@ export interface Approval {
   created: string;
   /** Un pedido de archivo: qué archivo, en qué dirección y de qué tamaño. */
   file?: FileRequest;
+  /** Solo lee (pasa las reglas de solo lectura del host sin sudo, o es una descarga): se
+   *  puede aprobar abriendo una ventana de solo lectura. */
+  read_only: boolean;
+}
+
+/** Un host donde lo que solo lee corre sin preguntar hasta `until` (RFC 3339). */
+export interface ReadWindow {
+  host: string;
+  until: string;
 }
 
 export interface FileRequest {
@@ -294,7 +305,8 @@ export type Decision =
   | { action: "approve" }
   | { action: "reject"; note?: string }
   | { action: "approve_pattern"; pattern: string }
-  | { action: "approve_edited"; command: string };
+  | { action: "approve_edited"; command: string }
+  | { action: "approve_read_only"; minutes: number };
 
 export interface ImportSummary {
   hosts: number;
@@ -380,6 +392,8 @@ export const api = {
   deviceDelete: (id: string) => invoke<void>("device_delete", { id }),
   approvals: () => invoke<Approval[]>("approvals_list"),
   resolve: (id: number, decision: Decision) => invoke<void>("approval_resolve", { id, decision }),
+  readWindows: () => invoke<ReadWindow[]>("read_windows_list"),
+  readWindowClose: (host: string) => invoke<void>("read_window_close", { host }),
   alerts: () => invoke<Alert[]>("alerts_list"),
   alertDismiss: (id: number) => invoke<void>("alert_dismiss", { id }),
   policyTest: (host: string, command: string) =>

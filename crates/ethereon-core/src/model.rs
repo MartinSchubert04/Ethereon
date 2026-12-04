@@ -50,6 +50,9 @@ pub struct Settings {
     /// Volumen de los sonidos (el de un pedido de aprobacion), de 0 a 100; 0 = mudo. Aca y
     /// no en la interfaz: si el agente pudiera silenciarlo, un pedido pasaria sin que lo oigas.
     pub sound_volume: u8,
+    /// Los ultimos minutos que se eligieron en "Allow reads for" de una aprobacion (dejar
+    /// pasar los comandos de solo lectura de un host por un rato). Se recuerda para la proxima.
+    pub read_window_minutes: u32,
 }
 
 impl Default for Settings {
@@ -61,6 +64,7 @@ impl Default for Settings {
             audit_output: false,
             keep_alive_minutes: 5,
             sound_volume: 70,
+            read_window_minutes: 15,
         }
     }
 }

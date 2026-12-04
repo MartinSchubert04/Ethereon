@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::State;
-use ethereon_core::broker::{Alert, ApprovalView, Decision, Revealed};
+use ethereon_core::broker::{Alert, ApprovalView, Decision, ReadWindow, Revealed};
 use ethereon_core::export::{self, Format};
 use ethereon_core::model::*;
 use ethereon_core::{audit::Entry, import, policy, Error};
@@ -566,6 +566,16 @@ pub fn approvals_list(s: State<AppState>) -> Vec<ApprovalView> {
 #[tauri::command]
 pub fn approval_resolve(s: State<AppState>, id: u64, decision: Decision) -> R<()> {
     s.broker.resolve(id, decision)
+}
+
+#[tauri::command]
+pub fn read_windows_list(s: State<AppState>) -> Vec<ReadWindow> {
+    s.broker.read_windows()
+}
+
+#[tauri::command]
+pub fn read_window_close(s: State<AppState>, host: String) {
+    s.broker.close_read_window(&host)
 }
 
 #[tauri::command]

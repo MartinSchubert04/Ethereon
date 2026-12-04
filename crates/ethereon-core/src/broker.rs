@@ -6,6 +6,12 @@
 //! `agent_upload` por SFTP (los chequeos propios de un archivo estan en `transfer.rs`).
 //! Todo lo demas (desbloquear, editar, exportar) lo llama solo la interfaz, que corre en
 //! el mismo proceso.
+//!
+//! Ventana de solo lectura: en un host con aprobacion, la persona puede aprobar un pedido
+//! que solo lee con "Allow reads for N min" (`Decision::ApproveReadOnly`). Durante esos
+//! minutos, lo que pasaria las reglas de solo lectura del host (sin sudo) y las descargas
+//! corren sin preguntar; lo que cambia algo, las subidas y lo que se escribe en una consola
+//! siguen esperando a la persona. Vive en memoria y se borra al bloquear.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -28,7 +34,8 @@ use crate::{diag, files, remote, vault, Error, Result};
 
 /// Como avisa el broker a quien lo aloja (la app de escritorio o el servidor).
 pub trait Notifier: Send + Sync {
-    /// Evento para la interfaz: "vault", "approvals", "alerts", "activity", "data", "connlog".
+    /// Evento para la interfaz: "vault", "approvals", "read_windows", "alerts", "activity",
+    /// "data", "connlog".
     fn event(&self, name: &str, payload: serde_json::Value);
     /// Notificacion del sistema (escritorio). Tocarla trae la app adelante mostrando `view`
     /// ("approvals") o lo que hubiera ("": los avisos se ven en cualquier vista). Sin tocarla
@@ -237,6 +244,9 @@ pub struct ApprovalView {
     /// tamano. En ese caso `command` es solo un resumen y no se puede editar.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<FileRequest>,
+    /// Solo lee: pasaria las reglas de solo lectura del host sin sudo, o es una descarga. Se
+    /// puede aprobar abriendo una ventana de solo lectura (`Decision::ApproveReadOnly`).
+    pub read_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,7 +258,21 @@ pub enum Decision {
     ApprovePattern { pattern: String },
     /// Aprobar con el comando cambiado.
     ApproveEdited { command: String },
+    /// Aprobar un pedido que solo lee y dejar pasar lo que solo lee en ese host por
+    /// `minutes` minutos (ver la cabecera). Quien espera lo recibe como un Approve.
+    ApproveReadOnly { minutes: u32 },
 }
+
+/// Una ventana de solo lectura abierta, para la interfaz.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReadWindow {
+    pub host: String,
+    /// Hasta cuando (RFC 3339).
+    pub until: String,
+}
+
+/// Lo mas larga que puede ser una ventana de solo lectura: un dia.
+pub const MAX_READ_WINDOW_MINUTES: u32 = 24 * 60;
 
 struct Pending {
     view: ApprovalView,
@@ -294,7 +318,9 @@ pub struct Broker {
     serial_pool: Mutex<HashMap<String, Arc<serial::Conn>>>,
     approvals: Mutex<HashMap<u64, Pending>>,
     session_patterns: Mutex<HashMap<String, Vec<String>>>,
-    rate: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// Ventanas de solo lectura por host: hasta cuando, y lo mismo para mostrar.
+    read_windows: Mutex<HashMap<String, (Instant, String)>>,
+    rate:Mutex<HashMap<String, VecDeque<Instant>>>,
     alerts: Mutex<Vec<Alert>>,
     last_ui: Mutex<Instant>,
     /// Hasta cuando se pueden ver secretos sin volver a pedir la contrasena maestra
@@ -370,7 +396,8 @@ impl Broker {
             serial_pool: Default::default(),
             approvals: Default::default(),
             session_patterns: Default::default(),
-            rate: Default::default(),
+            read_windows: Default::default(),
+            rate:Default::default(),
             alerts: Default::default(),
             last_ui: Mutex::new(Instant::now()),
             reveal_until: Mutex::new(None),
@@ -469,9 +496,11 @@ impl Broker {
             let _ = p.tx.send(Decision::Reject { note: Some("the vault was locked".into()) });
         }
         self.session_patterns.lock().unwrap().clear();
+        self.read_windows.lock().unwrap().clear();
         if was {
             self.notifier.event("vault", serde_json::json!({ "unlocked": false }));
             self.notifier.event("approvals", serde_json::json!([]));
+            self.notifier.event("read_windows", serde_json::json!([]));
         }
     }
 
@@ -607,7 +636,9 @@ impl Broker {
             for (_, p) in self.approvals.lock().unwrap().drain() {
                 let _ = p.tx.send(Decision::Reject { note: Some("agent access was turned off".into()) });
             }
+            self.read_windows.lock().unwrap().clear();
             self.notifier.event("approvals", serde_json::json!([]));
+            self.notifier.event("read_windows", serde_json::json!([]));
         }
         Ok(())
     }
@@ -678,6 +709,12 @@ impl Broker {
     pub fn evaluate(h: &Host, command: &str, pol: &Policy, deny: &[String], patterns: &[String]) -> Verdict {
         let base = if h.is_serial() { policy::default_allowlist_serial() } else { policy::default_allowlist() };
         policy::evaluate_with(command, pol, deny, patterns, &base)
+    }
+
+    /// El comando solo lee: pasaria las reglas del host en modo solo lectura (su lista o la
+    /// de por defecto), y no lleva sudo.
+    fn reads_only(h: &Host, command: &str, sudo: bool, pol: &Policy, deny: &[String]) -> bool {
+        !sudo && Self::evaluate(h, command, &Policy { mode: Mode::ReadOnly, ..pol.clone() }, deny, &[]) == Verdict::Allow
     }
 
     pub fn agent_list_hosts(&self, ctx: &AgentCtx) -> Result<Vec<AgentHostView>> {
@@ -811,6 +848,10 @@ impl Broker {
                 return Err(Error::Invalid(format!("rejected: {why}")));
             }
             Verdict::Allow => entry.decision = "allowed".into(),
+            Verdict::Ask(_) if self.read_window_open(host) && Self::reads_only(&h, &command, sudo, &pol, &deny) => {
+                entry.decision = "allowed".into();
+                entry.approved_by = "read-only window".into();
+            }
             Verdict::Ask(warnings) => {
                 let view = ApprovalView {
                     id: self.next_id(),
@@ -823,10 +864,15 @@ impl Broker {
                     warnings,
                     created: now(),
                     file: None,
+                    read_only: Self::reads_only(&h, &command, sudo, &pol, &deny),
                 };
                 let decision = self.wait_approval(view, &ctx.session, &settings).await;
+                let by = match &decision {
+                    Some(Decision::ApproveReadOnly { minutes }) => format!("ui ({minutes} min read-only window)"),
+                    _ => "ui".into(),
+                };
                 match decision {
-                    Some(Decision::Approve) => {}
+                    Some(Decision::Approve) | Some(Decision::ApproveReadOnly { .. }) => {}
                     Some(Decision::ApprovePattern { pattern }) => {
                         self.session_patterns.lock().unwrap().entry(ctx.session.clone()).or_default().push(pattern);
                     }
@@ -853,7 +899,7 @@ impl Broker {
                     }
                 }
                 entry.decision = "approved".into();
-                entry.approved_by = "ui".into();
+                entry.approved_by = by;
             }
         }
 
@@ -908,11 +954,77 @@ impl Broker {
 
     pub fn resolve(&self, id: u64, d: Decision) -> Result<()> {
         self.touch_ui();
-        let p = self.approvals.lock().unwrap().remove(&id).ok_or(Error::NotFound("that request is no longer waiting".into()))?;
+        if let Decision::ApproveReadOnly { minutes } = d {
+            return self.open_read_window(id, minutes);
+        }
+        let p =self.approvals.lock().unwrap().remove(&id).ok_or(Error::NotFound("that request is no longer waiting".into()))?;
         let _ = p.session;
         let _ = p.tx.send(d);
         self.emit_approvals();
         Ok(())
+    }
+
+    /// Aprueba el pedido `id` (tiene que ser de solo lectura) y abre una ventana de solo
+    /// lectura en su host por `minutes`. Tambien aprueba lo de solo lectura que ya esperaba en
+    /// ese host, y recuerda los minutos para la proxima.
+    fn open_read_window(&self, id: u64, minutes: u32) -> Result<()> {
+        let minutes = minutes.clamp(1, MAX_READ_WINDOW_MINUTES);
+        let host = {
+            let a = self.approvals.lock().unwrap();
+            let p = a.get(&id).ok_or(Error::NotFound("that request is no longer waiting".into()))?;
+            if !p.view.read_only {
+                return Err(Error::Invalid("this request changes something: it can only be approved on its own".into()));
+            }
+            p.view.host.clone()
+        };
+        if self.read(|d| d.settings.read_window_minutes)? != minutes {
+            self.write(|d| {
+                d.settings.read_window_minutes = minutes;
+                Ok(())
+            })?;
+        }
+        let until = chrono::Utc::now() + chrono::Duration::minutes(minutes as i64);
+        self.read_windows.lock().unwrap().insert(
+            host.clone(),
+            (Instant::now() + Duration::from_secs(minutes as u64 * 60), until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        );
+        let ready: Vec<Pending> = {
+            let mut a = self.approvals.lock().unwrap();
+            let ids: Vec<u64> = a.iter().filter(|(_, p)| p.view.host == host && p.view.read_only).map(|(k, _)| *k).collect();
+            ids.iter().filter_map(|k| a.remove(k)).collect()
+        };
+        for p in ready {
+            let _ = p.tx.send(Decision::ApproveReadOnly { minutes });
+        }
+        self.emit_approvals();
+        self.emit_read_windows();
+        Ok(())
+    }
+
+    fn read_window_open(&self, host: &str) -> bool {
+        self.read_windows.lock().unwrap().get(host).is_some_and(|(until, _)| Instant::now() < *until)
+    }
+
+    /// Las ventanas de solo lectura abiertas (las vencidas se borran aca).
+    pub fn read_windows(&self) -> Vec<ReadWindow> {
+        let mut w = self.read_windows.lock().unwrap();
+        let now = Instant::now();
+        w.retain(|_, (until, _)| now < *until);
+        let mut v: Vec<ReadWindow> = w.iter().map(|(host, (_, until))| ReadWindow { host: host.clone(), until: until.clone() }).collect();
+        v.sort_by(|a, b| a.host.cmp(&b.host));
+        v
+    }
+
+    /// Cierra la ventana de solo lectura de un host: lo proximo vuelve a preguntar.
+    pub fn close_read_window(&self, host: &str) {
+        self.touch_ui();
+        if self.read_windows.lock().unwrap().remove(host).is_some() {
+            self.emit_read_windows();
+        }
+    }
+
+    fn emit_read_windows(&self) {
+        self.notifier.event("read_windows", serde_json::to_value(self.read_windows()).unwrap());
     }
 
     /// Arma la cadena de saltos con credenciales y huellas.
@@ -1414,9 +1526,12 @@ impl Broker {
                     },
                     created: now(),
                     file: None,
+                    // Lo que se escribe en una consola va tal cual, sea cual sea el estado del
+                    // equipo (un Enter en un [confirm] confirma): siempre lo ve una persona.
+                    read_only: false,
                 };
                 match self.wait_approval(view, &ctx.session, settings).await {
-                    Some(Decision::Approve) => {}
+                    Some(Decision::Approve) | Some(Decision::ApproveReadOnly { .. }) => {}
                     Some(Decision::ApprovePattern { pattern }) => {
                         self.session_patterns.lock().unwrap().entry(ctx.session.clone()).or_default().push(pattern);
                     }
@@ -1650,6 +1765,7 @@ impl Broker {
             device: ctx.device_name.clone(),
             warnings,
             created: now(),
+            read_only: req.direction == Direction::Download,
             file: Some(req),
         };
         let (decision, msg) = match self.wait_approval(view, &ctx.session, settings).await {
@@ -1657,6 +1773,11 @@ impl Broker {
             Some(Decision::Approve) | Some(Decision::ApprovePattern { .. }) => {
                 entry.decision = "approved".into();
                 entry.approved_by = "ui".into();
+                return Ok(());
+            }
+            Some(Decision::ApproveReadOnly { minutes }) => {
+                entry.decision = "approved".into();
+                entry.approved_by = format!("ui ({minutes} min read-only window)");
                 return Ok(());
             }
             Some(Decision::ApproveEdited { .. }) => ("rejected", "a file request cannot be edited, so it was not approved".to_string()),
@@ -1710,7 +1831,10 @@ impl Broker {
         };
         let (content, masked) = self.masker()?.mask(text);
 
-        if pol.mode == Mode::Approval {
+        if pol.mode == Mode::Approval && self.read_window_open(&h.name) {
+            entry.decision = "allowed".into();
+            entry.approved_by = "read-only window".into();
+        } else if pol.mode == Mode::Approval {
             let req = FileRequest { direction: Direction::Download, path: path.into(), size: data.len() as u64, local: None, replaces: false };
             self.approve_file(ctx, &h, req, reason, vec![], &settings, entry).await?;
         } else {
@@ -2158,6 +2282,111 @@ mod tests {
         assert!(link.written().len() > 0);
         let e = b.agent_run(&ctx, "sw1", "show run", false, "x").await.unwrap_err();
         assert!(matches!(e, Error::Locked));
+    }
+
+    /// Ventana de solo lectura en un host con aprobacion: aprobar un pedido que solo lee con
+    /// "Allow reads for N min" deja pasar lo demas que solo lee sin preguntar (y aprueba lo
+    /// que ya esperaba), mientras lo que cambia algo sigue esperando; no se puede abrir desde
+    /// un pedido que cambia algo; recuerda los minutos; y se cierra a mano o al bloquear.
+    #[tokio::test]
+    async fn read_only_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Broker::new(dir.path().to_path_buf(), Arc::new(Quiet));
+        b.create("tester-pass-123").unwrap();
+        b.write(|d| {
+            d.hosts.push(Host {
+                name: "sw1".into(),
+                transport: Transport::Serial,
+                serial: SerialConfig { port: "COM99".into(), ..Default::default() },
+                policy: Some(Policy { mode: Mode::Approval, ..Default::default() }),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+        let link = FakeLink::new(&[
+            // Cada linea contesta una vez y gana la primera que coincide: los comandos antes
+            // que los Enter sueltos (que tambien terminan en \r).
+            ("show version\r", "show version\r\nIOS 15.2\r\nsw1#"),
+            ("show clock\r", "show clock\r\n12:00:00\r\nsw1#"),
+            ("show vlan\r", "show vlan\r\n1 default\r\nsw1#"),
+            ("show vlan\r", "show vlan\r\n1 default\r\nsw1#"),
+            ("reload\r", "reload\r\nsw1#"),
+            ("\r", "\r\nsw1#"),
+            ("\r", "\r\nsw1#"),
+            ("\r", "\r\nsw1#"),
+            ("\r", "\r\nsw1#"),
+            ("\r", "\r\nsw1#"),
+        ]);
+        b.add_serial_connection("sw1", serial::Conn::new(Box::new(link.clone())).unwrap());
+        let (_, token) = b.create_device("pc", None, vec![]).unwrap();
+        let ctx = b.authenticate(&token, "127.0.0.1", "s1").unwrap();
+        let wait_for = |n: usize| {
+            let b = b.clone();
+            async move {
+                for _ in 0..200 {
+                    if b.approvals().len() >= n {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                b.approvals()
+            }
+        };
+        let run = |cmd: &'static str| {
+            let (b, ctx) = (b.clone(), ctx.clone());
+            tokio::spawn(async move { b.agent_run(&ctx, "sw1", cmd, false, "check").await })
+        };
+
+        // Uno que cambia algo no abre la ventana.
+        let reload = run("reload");
+        let a = wait_for(1).await;
+        assert!(!a[0].read_only);
+        let e = b.resolve(a[0].id, Decision::ApproveReadOnly { minutes: 5 }).unwrap_err().to_string();
+        assert!(e.contains("changes something"), "{e}");
+        b.resolve(a[0].id, Decision::Reject { note: None }).unwrap();
+        assert!(reload.await.unwrap().is_err());
+
+        // Dos de solo lectura esperando: aprobar uno con la ventana aprueba los dos.
+        let ver = run("show version");
+        wait_for(1).await;
+        let clock = run("show clock");
+        let a = wait_for(2).await;
+        assert!(a.iter().all(|x| x.read_only), "{a:?}");
+        b.resolve(a[0].id, Decision::ApproveReadOnly { minutes: 7 }).unwrap();
+        assert!(ver.await.unwrap().unwrap().stdout.contains("IOS"));
+        assert!(clock.await.unwrap().unwrap().stdout.contains("12:00"));
+        assert_eq!(b.settings().unwrap().read_window_minutes, 7);
+        assert_eq!(b.read_windows().len(), 1);
+
+        // Con la ventana abierta: lo que solo lee pasa solo; lo que cambia algo espera.
+        let r = b.agent_run(&ctx, "sw1", "show vlan", false, "x").await.unwrap();
+        assert!(r.stdout.contains("default"));
+        let reload = run("reload");
+        let a = wait_for(1).await;
+        assert_eq!(a[0].command, "reload");
+        b.resolve(a[0].id, Decision::Reject { note: None }).unwrap();
+        assert!(reload.await.unwrap().is_err());
+        assert!(!link.written().contains("reload"));
+        let audit = b.audit().search("show vlan", 10);
+        assert_eq!((audit[0].decision.as_str(), audit[0].approved_by.as_str()), ("allowed", "read-only window"));
+        let first = b.audit().search("show version", 10);
+        assert_eq!(first[0].approved_by, "ui (7 min read-only window)");
+
+        // Cerrada a mano: vuelve a preguntar.
+        b.close_read_window("sw1");
+        assert!(b.read_windows().is_empty());
+        let vlan = run("show vlan");
+        let a = wait_for(1).await;
+        assert!(a[0].read_only);
+        b.resolve(a[0].id, Decision::ApproveReadOnly { minutes: 0 }).unwrap();
+        assert!(vlan.await.unwrap().is_ok());
+        // 0 minutos se lee como 1.
+        assert_eq!(b.settings().unwrap().read_window_minutes, 1);
+
+        // Al bloquear se borra.
+        b.lock().await;
+        assert!(b.read_windows.lock().unwrap().is_empty());
     }
 
     /// La consola en vivo: un switch que pide un login que el host no tiene (`run` no puede

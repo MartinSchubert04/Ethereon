@@ -354,6 +354,8 @@ pub fn run() {
             commands::device_delete,
             commands::approvals_list,
             commands::approval_resolve,
+            commands::read_windows_list,
+            commands::read_window_close,
             commands::alerts_list,
             commands::alert_dismiss,
             commands::policy_test,
