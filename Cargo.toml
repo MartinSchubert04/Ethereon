@@ -1,7 +1,9 @@
 # Workspace: el nucleo (broker sin interfaz) y la app de escritorio.
 [workspace]
 resolver = "2"
-members = ["crates/ethereon-core", "apps/desktop/src-tauri"]
+members = ["crates/ethereon-core", "apps/desktop/src-tauri", "apps/ether"]
+# Ether (terminal nativa) no entra en `cargo test` de la raiz: se compila con `-p ether`.
+default-members = ["crates/ethereon-core", "apps/desktop/src-tauri"]
 
 [profile.release]
 # Binario chico: es lo que queda corriendo de fondo.
@@ -20,4 +22,12 @@ opt-level = 3
 [profile.dev.package.aes-gcm]
 opt-level = 3
 [profile.dev.package.aes]
+opt-level = 3
+
+# Ether es la terminal: optimizada para velocidad, no para tamano (el resto del workspace va con "s").
+[profile.release.package.ether]
+opt-level = 3
+[profile.release.package.alacritty_terminal]
+opt-level = 3
+[profile.release.package.vte]
 opt-level = 3
