@@ -1,0 +1,103 @@
+# Ether
+
+A native Windows terminal for PowerShell, Git Bash, WSL and cmd. No WebView: a Win32 window, the shell
+in a ConPTY, `alacritty_terminal` for the emulation and a Direct3D 11 renderer of its own, built like
+[refterm](https://github.com/cmuratori/refterm). It looks like the user's PowerShell (the athanor config)
+and adds output highlighting, links, search, Sixel images and a performance panel.
+
+Status: **phase 1, a prototype to try out** (see "Phase 1 test" below and stage 7 in
+[docs/PLAN.md](../../docs/PLAN.md)).
+
+## Usage
+
+```
+ether                  PowerShell 7 (Windows PowerShell if pwsh is not installed)
+ether bash             Git Bash
+ether wsl              WSL, starting in ~
+ether cmd              Command Prompt
+ether powershell       Windows PowerShell 5.1
+ether -- prog args     any other program
+ether --cwd C:\dir     start in that folder (combines with any of the above)
+ether --hud            start with the performance panel on
+```
+
+The shell gets `TERM_PROGRAM=Ether` and `COLORTERM=truecolor`. The PowerShell profile and athanor's
+splash check for `Ether` to pick the athanor theme and show the engraving with Sixel.
+
+## Keys
+
+| Keys | Action |
+|---|---|
+| Ctrl C | Copy if there is a selection; otherwise it goes to the shell |
+| Ctrl Shift C | Copy |
+| Ctrl V, Ctrl Shift V, right click | Paste (right click copies if there is a selection, like Windows Terminal) |
+| Shift Enter | Alt Enter to the shell: PSReadLine adds a line without running (same as the user's Windows Terminal) |
+| Ctrl Shift F | Search. Enter: older match, Shift Enter: newer, Esc: close |
+| Ctrl Shift N | New window in the same folder (OSC 7 / OSC 9;9) |
+| Ctrl + / Ctrl - / Ctrl 0, Ctrl wheel | Font size |
+| Shift PgUp / PgDn, Ctrl Shift Up / Down / Home / End | Scroll the history |
+| Ctrl Shift H | Output highlighting on or off |
+| Ctrl Shift F12 | Performance panel (fps, ms per frame, MB/s in, glyphs, grid, cell size) |
+| Ctrl click | Open the link under the mouse (it is underlined on hover) |
+| Double / triple click | Select a word / a line; Shift click extends |
+
+## Style
+
+Read from `~/.config/athanor` (`theme`, `palette`, `palettes.json`), the files `theme` writes. With the
+athanor theme: the palette's colors, PxPlus IBM VGA 8x16 with Hack Nerd Font Mono for icons, no
+antialiasing, block cursor, 8 px padding, 164x46 cells. With illusi0n or without those files: Dark+ and
+Hack Nerd Font Mono. Ether checks those files every 250 ms and reloads like Windows Terminal does.
+
+## How it works
+
+| File | What it does |
+|---|---|
+| `main.rs` | Window, message loop, keyboard, mouse, selection, search, zoom, timers |
+| `pty.rs` | Shell resolution, ConPTY, reader / writer / exit threads |
+| `emu.rs` | `alacritty_terminal` plus what it does not do: Sixel (as private-use cells in the grid), OSC 7 / 9;9, DA1 |
+| `sixel.rs` | Sixel decoder |
+| `view.rs` | Grid -> GPU cells: colors, glyphs, selection, cursor, highlighting, search matches, panels |
+| `render.rs` | Direct3D 11 + DirectWrite: glyph atlas, one pixel shader for the whole window |
+| `highlight.rs` | Output highlighting rules (same as Ethereon's `highlight.ts`) |
+| `input.rs` | Keys and mouse -> VT sequences |
+| `config.rs` | The athanor style |
+
+Each distinct glyph is drawn once with Direct2D into an atlas texture. Each frame uploads the grid as an
+array of 16-byte cells and a single full-screen pixel shader paints everything, so a frame costs the same
+whatever is on screen (0.3 ms on the user's PC). The reader thread parses at full speed; the window draws
+at most once per monitor refresh while output streams (a high-resolution waitable timer), and a lone
+keystroke echo is drawn immediately.
+
+`build.rs` embeds the icon and manifest and copies Windows Terminal's ConPTY (`conpty.dll`,
+`OpenConsole.exe`, from `apps/desktop/src-tauri/conpty`) next to the exe: Windows' own ConPTY drops Sixel.
+
+## Debugging
+
+`ETHER_TRACE=file` saves everything the shell sends, byte for byte.
+
+## Numbers (December 2026, release, 164x46, `cmd /c type` of a 16.5 MB file from pwsh -NoProfile)
+
+| | Time | Memory (working set) |
+|---|---|---|
+| Ether | 10.2 s | 93 MB |
+| Windows Terminal 1.25 | 11.5 s | 129 MB |
+
+Both are capped by ConPTY (see the terminal-perf notes): the renderer is not the bottleneck for local
+shells. Ether draws at the monitor's refresh rate (180 fps here) at 0.3 ms per frame.
+
+## Phase 1 test
+
+What to try before deciding whether to continue:
+
+1. Open it from the Start menu (`Ether`) or Win+R `ether`, use it a day as the main PowerShell.
+2. Typing feel (latency) compared with Windows Terminal.
+3. The splash, the prompt, `theme umber` and back (Ether should reload by itself).
+4. Selection, copy/paste, right click, Ctrl click on a link, Ctrl Shift F search, zoom.
+5. `ether bash`, `ether wsl` with `vim` / `htop` (mouse, alternate screen, resizing).
+6. Anything that looks different from Windows Terminal.
+
+Known gaps (phase 2): tabs and splits, the agent's terminals from Ethereon (SSH hosts from the vault),
+IME composition window position, accessibility (UI Automation), underline color, the splash image breaks
+into stripes when narrowing the window (text reflow), shell-integration marks (OSC 133). Inherited from
+Windows Terminal's ConPTY (needed for Sixel): Python 3.12's REPL overwrites a line at the bottom row,
+the same as in Windows Terminal and Ethereon.
