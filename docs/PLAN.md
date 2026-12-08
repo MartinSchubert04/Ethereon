@@ -35,6 +35,25 @@ Ordered by how much they contribute versus how much they cost.
 | Serial console: have the terminal warn if the automatic login failed | 6 | On connect, `test_host` attempts the login and `enable` (`serial::ready`) and the console opens anyway even if there's no prompt (device off, booting); today the reason only ends up in "Show logs" |
 | Serial console: commands that ask for confirmation (`reload`, `write erase`) | 6 | They hit the timeout. If needed, a list of answers to prompts (`[confirm]` → Enter) configurable per host |
 
+### Parked: Ether, a native terminal
+
+The idea: a terminal of my own called Ether that opens like PowerShell does today, runs PowerShell and
+bash (Git Bash, WSL, cmd too), and is highly optimized like refterm (Casey Muratori's "How fast should an
+unoptimized terminal run?"). At minimum it looks like my current PowerShell (athanor: Srcery palette,
+PxPlus IBM VGA 8x16, oh-my-posh, the Sixel splash) and adds what good custom terminals have: output
+highlighting, links, search.
+
+Phase 1 is built and pushed on the `ether` branch (`apps/ether`, see its README): Win32 window, ConPTY,
+`alacritty_terminal`, a Direct3D 11 renderer with a glyph atlas and one pixel shader, the athanor style with
+live reload, Sixel, highlighting, Ctrl click links, search, zoom, a performance panel. 16.5 MB `type`:
+10.2 s vs 11.5 s in Windows Terminal, 93 vs 129 MB; 0.3 ms per frame. Not merged and not versioned.
+
+| Next | Notes |
+|---|---|
+| Phase 1 test | Use it as the main PowerShell for a day: typing feel, search, zoom, Ctrl Shift N, `theme`, `ether wsl` with vim / htop. Decide whether to continue |
+| Phase 2 | Tabs and splits, SSH hosts from the vault (through Ethereon, never a credential to Ether), OSC 133 prompt marks, default terminal (`ITerminalHandoff`), IME position, UI Automation |
+| Before merging | Rebase `ether` on `main`; its own version and release, separate from Ethereon's |
+
 ### Stage 3, how to approach it
 
 1. `apps/server`: a `main.rs` that creates a `Broker` with a `Notifier` that logs and sends push, and serves
