@@ -95,6 +95,10 @@ const defaults = () => ({
     /** Sugerencias en gris mientras se escribe en una shell local (como Warp o fish): del
      *  historial y, para rutas, de las carpetas. Se aceptan con el atajo "acceptSuggestion". */
     suggest: true,
+    /** Al abrirse la ventana principal sin pestañas (con el vault abierto), abre una con la
+     *  primera shell local (PowerShell 7 si esta). La ventana se crea al abrirla desde la
+     *  bandeja y se destruye al cerrarla, asi que pasa cada vez que se abre. */
+    shellOnStart: false,
   },
   files: {
     /** Donde arranca el panel de esta PC en SFTP: el Escritorio, la carpeta del usuario u otra. */

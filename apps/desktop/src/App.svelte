@@ -14,7 +14,8 @@
     X,
   } from "@lucide/svelte";
   import { api } from "./lib/api";
-  import { app, attempt, start, type View } from "./lib/state.svelte";
+  import { app, attempt, openLocal, start, type View } from "./lib/state.svelte";
+  import { prefs } from "./lib/prefs.svelte";
   import { dragApprovals } from "./lib/tiles.svelte";
   import { installShortcuts } from "./lib/shortcuts";
   import { confirmKey, prompt } from "./lib/hostkey.svelte";
@@ -45,14 +46,21 @@
   // Pestañas que vuelven de otras ventanas.
   initWindows();
 
-  // Al desbloquear (una vez): lo que habia abierto antes de actualizar.
+  // Al desbloquear (una vez): lo que habia abierto antes de actualizar y, si no quedo ninguna
+  // pestaña, la shell de "Open a local shell when the window opens".
   let restored = false;
   $effect(() => {
     if (app.status?.unlocked && !restored) {
       restored = true;
-      restoreSession();
+      restoreSession().then(shellOnStart);
     }
   });
+
+  async function shellOnStart() {
+    if (!prefs.term.shellOnStart || app.detached || app.terms.length) return;
+    const [first] = await api.localShells().catch(() => []);
+    if (first && !app.terms.length) openLocal(first.id);
+  }
 
   const nav: { id: View; label: string; icon: typeof Server }[] = [
     { id: "hosts", label: "Hosts", icon: Server },

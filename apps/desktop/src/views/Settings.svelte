@@ -579,6 +579,10 @@
     >
       <Switch checked={autostart} onchange={toggleAutostart}>Start with Windows, hidden in the tray</Switch>
       <div class="faint small">Closing the window keeps Ethereon in the tray. Quit from the tray menu.</div>
+      <Switch bind:checked={prefs.term.shellOnStart}>Open a local shell when the window opens</Switch>
+      <div class="faint small">
+        If the window opens with no tabs, it opens one with the first shell of New tab (PowerShell 7 if it's installed).
+      </div>
       <div class="hk">
         <div class="grow">
           <div>Show Ethereon from anywhere</div>

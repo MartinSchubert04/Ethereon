@@ -76,7 +76,8 @@ credential. It sits in the tray and is lightweight with the window closed.
 - **Terminal:** copy and paste like in Windows Terminal (Ctrl C with a selection, Ctrl V, right-click,
   copy on select), all configurable in Settings, as is the font size. Pasting an image into Claude
   Code attaches it, like in Warp (in local shells and over SSH). Gray suggestions while typing in a
-  local shell, from history and folders, like Warp (Tab accepts; can be turned off).
+  local shell, from history and folders, like Warp (Tab accepts; can be turned off). Optionally,
+  opening the window opens a PowerShell tab right away (Settings → Startup and updates).
 - **Like Termius:** top bar with tabs (Vault + one per terminal), "New tab" with a host
   search, and the window comes back with the same size and position.
 - **Shortcuts:** Ctrl T new tab, Ctrl W close (Ctrl Shift W inside a terminal), Ctrl Tab /
