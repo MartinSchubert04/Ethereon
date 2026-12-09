@@ -13,7 +13,12 @@
 //!
 //! Las reglas `path:` tambien valen para las rutas de las transferencias de archivos del
 //! agente (`path_blocked`, ver `transfer.rs`): `path:.ssh` prohibe bajar o subir algo ahi.
+//!
+//! En modo Inspect, lo que pasa lo decide `intent.rs` (lo que sabe de `oc`, `curl`,
+//! `redis-cli`...) y, para el resto, la lista base de aca (`default_allowlist`), o solo la
+//! lista propia del host si tiene una.
 
+use crate::intent;
 use crate::model::{Mode, Policy};
 use crate::shell::{self, Simple, Word};
 
@@ -55,6 +60,9 @@ pub fn default_denylist() -> Vec<String> {
     .collect()
 }
 
+/// La lista base del modo Inspect para un host SSH: los programas que solo miran. `oc`,
+/// `kubectl`, `curl`, `wget`, `redis-cli` y `php` no estan: los decide `intent.rs` por lo que
+/// hacen.
 pub fn default_allowlist() -> Vec<String> {
     [
         "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "zgrep", "rg", "wc", "uniq", "cut", "column",
@@ -72,19 +80,25 @@ pub fn default_allowlist() -> Vec<String> {
         "docker ps|logs|images|inspect|stats|version|info|top",
         "docker compose ps|logs|config|ls",
         "docker-compose ps|logs|config",
-        "kubectl get|describe|logs|top|version|api-resources|api-versions|explain|cluster-info|events|wait",
-        // OpenShift: oc es como kubectl; solo los verbos que no cambian nada.
-        "oc get|describe|logs|top|version|status|whoami|projects|api-resources|api-versions|explain|rsh|get-token|cluster-info|events|observe|image",
-        "oc project|config !set|set-cluster|set-context|set-credentials|unset|delete",
         "git !-c !-C !--exec-path !--output status|log|diff|show|branch|remote|ls-files|rev-parse|describe|blame|tag|cat-file",
         "nginx -t",
+        // Red: resolver nombres y probar si algo responde.
+        "getent", "dig", "nslookup", "host", "ping", "traceroute", "tracepath", "nc -z !-e !-c",
+        "openssl s_client|x509|version|ciphers !-out",
+        // Plugins de monitoreo (Nagios / NRPE): consultan y devuelven un estado.
+        "check_*",
+        "crictl ps|logs|inspect|inspecti|inspectp|images|pods|stats|info|version",
+        "helm list|ls|status|history|version|show",
+        "diff", "cmp", "tac", "nl", "zcat", "comm", "paste", "printenv", "sleep", "seq", ":", "[",
+        "sysctl !-w !--write !-p !--load !--system", "lsmod", "lspci", "lsusb", "getfacl", "namei", "tree",
+        "hostnamectl status", "timedatectl status|show",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect()
 }
 
-/// Lista base del modo solo lectura para una consola serial (equipos de red: IOS, NX-OS,
+/// Lista base del modo Inspect para una consola serial (equipos de red: IOS, NX-OS,
 /// Junos, Comware, FortiOS, EdgeOS, MikroTik...): lo que muestra sin cambiar nada, y los
 /// filtros que van despues del `|` (`show run | include ip`). Como la de shell, se
 /// reemplaza por la lista propia del host o del grupo si la tiene.
@@ -103,17 +117,14 @@ pub fn default_allowlist_serial() -> Vec<String> {
     .collect()
 }
 
-/// Envoltorios que no cambian lo que hace el comando de adentro.
-const SAFE_WRAPPERS: &[&str] = &["timeout", "nice", "ionice", "nohup", "time", "stdbuf", "xargs", "command", "watch", "unbuffer"];
-
-/// Con la lista base de shell en modo solo lectura (ver `evaluate_with`).
-pub fn evaluate(cmd: &str, policy: &Policy, global_deny: &[String], session_patterns: &[String]) -> Verdict {
-    evaluate_with(cmd, policy, global_deny, session_patterns, &default_allowlist())
+/// Con la lista base de shell en modo Inspect (ver `evaluate_with`).
+pub fn evaluate(cmd: &str, policy: &Policy, global_deny: &[String]) -> Verdict {
+    evaluate_with(cmd, policy, global_deny, &default_allowlist())
 }
 
-/// `default_allow` es la lista que vale en modo solo lectura cuando `policy.allow` esta
-/// vacia: la de shell para un host SSH, la de equipos de red para uno serial.
-pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], session_patterns: &[String], default_allow: &[String]) -> Verdict {
+/// `default_allow` es la lista que vale en modo Inspect cuando `policy.allow` esta vacia: la
+/// de shell para un host SSH, la de equipos de red para uno serial.
+pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], default_allow: &[String]) -> Verdict {
     if policy.mode == Mode::Off {
         return Verdict::Deny("the agent has no access to this host".into());
     }
@@ -149,30 +160,30 @@ pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], session
             Some(h) => Verdict::Deny(format!("{h}; write the command explicitly")),
             None => Verdict::Allow,
         },
-        Mode::Approval => {
-            if hidden.is_empty() && matches_session(cmd, session_patterns) {
-                Verdict::Allow
-            } else {
-                Verdict::Ask(hidden)
-            }
-        }
-        Mode::ReadOnly => {
+        Mode::Approval => Verdict::Ask(hidden),
+        Mode::Inspect => {
             if let Some(h) = hidden.first() {
                 return Verdict::Deny(format!("{h}; write the command explicitly"));
             }
-            let allow: Vec<Rule> = if policy.allow.is_empty() { default_allow } else { &policy.allow[..] }
-                .iter()
-                .map(|s| Rule::parse(s))
-                .collect();
+            // La lista propia del host reemplaza a la base y a lo que sabe `intent.rs`.
+            let own = !policy.allow.is_empty();
+            let allow: Vec<Rule> = if own { &policy.allow[..] } else { default_allow }.iter().map(|s| Rule::parse(s)).collect();
             for c in &cmds {
-                if let Some(r) = c.redirs.iter().find(|r| r.writes_file()) {
-                    return Verdict::Deny(format!("read-only host: writing to `{}` is not allowed", r.target.text));
+                if let Err(why) = intent::redirects_ok(c) {
+                    return Verdict::Deny(format!("inspect host: {why}"));
                 }
-                if c.argv.is_empty() || (c.wrapper && SAFE_WRAPPERS.contains(&c.program())) {
+                if c.argv.is_empty() || intent::wrapper_ok(c) {
                     continue;
                 }
+                if !own {
+                    match intent::special(c) {
+                        Some(Ok(())) => continue,
+                        Some(Err(why)) => return Verdict::Deny(format!("inspect host: {why}")),
+                        None => {}
+                    }
+                }
                 if !allow.iter().any(|r| r.matches(c)) {
-                    return Verdict::Deny(format!("read-only host: `{}` is not in the allowed list", show(c)));
+                    return Verdict::Deny(format!("inspect host: `{}` is not a command that only looks", show(c)));
                 }
             }
             Verdict::Allow
@@ -186,14 +197,6 @@ pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], session
 pub fn path_blocked<'a>(path: &str, rules: impl IntoIterator<Item = &'a String>) -> Option<&'a String> {
     let w = Word { text: path.to_string(), dynamic: false, glob: false, quoted: true, hide: None };
     rules.into_iter().find(|r| matches!(Rule::parse(r), Rule::Path(p) if path_hit(&p, &w)))
-}
-
-pub fn matches_session(cmd: &str, patterns: &[String]) -> bool {
-    let norm = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
-    patterns.iter().any(|p| {
-        let p = p.split_whitespace().collect::<Vec<_>>().join(" ");
-        glob(&p, &norm)
-    })
 }
 
 fn show(c: &Simple) -> String {
@@ -418,7 +421,7 @@ mod tests {
     }
 
     fn eval(cmd: &str, mode: Mode) -> Verdict {
-        evaluate(cmd, &pol(mode), &default_denylist(), &[])
+        evaluate(cmd, &pol(mode), &default_denylist())
     }
 
     fn denied(v: &Verdict) -> bool {
@@ -482,6 +485,10 @@ mod tests {
         assert_eq!(p.mode, Mode::Guarded);
         let p: Policy = serde_json::from_str(r#"{"mode":"unrestricted"}"#).unwrap();
         assert_eq!(p.mode, Mode::Free);
+        // Antes de la 3.0 el modo Inspect era "read_only".
+        let p: Policy = serde_json::from_str(r#"{"mode":"read_only"}"#).unwrap();
+        assert_eq!(p.mode, Mode::Inspect);
+        assert_eq!(serde_json::to_string(&p.mode).unwrap(), r#""inspect""#);
     }
 
     /// Informe de auditoria: un comando dentro de `${...}` no se analizaba.
@@ -500,7 +507,7 @@ mod tests {
         ];
         for cmd in cases {
             assert!(denied(&eval(cmd, Mode::Guarded)), "guarded should deny: {cmd}");
-            assert!(denied(&eval(cmd, Mode::ReadOnly)), "read-only should deny: {cmd}");
+            assert!(denied(&eval(cmd, Mode::Inspect)), "inspect should deny: {cmd}");
             // En Approval: rechazado (si lo de adentro esta prohibido) o pregunta con el motivo.
             let v = eval(cmd, Mode::Approval);
             assert!(denied(&v) || matches!(&v, Verdict::Ask(w) if !w.is_empty()), "approval should not pass silently: {cmd}");
@@ -509,11 +516,11 @@ mod tests {
         for cmd in ["echo ${HOME}", "echo ${x:-default}", "echo \"${PATH}\"", "ls ${dir:-/tmp}"] {
             assert_eq!(eval(cmd, Mode::Guarded), Verdict::Allow, "{cmd}");
         }
-        assert_eq!(eval("echo ${HOME}", Mode::ReadOnly), Verdict::Allow);
+        assert_eq!(eval("echo ${HOME}", Mode::Inspect), Verdict::Allow);
     }
 
     /// Auditoria de bypasses: lo que esconde un comando prohibido no tiene que pasar en
-    /// Guarded ni en solo lectura, y en Approval no puede pasar sin aviso.
+    /// Guarded ni en Inspect, y en Approval no puede pasar sin aviso.
     #[test]
     fn hidden_runners_cannot_bypass() {
         let runners = [
@@ -563,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_blocks_writes_via_read_tools() {
+    fn inspect_blocks_writes_via_read_tools() {
         let writes = [
             "sort -o /etc/passwd f",
             "sort --output=/etc/passwd f",
@@ -578,43 +585,41 @@ mod tests {
             "git log --output=/tmp/x",
         ];
         for cmd in writes {
-            assert!(denied(&eval(cmd, Mode::ReadOnly)), "read-only should deny: {cmd}");
+            assert!(denied(&eval(cmd, Mode::Inspect)), "inspect should deny: {cmd}");
         }
         for cmd in [
             "ls -la", "sort f", "date", "ip addr", "ip route", "git log", "journalctl -u nginx", "oc get pods",
             "oc status", "kubectl get pods", "oc describe pod x",
         ] {
-            assert_eq!(eval(cmd, Mode::ReadOnly), Verdict::Allow, "{cmd}");
+            assert_eq!(eval(cmd, Mode::Inspect), Verdict::Allow, "{cmd}");
         }
     }
 
     #[test]
-    fn read_only() {
-        assert_eq!(eval("df -h && free -m | grep Mem", Mode::ReadOnly), Verdict::Allow);
-        assert_eq!(eval("systemctl status nginx", Mode::ReadOnly), Verdict::Allow);
-        assert_eq!(eval("timeout 5 docker logs web", Mode::ReadOnly), Verdict::Allow);
-        assert!(denied(&eval("systemctl restart nginx", Mode::ReadOnly)));
-        assert!(denied(&eval("sed -i s/a/b/ f", Mode::ReadOnly)));
-        assert!(denied(&eval("find . -delete", Mode::ReadOnly)));
-        assert!(denied(&eval("ls > x.txt", Mode::ReadOnly)));
-        assert!(denied(&eval("ls; touch x", Mode::ReadOnly)));
-        assert_eq!(eval("ls 2>/dev/null", Mode::ReadOnly), Verdict::Allow);
+    fn inspect() {
+        assert_eq!(eval("df -h && free -m | grep Mem", Mode::Inspect), Verdict::Allow);
+        assert_eq!(eval("systemctl status nginx", Mode::Inspect), Verdict::Allow);
+        assert_eq!(eval("timeout 5 docker logs web", Mode::Inspect), Verdict::Allow);
+        assert!(denied(&eval("systemctl restart nginx", Mode::Inspect)));
+        assert!(denied(&eval("sed -i s/a/b/ f", Mode::Inspect)));
+        assert!(denied(&eval("find . -delete", Mode::Inspect)));
+        assert!(denied(&eval("ls > x.txt", Mode::Inspect)));
+        assert!(denied(&eval("ls; touch x", Mode::Inspect)));
+        assert_eq!(eval("ls 2>/dev/null", Mode::Inspect), Verdict::Allow);
     }
 
     #[test]
-    fn approval_and_session_patterns() {
+    fn approval_asks_and_still_forbids() {
         assert_eq!(eval("systemctl restart nginx", Mode::Approval), Verdict::Ask(vec![]));
-        let p = vec!["systemctl restart *".to_string()];
-        assert_eq!(evaluate("systemctl  restart nginx", &pol(Mode::Approval), &default_denylist(), &p), Verdict::Allow);
-        assert!(denied(&evaluate("rm -rf /", &pol(Mode::Approval), &default_denylist(), &["*".into()])));
+        assert!(denied(&eval("rm -rf /", Mode::Approval)));
     }
 
-    /// Una consola serial en solo lectura: los comandos de un switch que no cambian nada
+    /// Una consola serial en Inspect: los comandos de un switch que no cambian nada
     /// pasan, los que configuran o reinician no.
     #[test]
-    fn serial_read_only_list() {
+    fn serial_inspect_list() {
         let base = default_allowlist_serial();
-        let ok = |cmd: &str| evaluate_with(cmd, &pol(Mode::ReadOnly), &default_denylist(), &[], &base);
+        let ok = |cmd: &str| evaluate_with(cmd, &pol(Mode::Inspect), &default_denylist(), &base);
         for cmd in [
             "show running-config",
             "show ip interface brief | include up",
@@ -631,10 +636,10 @@ mod tests {
             assert!(denied(&ok(cmd)), "{cmd}");
         }
         // La lista propia del host manda, como en SSH.
-        let mut p = pol(Mode::ReadOnly);
+        let mut p = pol(Mode::Inspect);
         p.allow = vec!["show version".into()];
-        assert_eq!(evaluate_with("show version", &p, &default_denylist(), &[], &base), Verdict::Allow);
-        assert!(denied(&evaluate_with("show running-config", &p, &default_denylist(), &[], &base)));
+        assert_eq!(evaluate_with("show version", &p, &default_denylist(), &base), Verdict::Allow);
+        assert!(denied(&evaluate_with("show running-config", &p, &default_denylist(), &base)));
     }
 
     #[test]

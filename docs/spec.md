@@ -53,7 +53,8 @@ as an SSH client.
 
 ## 5. Rules per host or per group
 
-- Modes: read-only (allowlist), with approval, free.
+- Modes: inspect (commands that only look, judged by their intent and not only by name: `oc get`, `oc exec` with
+  read commands inside, `curl` GET, port tests...), with approval, free.
 - Always-on forbidden list: `rm -rf`, `shutdown`, `mkfs`, viewing the shell history, reading
   `~/.ssh` and `/etc/shadow`.
 - Commands are analyzed in full, including pipes, `;`, `$( )` and redirections.
@@ -62,7 +63,8 @@ as an SSH client.
 ## 6. Approvals
 
 - Queue with the command, the host and the reason the agent gives.
-- Approve, reject, approve this pattern for the session, or edit the command before approving it.
+- Approve, reject, or edit the command before approving it. On a request that only looks, allow what only looks on
+  that host for N minutes (remembering the last minutes); what changes something and uploads still ask.
 - Notification on the desktop or on the phone.
 
 ## 7. Output protection

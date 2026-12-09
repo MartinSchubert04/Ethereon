@@ -52,6 +52,7 @@ crates/ethereon-core/src/   broker without a UI
   vault.rs                encrypted file (AES-256-GCM + Argon2id)
   model.rs                what's inside the vault
   shell.rs, policy.rs     command parser and rules
+  intent.rs               Inspect mode: whether a command only looks, by what it does (oc, curl, exec...)
   mask.rs                 output masking
   audit.rs                log with chained HMAC
   ssh.rs                  connections, jumps, fingerprints, exec, PTY

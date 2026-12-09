@@ -36,7 +36,7 @@ credential. It sits in the tray and is lightweight with the window closed.
   the `--More--` prompts and returns the masked output. When there is no prompt to wait for (booting,
   ROMMON, a login the host doesn't have), the agent follows the **live console** with `console_read` /
   `console_send` (text and keys like Enter, Ctrl C or Break): you and the agent see the same screen.
-  The read-only rules ship with a base list for network gear (`show`, `display`, `get`...).
+  Inspect mode ships with a base list for network gear (`show`, `display`, `get`...).
 - **Files:** this PC and the server side by side; files are transferred by dragging (also from
   Explorer), with progress and cancellation. Each host picks its protocol: SFTP (default), SCP
   (servers and devices without SFTP), FTP or FTPS.
@@ -49,20 +49,26 @@ credential. It sits in the tray and is lightweight with the window closed.
 - **For Claude Code (MCP):** `list_hosts` and `run(host, command)`, and on serial hosts
   `console_read` / `console_send`. The agent sees names and descriptions, never IPs, port names or
   secrets. Output comes back with secrets covered by `***`. Typing into a live console follows the
-  host's mode: read-only only reads, approval asks for everything except a lone Enter, and forbidden
+  host's mode: inspect only reads, approval asks for everything except a lone Enter, and forbidden
   commands are refused in every mode.
   Optional per host or group (off by default): `download` and `upload` over SFTP, with the same
   rules; downloads come back as masked text and nothing containing a vault secret is uploaded.
 - **sudo without exposing the password:** Ethereon writes it to the process's standard input.
-- **Rules:** per host or group, in one of five modes: read-only, with approval, Guarded (everything
-  except what's forbidden), Free (total freedom) or no agent. The forbidden list is applied to each
+- **Rules:** per host or group, in one of five modes: Inspect, with approval, Guarded (everything
+  except what's forbidden), Free (total freedom) or no agent. **Inspect** lets through what only
+  looks, judged by what each command does and not just its name: reading files and logs, `oc` /
+  `kubectl` `get`, `describe`, `logs`, `top`, `adm top`, `rollout status`; `exec` into a pod or
+  container with commands that only look (also inside `sh -c`); `curl` GET (data only with `-G`,
+  files only to /dev/null); `redis-cli info`, `dbsize`, `slowlog len`; `php -i`; Nagios `check_*`;
+  a port test like `echo > /dev/tcp/host/port`; and all of that in pipes, `for` loops and
+  assignments. Never secrets (`oc get secret`) or tokens (`oc whoami -t`). The forbidden list is applied to each
   part of the command (pipes, `;`, `$( )`, backticks, `sh -c`, `sudo`...). Choosing Free, or dragging a
   host into a group where the agent doesn't ask, requires confirmation.
 - **Drag-and-drop groups:** hosts move from one group to another by dragging the card.
-- **Approvals:** approve, reject, edit the command or allow a pattern for the rest of the
-  session. On a request that only reads, **Allow reads for N min** lets the host's read-only
-  commands and downloads run without asking for that long (it remembers the last minutes);
-  commands that change something, sudo, uploads and console typing still ask. Desktop notification.
+- **Approvals:** approve, reject or edit the command. On a request that only looks, **Allow
+  inspect for N min** lets what Inspect mode would allow on that host, and downloads, run without
+  asking for that long (it remembers the last minutes); commands that change something, sudo,
+  uploads and console typing still ask. Desktop notification.
 - **Fingerprints:** the first connection asks to confirm the host's fingerprint; if it changes, it blocks and warns.
 - **Audit:** every request with device, host, command, result and output hash, in a
   signed chain that detects if someone edits it. Search and CSV export.

@@ -43,8 +43,10 @@ const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const INSTRUCTIONS: &str = "Ethereon runs commands on the user's hosts for you: SSH servers and devices on a serial \
 console cable (switches, routers, access points). You never get passwords, keys, IPs or port names: call list_hosts \
 to see what exists (with a description of each host), then run(host, command). \
-Output has secrets replaced by ***. Each host has a mode: read_only (only listed commands), approval (a person \
-approves each command: always give a clear `reason`), guarded (anything except forbidden commands like rm -rf or \
+Output has secrets replaced by ***. Each host has a mode: inspect (only commands that look without changing \
+anything: reading files and logs, oc/kubectl get, describe, logs and top, exec into a pod with such commands, curl \
+GET, redis-cli info...; never secrets or tokens), approval (a person approves each command: always give a clear \
+`reason`; the person may let commands that only look run without asking for a while), guarded (anything except forbidden commands like rm -rf or \
 reading ~/.ssh) or unrestricted (anything). \
 On a host with transport \"serial\" there is no shell and no exit code: send the device's own CLI commands one at a \
 time (for example `show version`), and you get the output up to the next prompt, plus that prompt (`Switch#`). \
@@ -55,7 +57,7 @@ cursor; console_read(host, cursor, wait_ms) returns only what came after it (cal
 console); console_send(host, text, keys) types into it, including special keys like enter, ctrl-c or break, and \
 returns what the device answered. The user sees the same console in Ethereon and may be typing too. \
 Hosts that list_hosts shows with \"files\": true also take download(host, path) and upload(host, path, content or \
-local_path) over SFTP, with the same mode and forbidden paths as run (read_only hosts: download only). download \
+local_path) over SFTP, with the same mode and forbidden paths as run (inspect hosts: download only). download \
 returns the text with secrets replaced by ***; binary files are refused. Never upload a file you edited from a \
 download that had masked secrets: the *** would replace the real ones. \
 If a command or transfer is rejected, do not try to get around the rule; tell the user.";
@@ -77,7 +79,7 @@ fn tools() -> Value {
         {
             "name": "list_hosts",
             "description": "List the hosts you can use: name, transport (ssh, or serial for a console cable), group, \
-                environment (prod/test/dev), tags, a description of what runs there, the rule mode (read_only, approval, \
+                environment (prod/test/dev), tags, a description of what runs there, the rule mode (inspect, approval, \
                 guarded, unrestricted) and whether sudo is available.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true }
@@ -105,7 +107,7 @@ fn tools() -> Value {
             "description": "Read the live console of a serial host (transport \"serial\"), as it shows on the screen, with \
                 secrets replaced by ***. Without a cursor you get the last part of the screen; with the cursor from a previous \
                 call you get only what came after it. wait_ms waits for new output (up to 60000) and returns once the console \
-                goes quiet. Works in every mode, also read_only. Keep the returned cursor for the next call.",
+                goes quiet. Works in every mode, also inspect. Keep the returned cursor for the next call.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -123,7 +125,7 @@ fn tools() -> Value {
             "description": format!("Type into the live console of a serial host and get what the device answers (it waits \
                 until the console goes quiet, or wait_ms). `text` is typed as is (a newline is Enter); `keys` are special keys \
                 sent after the text, in order: {}. A break is what PuTTY's Break sends (on many devices it stops the boot and \
-                enters ROMMON). Follows the host's rules: read_only hosts refuse it, approval hosts ask a person (except a lone \
+                enters ROMMON). Follows the host's rules: inspect hosts refuse it, approval hosts ask a person (except a lone \
                 Enter), forbidden commands are refused in every mode. Returns a cursor for console_read.", crate::serial::KEY_NAMES),
             "inputSchema": {
                 "type": "object",
@@ -159,7 +161,7 @@ fn tools() -> Value {
         {
             "name": "upload",
             "description": "Write a file on an SSH host over SFTP (only hosts that list_hosts shows with \"files\": true, and not \
-                read_only ones). Give the text in `content`, or a file on this PC in `local_path` (absolute path; folders with \
+                inspect ones). Give the text in `content`, or a file on this PC in `local_path` (absolute path; folders with \
                 credentials, keys, .env files and Ethereon's own data are refused). Nothing that contains a secret stored in \
                 Ethereon or a private key is uploaded. An existing file is only replaced with `overwrite: true`. On hosts in \
                 approval mode this waits until a person approves it.",

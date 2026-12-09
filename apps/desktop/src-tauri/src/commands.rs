@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::State;
-use ethereon_core::broker::{Alert, ApprovalView, Decision, ReadWindow, Revealed};
+use ethereon_core::broker::{Alert, ApprovalView, Decision, InspectWindow, Revealed};
 use ethereon_core::export::{self, Format};
 use ethereon_core::model::*;
 use ethereon_core::{audit::Entry, import, policy, Error};
@@ -569,13 +569,13 @@ pub fn approval_resolve(s: State<AppState>, id: u64, decision: Decision) -> R<()
 }
 
 #[tauri::command]
-pub fn read_windows_list(s: State<AppState>) -> Vec<ReadWindow> {
-    s.broker.read_windows()
+pub fn inspect_windows_list(s: State<AppState>) -> Vec<InspectWindow> {
+    s.broker.inspect_windows()
 }
 
 #[tauri::command]
-pub fn read_window_close(s: State<AppState>, host: String) {
-    s.broker.close_read_window(&host)
+pub fn inspect_window_close(s: State<AppState>, host: String) {
+    s.broker.close_inspect_window(&host)
 }
 
 #[tauri::command]
@@ -600,7 +600,7 @@ pub fn policy_test(s: State<AppState>, host: String, command: String) -> R<TestR
     s.broker.read(|d| {
         let h = d.hosts.iter().find(|h| h.name == host).ok_or(Error::NotFound(host.clone()))?;
         let p = ethereon_core::Broker::effective_policy(d, h);
-        Ok(match ethereon_core::Broker::evaluate(h, &command, &p, &d.denylist, &[]) {
+        Ok(match ethereon_core::Broker::evaluate(h, &command, &p, &d.denylist) {
             policy::Verdict::Allow => TestResult { verdict: "allow", detail: "runs without asking".into() },
             policy::Verdict::Ask(w) => TestResult {
                 verdict: "ask",

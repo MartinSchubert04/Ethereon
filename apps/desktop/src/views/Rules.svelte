@@ -62,7 +62,7 @@
       <div class="card box">
         <h3>Modes</h3>
         <div class="modes">
-          <span class="chip">{MODE_LABEL.read_only}</span><span>Only commands in the allowed list; nothing that writes files.</span>
+          <span class="chip">{MODE_LABEL.inspect}</span><span>Only what looks without changing anything (files, logs, oc get, curl GET, exec into a pod with such commands); never secrets.</span>
           <span class="chip">{MODE_LABEL.approval}</span><span>Every command waits for you in Approvals.</span>
           <span class="chip">{MODE_LABEL.guarded}</span><span>Anything not forbidden, without asking. For test machines.</span>
           <span class="chip bad">{MODE_LABEL.unrestricted}</span><span>Anything at all, forbidden list included. Output still masked and logged.</span>

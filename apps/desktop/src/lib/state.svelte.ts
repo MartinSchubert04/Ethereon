@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
-import { api, errText, fileProtoOf, type Alert, type Approval, type ReadWindow, type Snapshot, type Status, type UpdateInfo } from "./api";
+import { api, errText, fileProtoOf, type Alert, type Approval, type InspectWindow, type Snapshot, type Status, type UpdateInfo } from "./api";
 
 export type View = "hosts" | "keychain" | "network" | "rules" | "approvals" | "agents" | "audit" | "settings" | "terminal";
 
@@ -74,8 +74,8 @@ export const app = $state({
   status: null as Status | null,
   snap: null as Snapshot | null,
   approvals: [] as Approval[],
-  /** Hosts con una ventana de solo lectura abierta (ver broker.rs). */
-  readWindows: [] as ReadWindow[],
+  /** Hosts con una ventana de inspeccion abierta (ver broker.rs). */
+  inspectWindows: [] as InspectWindow[],
   alerts: [] as Alert[],
   view: "hosts" as View,
   terms: [] as TermTab[],
@@ -160,15 +160,15 @@ export async function refresh() {
   app.status = await api.status();
   flushOpenHere();
   if (app.status.unlocked) {
-    const [snap, approvals, alerts, readWindows] = await Promise.all([api.snapshot(), api.approvals(), api.alerts(), api.readWindows()]);
+    const [snap, approvals, alerts, inspectWindows] = await Promise.all([api.snapshot(), api.approvals(), api.alerts(), api.inspectWindows()]);
     app.snap = snap;
     app.approvals = approvals;
     app.alerts = alerts;
-    app.readWindows = readWindows;
+    app.inspectWindows = inspectWindows;
   } else {
     app.snap = null;
     app.approvals = [];
-    app.readWindows = [];
+    app.inspectWindows = [];
   }
 }
 
@@ -181,8 +181,8 @@ export function start() {
   listen<Approval[]>("approvals", (e) => {
     app.approvals = e.payload;
   });
-  listen<ReadWindow[]>("read_windows", (e) => {
-    app.readWindows = e.payload;
+  listen<InspectWindow[]>("inspect_windows", (e) => {
+    app.inspectWindows = e.payload;
   });
   listen<Alert[]>("alerts", (e) => {
     app.alerts = e.payload;

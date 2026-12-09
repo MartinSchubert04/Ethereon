@@ -534,7 +534,7 @@ mod tests {
             let abs = remote_abs(p, "/home/tester").unwrap();
             remote_blocked(&rule_forms(&abs, "/home/tester"), &pol(mode), &deny)
         };
-        for m in [Mode::ReadOnly, Mode::Approval, Mode::Guarded] {
+        for m in [Mode::Inspect, Mode::Approval, Mode::Guarded] {
             assert!(check("~/.ssh/authorized_keys", m).is_some());
             assert!(check("x/../.ssh/id_rsa", m).is_some(), "`..` cannot hide .ssh");
             assert!(check("/etc/shadow", m).is_some());

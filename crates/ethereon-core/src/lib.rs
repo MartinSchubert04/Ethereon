@@ -4,6 +4,7 @@
 //! - `vault`: archivo cifrado (AES-256-GCM + Argon2id).
 //! - `model`: lo que hay adentro (credenciales, hosts, reglas, dispositivos, ajustes).
 //! - `shell` + `policy`: analisis de comandos y reglas.
+//! - `intent`: si un comando solo mira (modo Inspect), por lo que hace cada programa.
 //! - `mask`: enmascarado de la salida.
 //! - `audit`: registro encadenado.
 //! - `ssh`: conexiones, saltos y huellas.
@@ -20,6 +21,7 @@ pub mod diag;
 pub mod export;
 pub mod files;
 pub mod import;
+pub mod intent;
 pub mod mask;
 pub mod mcp;
 pub mod model;

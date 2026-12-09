@@ -146,10 +146,10 @@
   }
 
   async function saveSettings() {
-    // Los minutos de "Allow reads for" los cambia la cola de aprobaciones: el valor de aca
+    // Los minutos de "Allow inspect for" los cambia la cola de aprobaciones: el valor de aca
     // puede estar viejo.
     const live = app.snap!.settings;
-    await attempt(() => api.settingsSave({ ...s, agent_enabled: live.agent_enabled, read_window_minutes: live.read_window_minutes }), "Settings saved");
+    await attempt(() => api.settingsSave({ ...s, agent_enabled: live.agent_enabled, inspect_window_minutes: live.inspect_window_minutes }), "Settings saved");
   }
 
   // El volumen se guarda al soltar la barra, sin el boton de Security, y suena para que se

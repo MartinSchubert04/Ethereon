@@ -1,6 +1,6 @@
 [package]
 name = "ethereon"
-version = "2.28.0"
+version = "3.0.0"
 description = "Ethereon: gestor SSH con vault y acceso para agentes"
 edition = "2021"
 

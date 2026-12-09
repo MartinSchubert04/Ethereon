@@ -183,7 +183,7 @@
     const before = h.policy?.mode ?? groupPolicy(h.group)?.mode ?? "approval";
     const after = h.policy?.mode ?? groupPolicy(to)?.mode ?? "approval";
     // Pasar a un modo donde el agente no pregunta se confirma.
-    const rank = { off: 0, read_only: 1, approval: 2, guarded: 3, unrestricted: 4 } as const;
+    const rank = { off: 0, inspect: 1, approval: 2, guarded: 3, unrestricted: 4 } as const;
     if (!sameGroup && rank[after] > rank[before] && rank[after] >= 3) {
       const ok = await ask({
         title: `Move ${h.name} to ${to ?? "No group"}?`,
@@ -349,7 +349,7 @@
                   {#if h.env !== "none"}<span class="chip {h.env}">{h.env}</span>{/if}
                   <span class="chip">{MODE_LABEL[mode(h)]}</span>
                   {#if h.transport === "serial"}<span class="chip">serial</span>{/if}
-                  {#if files(h)}<span class="chip" title={mode(h) === "read_only" ? "The agent can download files over SFTP" : "The agent can download and upload files over SFTP"}>files</span>{/if}
+                  {#if files(h)}<span class="chip" title={mode(h) === "inspect" ? "The agent can download files over SFTP" : "The agent can download and upload files over SFTP"}>files</span>{/if}
                   {#if h.jump.length}<span class="chip">via {h.jump.join(" → ")}</span>{/if}
                   {#each h.tags as t}<span class="chip">{t}</span>{/each}
                 </div>

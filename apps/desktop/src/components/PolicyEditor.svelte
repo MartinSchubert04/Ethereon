@@ -9,13 +9,13 @@
   import { ask } from "../lib/confirm.svelte";
   import { pop } from "../lib/motion";
 
-  // `serial`: el host es una consola serial, asi que la lista base de solo lectura es la de
+  // `serial`: el host es una consola serial, asi que la lista base de Inspect es la de
   // equipos de red (show, display, get...) y no la de shell.
   let { policy = $bindable(), serial = false }: { policy: Policy; serial?: boolean } = $props();
 
-  const modes: Mode[] = ["read_only", "approval", "guarded", "unrestricted", "off"];
+  const modes: Mode[] = ["inspect", "approval", "guarded", "unrestricted", "off"];
   const help: Record<Mode, string> = {
-    read_only: "Only commands in the allowed list run. Nothing that writes files.",
+    inspect: "Only commands that look without changing anything: reading files and logs, oc/kubectl get, describe, logs and top, exec into a pod with such commands, curl GET, redis-cli info... Never secrets or tokens.",
     approval: "Every command waits until you approve it in Ethereon.",
     guarded: "Anything that is not forbidden runs, without asking. For test machines.",
     unrestricted: "Anything runs, forbidden commands included. Output is still masked and logged. Only for throwaway machines.",
@@ -24,7 +24,7 @@
 
   // Que puede hacer el agente con archivos en cada modo (ver `transfer.rs`).
   const filesHelp: Record<Mode, string> = {
-    read_only: "The agent can download text files, with secrets masked. It cannot upload.",
+    inspect: "The agent can download text files, with secrets masked. It cannot upload.",
     approval: "Every download and upload waits until you approve it, with the file, direction and size.",
     guarded: "Downloads and uploads run without asking, except forbidden paths (like .ssh).",
     unrestricted: "Downloads and uploads run without asking, forbidden paths included. Downloads are still masked.",
@@ -56,9 +56,9 @@
   <Seg value={policy.mode} options={modes.map((m) => ({ value: m, label: MODE_LABEL[m] }))} onchange={pick} />
   <div class="faint">{help[policy.mode]}</div>
 
-  {#if policy.mode === "read_only"}
+  {#if policy.mode === "inspect"}
     <label class="field">
-      Allowed commands <span class="hint">One rule per line. Empty uses the default list{serial ? " for network devices (show, display, get...)" : ""}.</span>
+      Only these commands <span class="hint">One rule per line. Empty: Ethereon decides what only looks{serial ? ", with the list for network devices (show, display, get...)" : " (oc, kubectl, curl, redis-cli and exec by what they do; the rest by this list)"}. With rules, only they run.</span>
       <textarea
         class="mono"
         rows="6"

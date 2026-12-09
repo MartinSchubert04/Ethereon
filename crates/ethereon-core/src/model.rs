@@ -50,9 +50,10 @@ pub struct Settings {
     /// Volumen de los sonidos (el de un pedido de aprobacion), de 0 a 100; 0 = mudo. Aca y
     /// no en la interfaz: si el agente pudiera silenciarlo, un pedido pasaria sin que lo oigas.
     pub sound_volume: u8,
-    /// Los ultimos minutos que se eligieron en "Allow reads for" de una aprobacion (dejar
-    /// pasar los comandos de solo lectura de un host por un rato). Se recuerda para la proxima.
-    pub read_window_minutes: u32,
+    /// Los ultimos minutos que se eligieron en "Allow inspect for" de una aprobacion (dejar
+    /// pasar lo que solo mira en un host por un rato). Se recuerda para la proxima.
+    #[serde(alias = "read_window_minutes")]
+    pub inspect_window_minutes: u32,
 }
 
 impl Default for Settings {
@@ -64,7 +65,7 @@ impl Default for Settings {
             audit_output: false,
             keep_alive_minutes: 5,
             sound_volume: 70,
-            read_window_minutes: 15,
+            inspect_window_minutes: 15,
         }
     }
 }
@@ -340,8 +341,11 @@ pub struct Group {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// Solo lo que esta en `allow`.
-    ReadOnly,
+    /// Solo lo que mira sin cambiar nada, segun lo que hace cada programa (`intent.rs` y la
+    /// lista base de `policy`), o solo la lista `allow` si el host o grupo tiene una. Antes de
+    /// la 3.0 era "read_only" (una lista de programas): se lee como Inspect.
+    #[serde(rename = "inspect", alias = "read_only")]
+    Inspect,
     /// Cada comando espera aprobacion en la interfaz.
     #[default]
     Approval,
@@ -361,7 +365,8 @@ pub enum Mode {
 pub struct Policy {
     #[serde(default)]
     pub mode: Mode,
-    /// Comandos permitidos en modo solo lectura (vacio = la lista por defecto).
+    /// Comandos permitidos en modo Inspect. Vacio = lo que decide `intent.rs` con la lista
+    /// base; con algo, solo esto.
     #[serde(default)]
     pub allow: Vec<String>,
     /// Prohibidos ademas de la lista global.

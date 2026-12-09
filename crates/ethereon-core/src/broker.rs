@@ -7,9 +7,9 @@
 //! Todo lo demas (desbloquear, editar, exportar) lo llama solo la interfaz, que corre en
 //! el mismo proceso.
 //!
-//! Ventana de solo lectura: en un host con aprobacion, la persona puede aprobar un pedido
-//! que solo lee con "Allow reads for N min" (`Decision::ApproveReadOnly`). Durante esos
-//! minutos, lo que pasaria las reglas de solo lectura del host (sin sudo) y las descargas
+//! Ventana de inspeccion: en un host con aprobacion, la persona puede aprobar un pedido que
+//! solo mira con "Allow inspect for N min" (`Decision::ApproveInspect`). Durante esos
+//! minutos, lo que pasaria el modo Inspect del host (`intent.rs`, sin sudo) y las descargas
 //! corren sin preguntar; lo que cambia algo, las subidas y lo que se escribe en una consola
 //! siguen esperando a la persona. Vive en memoria y se borra al bloquear.
 
@@ -34,7 +34,7 @@ use crate::{diag, files, remote, vault, Error, Result};
 
 /// Como avisa el broker a quien lo aloja (la app de escritorio o el servidor).
 pub trait Notifier: Send + Sync {
-    /// Evento para la interfaz: "vault", "approvals", "read_windows", "alerts", "activity",
+    /// Evento para la interfaz: "vault", "approvals", "inspect_windows", "alerts", "activity",
     /// "data", "connlog".
     fn event(&self, name: &str, payload: serde_json::Value);
     /// Notificacion del sistema (escritorio). Tocarla trae la app adelante mostrando `view`
@@ -199,10 +199,6 @@ impl ConsoleInput {
         })
     }
 
-    fn only_text_and_enter(&self) -> bool {
-        self.parts.iter().all(|p| matches!(p, ConsolePart::Text(_)) || Self::is_enter(p))
-    }
-
     fn has_break(&self) -> bool {
         self.parts.iter().any(|p| matches!(p, ConsolePart::Key(k) if serial::key(k) == Some(serial::Key::Break)))
     }
@@ -244,9 +240,9 @@ pub struct ApprovalView {
     /// tamano. En ese caso `command` es solo un resumen y no se puede editar.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<FileRequest>,
-    /// Solo lee: pasaria las reglas de solo lectura del host sin sudo, o es una descarga. Se
-    /// puede aprobar abriendo una ventana de solo lectura (`Decision::ApproveReadOnly`).
-    pub read_only: bool,
+    /// Solo mira: pasaria el modo Inspect del host sin sudo, o es una descarga. Se puede
+    /// aprobar abriendo una ventana de inspeccion (`Decision::ApproveInspect`).
+    pub inspect: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -254,29 +250,26 @@ pub struct ApprovalView {
 pub enum Decision {
     Approve,
     Reject { note: Option<String> },
-    /// Aprobar y dejar pasar lo que coincida con `pattern` por el resto de la sesion.
-    ApprovePattern { pattern: String },
     /// Aprobar con el comando cambiado.
     ApproveEdited { command: String },
-    /// Aprobar un pedido que solo lee y dejar pasar lo que solo lee en ese host por
+    /// Aprobar un pedido que solo mira y dejar pasar lo que solo mira en ese host por
     /// `minutes` minutos (ver la cabecera). Quien espera lo recibe como un Approve.
-    ApproveReadOnly { minutes: u32 },
+    ApproveInspect { minutes: u32 },
 }
 
-/// Una ventana de solo lectura abierta, para la interfaz.
+/// Una ventana de inspeccion abierta, para la interfaz.
 #[derive(Clone, Debug, Serialize)]
-pub struct ReadWindow {
+pub struct InspectWindow {
     pub host: String,
     /// Hasta cuando (RFC 3339).
     pub until: String,
 }
 
-/// Lo mas larga que puede ser una ventana de solo lectura: un dia.
-pub const MAX_READ_WINDOW_MINUTES: u32 = 24 * 60;
+/// Lo mas larga que puede ser una ventana de inspeccion: un dia.
+pub const MAX_INSPECT_WINDOW_MINUTES: u32 = 24 * 60;
 
 struct Pending {
     view: ApprovalView,
-    session: String,
     tx: oneshot::Sender<Decision>,
 }
 
@@ -317,9 +310,8 @@ pub struct Broker {
     /// el agente.
     serial_pool: Mutex<HashMap<String, Arc<serial::Conn>>>,
     approvals: Mutex<HashMap<u64, Pending>>,
-    session_patterns: Mutex<HashMap<String, Vec<String>>>,
-    /// Ventanas de solo lectura por host: hasta cuando, y lo mismo para mostrar.
-    read_windows: Mutex<HashMap<String, (Instant, String)>>,
+    /// Ventanas de inspeccion por host: hasta cuando, y lo mismo para mostrar.
+    inspect_windows: Mutex<HashMap<String, (Instant, String)>>,
     rate:Mutex<HashMap<String, VecDeque<Instant>>>,
     alerts: Mutex<Vec<Alert>>,
     last_ui: Mutex<Instant>,
@@ -395,8 +387,7 @@ impl Broker {
             pool: Default::default(),
             serial_pool: Default::default(),
             approvals: Default::default(),
-            session_patterns: Default::default(),
-            read_windows: Default::default(),
+            inspect_windows: Default::default(),
             rate:Default::default(),
             alerts: Default::default(),
             last_ui: Mutex::new(Instant::now()),
@@ -495,12 +486,11 @@ impl Broker {
         for (_, p) in self.approvals.lock().unwrap().drain() {
             let _ = p.tx.send(Decision::Reject { note: Some("the vault was locked".into()) });
         }
-        self.session_patterns.lock().unwrap().clear();
-        self.read_windows.lock().unwrap().clear();
+        self.inspect_windows.lock().unwrap().clear();
         if was {
             self.notifier.event("vault", serde_json::json!({ "unlocked": false }));
             self.notifier.event("approvals", serde_json::json!([]));
-            self.notifier.event("read_windows", serde_json::json!([]));
+            self.notifier.event("inspect_windows", serde_json::json!([]));
         }
     }
 
@@ -636,9 +626,9 @@ impl Broker {
             for (_, p) in self.approvals.lock().unwrap().drain() {
                 let _ = p.tx.send(Decision::Reject { note: Some("agent access was turned off".into()) });
             }
-            self.read_windows.lock().unwrap().clear();
+            self.inspect_windows.lock().unwrap().clear();
             self.notifier.event("approvals", serde_json::json!([]));
-            self.notifier.event("read_windows", serde_json::json!([]));
+            self.notifier.event("inspect_windows", serde_json::json!([]));
         }
         Ok(())
     }
@@ -704,17 +694,17 @@ impl Broker {
     }
 
     /// Las reglas se aplican igual por SSH que por serial; lo unico que cambia es la lista
-    /// base del modo solo lectura cuando el host no tiene la suya: en un equipo de red los
+    /// base del modo Inspect cuando el host no tiene la suya: en un equipo de red los
     /// comandos que no cambian nada son `show`, `display`, `get`...
-    pub fn evaluate(h: &Host, command: &str, pol: &Policy, deny: &[String], patterns: &[String]) -> Verdict {
+    pub fn evaluate(h: &Host, command: &str, pol: &Policy, deny: &[String]) -> Verdict {
         let base = if h.is_serial() { policy::default_allowlist_serial() } else { policy::default_allowlist() };
-        policy::evaluate_with(command, pol, deny, patterns, &base)
+        policy::evaluate_with(command, pol, deny, &base)
     }
 
-    /// El comando solo lee: pasaria las reglas del host en modo solo lectura (su lista o la
-    /// de por defecto), y no lleva sudo.
-    fn reads_only(h: &Host, command: &str, sudo: bool, pol: &Policy, deny: &[String]) -> bool {
-        !sudo && Self::evaluate(h, command, &Policy { mode: Mode::ReadOnly, ..pol.clone() }, deny, &[]) == Verdict::Allow
+    /// El comando solo mira: pasaria el modo Inspect del host (su lista o lo que decide
+    /// `intent.rs`), y no lleva sudo.
+    fn inspects(h: &Host, command: &str, sudo: bool, pol: &Policy, deny: &[String]) -> bool {
+        !sudo && Self::evaluate(h, command, &Policy { mode: Mode::Inspect, ..pol.clone() }, deny) == Verdict::Allow
     }
 
     pub fn agent_list_hosts(&self, ctx: &AgentCtx) -> Result<Vec<AgentHostView>> {
@@ -839,18 +829,17 @@ impl Broker {
             return Err(Error::Invalid(format!("rate limit: more than {} commands per minute on `{host}`", pol.max_per_minute)));
         }
 
-        let patterns = self.session_patterns.lock().unwrap().get(&ctx.session).cloned().unwrap_or_default();
         let mut command = command.to_string();
         let mut edited = None;
-        match Self::evaluate(&h, &command, &pol, &deny, &patterns) {
+        match Self::evaluate(&h, &command, &pol, &deny) {
             Verdict::Deny(why) => {
                 entry.decision = "denied".into();
                 return Err(Error::Invalid(format!("rejected: {why}")));
             }
             Verdict::Allow => entry.decision = "allowed".into(),
-            Verdict::Ask(_) if self.read_window_open(host) && Self::reads_only(&h, &command, sudo, &pol, &deny) => {
+            Verdict::Ask(_) if self.inspect_window_open(host) && Self::inspects(&h, &command, sudo, &pol, &deny) => {
                 entry.decision = "allowed".into();
-                entry.approved_by = "read-only window".into();
+                entry.approved_by = "inspect window".into();
             }
             Verdict::Ask(warnings) => {
                 let view = ApprovalView {
@@ -864,22 +853,19 @@ impl Broker {
                     warnings,
                     created: now(),
                     file: None,
-                    read_only: Self::reads_only(&h, &command, sudo, &pol, &deny),
+                    inspect: Self::inspects(&h, &command, sudo, &pol, &deny),
                 };
-                let decision = self.wait_approval(view, &ctx.session, &settings).await;
+                let decision = self.wait_approval(view, &settings).await;
                 let by = match &decision {
-                    Some(Decision::ApproveReadOnly { minutes }) => format!("ui ({minutes} min read-only window)"),
+                    Some(Decision::ApproveInspect { minutes }) => format!("ui ({minutes} min inspect window)"),
                     _ => "ui".into(),
                 };
                 match decision {
-                    Some(Decision::Approve) | Some(Decision::ApproveReadOnly { .. }) => {}
-                    Some(Decision::ApprovePattern { pattern }) => {
-                        self.session_patterns.lock().unwrap().entry(ctx.session.clone()).or_default().push(pattern);
-                    }
+                    Some(Decision::Approve) | Some(Decision::ApproveInspect { .. }) => {}
                     Some(Decision::ApproveEdited { command: c }) => {
                         // Lo prohibido sigue prohibido aunque lo escriba una persona.
                         let free = Policy { mode: Mode::Guarded, ..pol.clone() };
-                        if let Verdict::Deny(why) = Self::evaluate(&h, &c, &free, &deny, &[]) {
+                        if let Verdict::Deny(why) = Self::evaluate(&h, &c, &free, &deny) {
                             entry.decision = "rejected".into();
                             return Err(Error::Invalid(format!("the edited command was rejected: {why}")));
                         }
@@ -919,7 +905,7 @@ impl Broker {
         Ok(RunResult { edited_command: edited, ..r })
     }
 
-    async fn wait_approval(&self, view: ApprovalView, session: &str, settings: &Settings) -> Option<Decision> {
+    async fn wait_approval(&self, view: ApprovalView, settings: &Settings) -> Option<Decision> {
         let timeout_secs = settings.approval_timeout_secs;
         let (tx, rx) = oneshot::channel();
         let id = view.id;
@@ -932,7 +918,7 @@ impl Broker {
             None => view.command.clone(),
         };
         let body = body.chars().take(180).collect::<String>();
-        self.approvals.lock().unwrap().insert(id, Pending { view, session: session.into(), tx });
+        self.approvals.lock().unwrap().insert(id, Pending { view, tx });
         self.notifier.notify(&title, &body, "approvals");
         self.notifier.sound("approval", settings.sound_volume);
         self.emit_approvals();
@@ -954,77 +940,76 @@ impl Broker {
 
     pub fn resolve(&self, id: u64, d: Decision) -> Result<()> {
         self.touch_ui();
-        if let Decision::ApproveReadOnly { minutes } = d {
-            return self.open_read_window(id, minutes);
+        if let Decision::ApproveInspect { minutes } = d {
+            return self.open_inspect_window(id, minutes);
         }
         let p =self.approvals.lock().unwrap().remove(&id).ok_or(Error::NotFound("that request is no longer waiting".into()))?;
-        let _ = p.session;
         let _ = p.tx.send(d);
         self.emit_approvals();
         Ok(())
     }
 
-    /// Aprueba el pedido `id` (tiene que ser de solo lectura) y abre una ventana de solo
-    /// lectura en su host por `minutes`. Tambien aprueba lo de solo lectura que ya esperaba en
+    /// Aprueba el pedido `id` (tiene que ser de los que solo miran) y abre una ventana de
+    /// inspeccion en su host por `minutes`. Tambien aprueba lo que solo mira y ya esperaba en
     /// ese host, y recuerda los minutos para la proxima.
-    fn open_read_window(&self, id: u64, minutes: u32) -> Result<()> {
-        let minutes = minutes.clamp(1, MAX_READ_WINDOW_MINUTES);
+    fn open_inspect_window(&self, id: u64, minutes: u32) -> Result<()> {
+        let minutes = minutes.clamp(1, MAX_INSPECT_WINDOW_MINUTES);
         let host = {
             let a = self.approvals.lock().unwrap();
             let p = a.get(&id).ok_or(Error::NotFound("that request is no longer waiting".into()))?;
-            if !p.view.read_only {
+            if !p.view.inspect {
                 return Err(Error::Invalid("this request changes something: it can only be approved on its own".into()));
             }
             p.view.host.clone()
         };
-        if self.read(|d| d.settings.read_window_minutes)? != minutes {
+        if self.read(|d| d.settings.inspect_window_minutes)? != minutes {
             self.write(|d| {
-                d.settings.read_window_minutes = minutes;
+                d.settings.inspect_window_minutes = minutes;
                 Ok(())
             })?;
         }
         let until = chrono::Utc::now() + chrono::Duration::minutes(minutes as i64);
-        self.read_windows.lock().unwrap().insert(
+        self.inspect_windows.lock().unwrap().insert(
             host.clone(),
             (Instant::now() + Duration::from_secs(minutes as u64 * 60), until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         );
         let ready: Vec<Pending> = {
             let mut a = self.approvals.lock().unwrap();
-            let ids: Vec<u64> = a.iter().filter(|(_, p)| p.view.host == host && p.view.read_only).map(|(k, _)| *k).collect();
+            let ids: Vec<u64> = a.iter().filter(|(_, p)| p.view.host == host && p.view.inspect).map(|(k, _)| *k).collect();
             ids.iter().filter_map(|k| a.remove(k)).collect()
         };
         for p in ready {
-            let _ = p.tx.send(Decision::ApproveReadOnly { minutes });
+            let _ = p.tx.send(Decision::ApproveInspect { minutes });
         }
         self.emit_approvals();
-        self.emit_read_windows();
+        self.emit_inspect_windows();
         Ok(())
     }
 
-    fn read_window_open(&self, host: &str) -> bool {
-        self.read_windows.lock().unwrap().get(host).is_some_and(|(until, _)| Instant::now() < *until)
+    fn inspect_window_open(&self, host: &str) -> bool {
+        self.inspect_windows.lock().unwrap().get(host).is_some_and(|(until, _)| Instant::now() < *until)
     }
 
-    /// Las ventanas de solo lectura abiertas (las vencidas se borran aca).
-    pub fn read_windows(&self) -> Vec<ReadWindow> {
-        let mut w = self.read_windows.lock().unwrap();
+    /// Las ventanas de inspeccion abiertas (las vencidas se borran aca).
+    pub fn inspect_windows(&self) -> Vec<InspectWindow> {
+        let mut w = self.inspect_windows.lock().unwrap();
         let now = Instant::now();
         w.retain(|_, (until, _)| now < *until);
-        let mut v: Vec<ReadWindow> = w.iter().map(|(host, (_, until))| ReadWindow { host: host.clone(), until: until.clone() }).collect();
+        let mut v: Vec<InspectWindow> = w.iter().map(|(host, (_, until))| InspectWindow { host: host.clone(), until: until.clone() }).collect();
         v.sort_by(|a, b| a.host.cmp(&b.host));
         v
     }
 
-    /// Cierra la ventana de solo lectura de un host: lo proximo vuelve a preguntar.
-    pub fn close_read_window(&self, host: &str) {
+    /// Cierra la ventana de inspeccion de un host: lo proximo vuelve a preguntar.
+    pub fn close_inspect_window(&self, host: &str) {
         self.touch_ui();
-        if self.read_windows.lock().unwrap().remove(host).is_some() {
-            self.emit_read_windows();
+        if self.inspect_windows.lock().unwrap().remove(host).is_some() {
+            self.emit_inspect_windows();
         }
     }
 
-    fn emit_read_windows(&self) {
-        self.notifier.event("read_windows", serde_json::to_value(self.read_windows()).unwrap());
+    fn emit_inspect_windows(&self) {
+        self.notifier.event("inspect_windows", serde_json::to_value(self.inspect_windows()).unwrap());
     }
 
     /// Arma la cadena de saltos con credenciales y huellas.
@@ -1309,7 +1294,7 @@ impl Broker {
     //
     // `console_read` / `console_send`: el agente sigue la consola como la ve la persona, sin
     // esperar un prompt (un equipo arrancando, ROMMON, un login que el host no tiene). Leer
-    // vale en cualquier modo; escribir sigue las reglas del host: solo lectura no escribe,
+    // vale en cualquier modo; escribir sigue las reglas del host: Inspect no escribe,
     // Guarded revisa cada linea contra lo prohibido, Approval le pregunta a la persona (un
     // Enter solo no) y Free deja pasar. Todo queda en la auditoria y la salida va enmascarada.
 
@@ -1474,17 +1459,17 @@ impl Broker {
         // Lo prohibido sigue prohibido en cualquier modo que escriba.
         let forbidden = |s: &ConsoleInput| {
             let free = Policy { mode: Mode::Guarded, ..pol.clone() };
-            s.lines().into_iter().find_map(|l| match Self::evaluate(h, &l, &free, deny, &[]) {
+            s.lines().into_iter().find_map(|l| match Self::evaluate(h, &l, &free, deny) {
                 Verdict::Deny(why) => Some(format!("`{l}`: {why}")),
                 _ => None,
             })
         };
         match pol.mode {
             Mode::Off => unreachable!(),
-            Mode::ReadOnly => {
+            Mode::Inspect => {
                 entry.decision = "denied".into();
                 Err(Error::Invalid(format!(
-                    "rejected: `{}` is read-only. You can read its console (console_read) and run allowed commands, but not type in it",
+                    "rejected: `{}` is in inspect mode. You can read its console (console_read) and run commands that only look, but not type in it",
                     h.name
                 )))
             }
@@ -1501,13 +1486,8 @@ impl Broker {
                     entry.decision = "denied".into();
                     return Err(Error::Invalid(format!("rejected: {why}")));
                 }
-                // Despertar la consola con un Enter no cambia nada: no se pregunta. Tampoco
-                // lo que la persona ya dejo pasar en esta sesion (linea por linea, sin otras
-                // teclas que Enter).
-                let patterns = self.session_patterns.lock().unwrap().get(&ctx.session).cloned().unwrap_or_default();
-                let lines = s.lines();
-                let all_ok = s.only_text_and_enter() && lines.iter().all(|l| Self::evaluate(h, l, pol, deny, &patterns) == Verdict::Allow);
-                if s.only_enter() || (!lines.is_empty() && all_ok) {
+                // Despertar la consola con un Enter no cambia nada: no se pregunta.
+                if s.only_enter() {
                     entry.decision = "allowed".into();
                     return Ok(());
                 }
@@ -1528,13 +1508,10 @@ impl Broker {
                     file: None,
                     // Lo que se escribe en una consola va tal cual, sea cual sea el estado del
                     // equipo (un Enter en un [confirm] confirma): siempre lo ve una persona.
-                    read_only: false,
+                    inspect: false,
                 };
-                match self.wait_approval(view, &ctx.session, settings).await {
-                    Some(Decision::Approve) | Some(Decision::ApproveReadOnly { .. }) => {}
-                    Some(Decision::ApprovePattern { pattern }) => {
-                        self.session_patterns.lock().unwrap().entry(ctx.session.clone()).or_default().push(pattern);
-                    }
+                match self.wait_approval(view, settings).await {
+                    Some(Decision::Approve) | Some(Decision::ApproveInspect { .. }) => {}
                     Some(Decision::ApproveEdited { command }) => {
                         // Lo editado se lee igual que se mostro: texto y `<tecla>`.
                         let edited = ConsoleInput::parse(&command);
@@ -1696,8 +1673,8 @@ impl Broker {
                 format!("file transfer is not enabled for `{host}`; the user can turn it on in the host's agent rules in Ethereon"),
             ));
         }
-        if dir == Direction::Upload && pol.mode == Mode::ReadOnly {
-            return Err(denied(entry, format!("rejected: `{host}` is read-only, so you can download but not upload")));
+        if dir == Direction::Upload && pol.mode == Mode::Inspect {
+            return Err(denied(entry, format!("rejected: `{host}` is in inspect mode, so you can download but not upload")));
         }
         if !self.rate_ok(&format!("{}/{}", ctx.device_id, host), pol.max_per_minute) {
             return Err(denied(entry, format!("rate limit: more than {} requests per minute on `{host}`", pol.max_per_minute)));
@@ -1765,19 +1742,18 @@ impl Broker {
             device: ctx.device_name.clone(),
             warnings,
             created: now(),
-            read_only: req.direction == Direction::Download,
+            inspect: req.direction == Direction::Download,
             file: Some(req),
         };
-        let (decision, msg) = match self.wait_approval(view, &ctx.session, settings).await {
-            // Un patron de sesion es para comandos: en un archivo vale como aprobar este.
-            Some(Decision::Approve) | Some(Decision::ApprovePattern { .. }) => {
+        let (decision, msg) = match self.wait_approval(view, settings).await {
+            Some(Decision::Approve) => {
                 entry.decision = "approved".into();
                 entry.approved_by = "ui".into();
                 return Ok(());
             }
-            Some(Decision::ApproveReadOnly { minutes }) => {
+            Some(Decision::ApproveInspect { minutes }) => {
                 entry.decision = "approved".into();
-                entry.approved_by = format!("ui ({minutes} min read-only window)");
+                entry.approved_by = format!("ui ({minutes} min inspect window)");
                 return Ok(());
             }
             Some(Decision::ApproveEdited { .. }) => ("rejected", "a file request cannot be edited, so it was not approved".to_string()),
@@ -1831,9 +1807,9 @@ impl Broker {
         };
         let (content, masked) = self.masker()?.mask(text);
 
-        if pol.mode == Mode::Approval && self.read_window_open(&h.name) {
+        if pol.mode == Mode::Approval && self.inspect_window_open(&h.name) {
             entry.decision = "allowed".into();
-            entry.approved_by = "read-only window".into();
+            entry.approved_by = "inspect window".into();
         } else if pol.mode == Mode::Approval {
             let req = FileRequest { direction: Direction::Download, path: path.into(), size: data.len() as u64, local: None, replaces: false };
             self.approve_file(ctx, &h, req, reason, vec![], &settings, entry).await?;
@@ -2231,7 +2207,7 @@ mod tests {
                 user: "admin".into(),
                 credential: "sw-pw".into(),
                 description: "access switch".into(),
-                policy: Some(Policy { mode: Mode::ReadOnly, ..Default::default() }),
+                policy: Some(Policy { mode: Mode::Inspect, ..Default::default() }),
                 ..Default::default()
             });
             Ok(())
@@ -2263,9 +2239,9 @@ mod tests {
         assert_eq!(r.masked, 2);
         assert!(!link.written().contains("configure"));
 
-        // Solo lectura: lo que configura se rechaza antes de tocar el puerto.
+        // Inspect: lo que configura se rechaza antes de tocar el puerto.
         let e = b.agent_run(&ctx, "sw1", "configure terminal", false, "x").await.unwrap_err().to_string();
-        assert!(e.contains("not in the allowed list"), "{e}");
+        assert!(e.contains("only looks"), "{e}");
         // Sudo no existe en una consola.
         let e = b.agent_run(&ctx, "sw1", "show version", true, "x").await.unwrap_err().to_string();
         assert!(e.contains("serial console"), "{e}");
@@ -2284,12 +2260,12 @@ mod tests {
         assert!(matches!(e, Error::Locked));
     }
 
-    /// Ventana de solo lectura en un host con aprobacion: aprobar un pedido que solo lee con
-    /// "Allow reads for N min" deja pasar lo demas que solo lee sin preguntar (y aprueba lo
+    /// Ventana de inspeccion en un host con aprobacion: aprobar un pedido que solo mira con
+    /// "Allow inspect for N min" deja pasar lo demas que solo mira sin preguntar (y aprueba lo
     /// que ya esperaba), mientras lo que cambia algo sigue esperando; no se puede abrir desde
     /// un pedido que cambia algo; recuerda los minutos; y se cierra a mano o al bloquear.
     #[tokio::test]
-    async fn read_only_window() {
+    async fn inspect_window() {
         let dir = tempfile::tempdir().unwrap();
         let b = Broker::new(dir.path().to_path_buf(), Arc::new(Quiet));
         b.create("tester-pass-123").unwrap();
@@ -2341,25 +2317,25 @@ mod tests {
         // Uno que cambia algo no abre la ventana.
         let reload = run("reload");
         let a = wait_for(1).await;
-        assert!(!a[0].read_only);
-        let e = b.resolve(a[0].id, Decision::ApproveReadOnly { minutes: 5 }).unwrap_err().to_string();
+        assert!(!a[0].inspect);
+        let e = b.resolve(a[0].id, Decision::ApproveInspect { minutes: 5 }).unwrap_err().to_string();
         assert!(e.contains("changes something"), "{e}");
         b.resolve(a[0].id, Decision::Reject { note: None }).unwrap();
         assert!(reload.await.unwrap().is_err());
 
-        // Dos de solo lectura esperando: aprobar uno con la ventana aprueba los dos.
+        // Dos que solo miran esperando: aprobar uno con la ventana aprueba los dos.
         let ver = run("show version");
         wait_for(1).await;
         let clock = run("show clock");
         let a = wait_for(2).await;
-        assert!(a.iter().all(|x| x.read_only), "{a:?}");
-        b.resolve(a[0].id, Decision::ApproveReadOnly { minutes: 7 }).unwrap();
+        assert!(a.iter().all(|x| x.inspect), "{a:?}");
+        b.resolve(a[0].id, Decision::ApproveInspect { minutes: 7 }).unwrap();
         assert!(ver.await.unwrap().unwrap().stdout.contains("IOS"));
         assert!(clock.await.unwrap().unwrap().stdout.contains("12:00"));
-        assert_eq!(b.settings().unwrap().read_window_minutes, 7);
-        assert_eq!(b.read_windows().len(), 1);
+        assert_eq!(b.settings().unwrap().inspect_window_minutes, 7);
+        assert_eq!(b.inspect_windows().len(), 1);
 
-        // Con la ventana abierta: lo que solo lee pasa solo; lo que cambia algo espera.
+        // Con la ventana abierta: lo que solo mira pasa solo; lo que cambia algo espera.
         let r = b.agent_run(&ctx, "sw1", "show vlan", false, "x").await.unwrap();
         assert!(r.stdout.contains("default"));
         let reload = run("reload");
@@ -2369,24 +2345,24 @@ mod tests {
         assert!(reload.await.unwrap().is_err());
         assert!(!link.written().contains("reload"));
         let audit = b.audit().search("show vlan", 10);
-        assert_eq!((audit[0].decision.as_str(), audit[0].approved_by.as_str()), ("allowed", "read-only window"));
+        assert_eq!((audit[0].decision.as_str(), audit[0].approved_by.as_str()), ("allowed", "inspect window"));
         let first = b.audit().search("show version", 10);
-        assert_eq!(first[0].approved_by, "ui (7 min read-only window)");
+        assert_eq!(first[0].approved_by, "ui (7 min inspect window)");
 
         // Cerrada a mano: vuelve a preguntar.
-        b.close_read_window("sw1");
-        assert!(b.read_windows().is_empty());
+        b.close_inspect_window("sw1");
+        assert!(b.inspect_windows().is_empty());
         let vlan = run("show vlan");
         let a = wait_for(1).await;
-        assert!(a[0].read_only);
-        b.resolve(a[0].id, Decision::ApproveReadOnly { minutes: 0 }).unwrap();
+        assert!(a[0].inspect);
+        b.resolve(a[0].id, Decision::ApproveInspect { minutes: 0 }).unwrap();
         assert!(vlan.await.unwrap().is_ok());
         // 0 minutos se lee como 1.
-        assert_eq!(b.settings().unwrap().read_window_minutes, 1);
+        assert_eq!(b.settings().unwrap().inspect_window_minutes, 1);
 
         // Al bloquear se borra.
         b.lock().await;
-        assert!(b.read_windows.lock().unwrap().is_empty());
+        assert!(b.inspect_windows.lock().unwrap().is_empty());
     }
 
     /// La consola en vivo: un switch que pide un login que el host no tiene (`run` no puede
@@ -2469,11 +2445,11 @@ mod tests {
         let e = b.agent_console(&ctx, "sw", send("", &["f13"]), None, None, "x").await.unwrap_err().to_string();
         assert!(e.contains("unknown key"), "{e}");
 
-        // Solo lectura: leer si, escribir no.
-        set_mode(Mode::ReadOnly);
+        // Inspect: leer si, escribir no.
+        set_mode(Mode::Inspect);
         assert!(b.agent_console(&ctx, "sw", None, None, None, "").await.is_ok());
         let e = b.agent_console(&ctx, "sw", send("", &["enter"]), None, None, "x").await.unwrap_err().to_string();
-        assert!(e.contains("read-only"), "{e}");
+        assert!(e.contains("inspect"), "{e}");
 
         // Con aprobacion: un Enter solo pasa; lo demas espera a la persona.
         set_mode(Mode::Approval);
@@ -2527,7 +2503,7 @@ mod tests {
 
     /// Archivos del agente: lo que se decide antes de conectar (sin servidor SSH; lo que
     /// pasa por SFTP esta en tests/acceptance.rs). Apagado por defecto y heredado del grupo,
-    /// solo SSH, solo lectura solo baja, archivos locales y secretos del vault no salen, y
+    /// solo SSH, Inspect solo baja, archivos locales y secretos del vault no salen, y
     /// cada rechazo queda en la auditoria.
     #[tokio::test]
     async fn file_transfer_rules_before_connecting() {
@@ -2557,7 +2533,7 @@ mod tests {
             };
             d.groups.push(Group { name: "lab".into(), policy: Policy { mode: Mode::Guarded, files: true, ..Default::default() } });
             d.hosts.push(host("plain", Some(Policy { mode: Mode::Guarded, ..Default::default() }), None));
-            d.hosts.push(host("ro", files_on(Mode::ReadOnly), None));
+            d.hosts.push(host("ro", files_on(Mode::Inspect), None));
             d.hosts.push(host("guarded", files_on(Mode::Guarded), None));
             d.hosts.push(host("in-lab", None, Some("lab")));
             d.hosts.push(Host { transport: Transport::Serial, serial: SerialConfig { port: "COM99".into(), ..Default::default() }, ..host("sw", files_on(Mode::Guarded), None) });
@@ -2581,7 +2557,7 @@ mod tests {
         let up_err = |r: Result<UploadResult>| r.unwrap_err().to_string();
         assert!(err(b.agent_download(&ctx, "plain", "/etc/hosts", "x").await).contains("not enabled"));
         assert!(err(b.agent_download(&ctx, "sw", "/etc/hosts", "x").await).contains("serial console"));
-        assert!(up_err(b.agent_upload(&ctx, "ro", "/tmp/x", Some("hi"), None, false, "x").await).contains("read-only"));
+        assert!(up_err(b.agent_upload(&ctx, "ro", "/tmp/x", Some("hi"), None, false, "x").await).contains("inspect mode"));
         assert!(err(b.agent_download(&ctx, "nope", "/etc/hosts", "x").await).contains("not found"));
 
         // Subir: un secreto del vault o una clave no salen en ningun modo, aunque el
@@ -2609,14 +2585,14 @@ mod tests {
         assert_eq!(secret.bytes, Some(23));
         assert_eq!(secret.output_sha256, audit::sha256_hex(b"pass=Sup3r-S3cret-Value"));
         let ro = log.iter().find(|e| e.host == "ro").unwrap();
-        assert!(ro.decision == "denied" && ro.detail.contains("read-only"));
+        assert!(ro.decision == "denied" && ro.detail.contains("inspect mode"));
         let raw = std::fs::read_to_string(dir.path().join("data").join("audit.jsonl")).unwrap();
         assert!(!raw.contains("Sup3r-S3cret-Value"));
         assert!(b.audit_verify().unwrap().is_ok());
 
         // Frecuencia: comparte el limite de `run` del host.
         b.write(|d| {
-            d.hosts.iter_mut().find(|h| h.name == "ro").unwrap().policy = Some(Policy { mode: Mode::ReadOnly, files: true, max_per_minute: 1, ..Default::default() });
+            d.hosts.iter_mut().find(|h| h.name == "ro").unwrap().policy = Some(Policy { mode: Mode::Inspect, files: true, max_per_minute: 1, ..Default::default() });
             Ok(())
         })
         .unwrap();

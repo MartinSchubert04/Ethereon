@@ -535,7 +535,7 @@ const KEYWORDS: &[&str] = &[
     "if", "then", "else", "elif", "fi", "while", "until", "do", "done", "case", "esac", "!", "{", "}", "function",
     "select", "coproc", "time",
 ];
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "mksh", "csh", "tcsh"];
+pub const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "mksh", "csh", "tcsh"];
 
 fn is_assignment(w: &Word) -> bool {
     match w.text.find('=') {
@@ -559,6 +559,15 @@ fn finish(cur: &mut Simple, piped: &mut bool, next_piped: bool, out: &mut Vec<Si
     expand(simple, out, depth)
 }
 
+/// `simple` corre `inner` en otro lado (un pod, un contenedor): queda como envoltorio y el
+/// comando de adentro se revisa aparte. Lo que entra por un pipe o `<` le llega al de adentro.
+fn wrap(mut simple: Simple, inner: Vec<Word>, out: &mut Vec<Simple>, depth: usize) -> Result<(), String> {
+    let fed = simple.stdin_piped || simple.redirs.iter().any(|r| r.op.starts_with('<'));
+    simple.wrapper = true;
+    out.push(simple);
+    expand(Simple { argv: inner, stdin_piped: fed, ..Default::default() }, out, depth + 1)
+}
+
 /// Saca palabras clave y asignaciones del principio, y abre envoltorios.
 fn expand(mut simple: Simple, out: &mut Vec<Simple>, depth: usize) -> Result<(), String> {
     if depth > MAX_DEPTH {
@@ -574,6 +583,14 @@ fn expand(mut simple: Simple, out: &mut Vec<Simple>, depth: usize) -> Result<(),
             out.push(simple);
             return Ok(());
         }
+    }
+    // `for NOMBRE in palabras`: es la estructura del bucle, no un programa (lo que haya en
+    // `$( )` dentro de las palabras ya se reviso aparte). Si algo esta oculto, queda.
+    if simple.argv.first().is_some_and(|w| !w.quoted && w.text == "for") {
+        if simple.hidden.is_some() {
+            out.push(simple);
+        }
+        return Ok(());
     }
     while let Some(w) = simple.argv.first() {
         if (!w.quoted && KEYWORDS.contains(&w.text.as_str())) || is_assignment(w) {
@@ -697,12 +714,60 @@ fn expand(mut simple: Simple, out: &mut Vec<Simple>, depth: usize) -> Result<(),
     }
     // Ejecutores cuyas opciones son dificiles de separar, o que corren en OTRO host (ssh):
     // no se intenta analizar, se marca oculto.
-    // kubectl/oc exec|rsh|debug|attach corren comandos en un pod (otro sistema): como ssh.
+    // kubectl/oc: `exec POD -- programa args` corre ese programa en el pod, y se revisa como
+    // cualquier otro (es un envoltorio). rsh, debug, attach, port-forward, cp, proxy o un
+    // exec sin `--` no se pueden seguir: ocultos.
     if matches!(prog.as_str(), "kubectl" | "oc" | "kubectl.exe") {
-        if args.iter().any(|a| matches!(a.text.as_str(), "exec" | "rsh" | "debug" | "attach" | "port-forward" | "cp" | "proxy")) {
+        let dash = args.iter().position(|a| a.text == "--").unwrap_or(args.len());
+        let before = &args[..dash];
+        if before.iter().any(|a| matches!(a.text.as_str(), "rsh" | "debug" | "attach" | "port-forward" | "cp" | "proxy")) {
             simple.hidden = Some(format!("`{prog}` runs a command on a pod that cannot be checked here"));
             out.push(simple);
             return Ok(());
+        }
+        if before.iter().any(|a| a.text == "exec") {
+            if dash + 1 >= args.len() {
+                simple.hidden = Some(format!("`{prog} exec` without `-- command` cannot be checked here"));
+                out.push(simple);
+                return Ok(());
+            }
+            return wrap(simple, args[dash + 1..].to_vec(), out, depth);
+        }
+    }
+    // docker/podman/nerdctl exec [opciones] CONTENEDOR programa args (y `docker compose exec
+    // SERVICIO programa`): el programa se revisa aparte. Una opcion desconocida (no se sabe
+    // si lleva valor) lo deja oculto.
+    if matches!(prog.as_str(), "docker" | "podman" | "nerdctl" | "docker-compose") {
+        let compose = prog == "docker-compose" || args.first().is_some_and(|a| a.text == "compose");
+        let verb_at = if prog == "docker-compose" { 0 } else { compose as usize };
+        // Opciones de compose antes del verbo (`-f archivo`, `-p proyecto`).
+        let mut i = verb_at;
+        while compose && i < args.len() && args[i].text.starts_with('-') {
+            i += if matches!(args[i].text.as_str(), "-f" | "--file" | "-p" | "--project-name" | "--profile" | "--env-file" | "--project-directory") { 2 } else { 1 };
+        }
+        if args.get(i).is_some_and(|a| a.text == "exec") {
+            const VAL: &[&str] = &["-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "--detach-keys", "--index"];
+            const FLAG: &[&str] = &["-i", "-t", "-it", "-ti", "-d", "-T", "--interactive", "--tty", "--detach", "--privileged", "--no-TTY"];
+            i += 1;
+            while i < args.len() && args[i].text.starts_with('-') {
+                let t = args[i].text.as_str();
+                let name = t.split('=').next().unwrap_or(t);
+                if VAL.contains(&name) {
+                    i += if t.contains('=') { 1 } else { 2 };
+                } else if FLAG.contains(&t) {
+                    i += 1;
+                } else {
+                    simple.hidden = Some(format!("`{prog} exec {t}`: cannot tell which command runs"));
+                    out.push(simple);
+                    return Ok(());
+                }
+            }
+            // args[i] es el contenedor o servicio; lo que sigue, el comando.
+            if i + 1 >= args.len() {
+                out.push(simple);
+                return Ok(());
+            }
+            return wrap(simple, args[i + 1..].to_vec(), out, depth);
         }
     }
     // `ip netns exec NS programa ...` corre un comando dentro de un namespace.
@@ -745,6 +810,8 @@ fn expand(mut simple: Simple, out: &mut Vec<Simple>, depth: usize) -> Result<(),
             Some(w) => {
                 let chars: Vec<char> = w.text.chars().collect();
                 parse_into(&chars, out, depth + 1)?;
+                // Lo de adentro ya se reviso: la shell es solo el envoltorio.
+                simple.wrapper = true;
             }
             None if !positional => {
                 let fed = stdin_piped || simple.redirs.iter().any(|r| r.op.starts_with('<'));

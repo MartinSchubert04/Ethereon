@@ -55,7 +55,7 @@ async fn acceptance() {
             port: 2222,
             user: "tester".into(),
             credential: "bastion-key".into(),
-            policy: Some(Policy { mode: Mode::ReadOnly, ..Default::default() }),
+            policy: Some(Policy { mode: Mode::Inspect, ..Default::default() }),
             ..Default::default()
         });
         d.hosts.push(Host {
@@ -203,7 +203,7 @@ async fn file_transfer() {
             port: 2222,
             user: "tester".into(),
             credential: "bastion-key".into(),
-            policy: Some(Policy { mode: Mode::ReadOnly, files: true, ..Default::default() }),
+            policy: Some(Policy { mode: Mode::Inspect, files: true, ..Default::default() }),
             ..Default::default()
         });
         d.hosts.push(Host {
@@ -308,7 +308,7 @@ async fn file_transfer() {
     let r = b.agent_download(&ctx, "bastion", "/etc/hostname", "which box").await.unwrap();
     assert!(!r.content.trim().is_empty());
     let e = b.agent_upload(&ctx, "bastion", "/tmp/x", Some("x"), None, false, "x").await.unwrap_err().to_string();
-    assert!(e.contains("read-only"), "{e}");
+    assert!(e.contains("inspect"), "{e}");
 
     // Aprobacion: la persona ve archivo, direccion y tamano; aprueba uno y rechaza otro.
     set_policy(&b, "app", Policy { mode: Mode::Approval, files: true, ..Default::default() });
@@ -362,7 +362,7 @@ async fn mcp_over_http() {
             port: 2222,
             user: "tester".into(),
             credential: "k".into(),
-            policy: Some(Policy { mode: Mode::ReadOnly, ..Default::default() }),
+            policy: Some(Policy { mode: Mode::Inspect, ..Default::default() }),
             ..Default::default()
         });
         Ok(())
@@ -405,7 +405,7 @@ async fn mcp_over_http() {
     // Archivos por MCP: las herramientas existen, list_hosts dice que el host las tiene, y
     // en solo lectura se baja (enmascarado) pero no se sube.
     assert!(tools.contains("\"download\"") && tools.contains("\"upload\""));
-    set_policy(&b, "bastion", Policy { mode: Mode::ReadOnly, files: true, ..Default::default() });
+    set_policy(&b, "bastion", Policy { mode: Mode::Inspect, files: true, ..Default::default() });
     let call = |id: u32, name: &str, args: serde_json::Value| {
         post(serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}), &token)
     };
@@ -415,7 +415,7 @@ async fn mcp_over_http() {
     println!("{}", down.lines().last().unwrap());
     assert!(down.contains(r#"\"content\""#) && down.contains(r#""isError":false"#), "{down}");
     let up = call(7, "upload", serde_json::json!({"host":"bastion","path":"/tmp/x","content":"hi","reason":"x"})).await;
-    assert!(up.contains("read-only") && up.contains(r#""isError":true"#), "{up}");
+    assert!(up.contains("inspect mode") && up.contains(r#""isError":true"#), "{up}");
     let ssh = call(8, "download", serde_json::json!({"host":"bastion","path":"~/.ssh/authorized_keys","reason":"x"})).await;
     assert!(ssh.contains("path:.ssh") && !ssh.contains("/home/tester") && !ssh.contains("127.0.0.1"), "{ssh}");
     let bad = post(serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}), "eth_wrong").await;
