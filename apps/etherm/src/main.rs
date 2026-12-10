@@ -18,6 +18,8 @@ mod os;
 mod pty;
 mod render;
 mod sixel;
+mod splash;
+mod sysinfo;
 mod view;
 
 use std::cell::RefCell;
@@ -1070,6 +1072,9 @@ fn run() -> Result<(), String> {
     let hud = args.iter().position(|a| a == "--hud").map(|i| args.remove(i)).is_some();
     let shell = pty::resolve(&args)?;
     let style = config::load();
+    // Splash de athanor: se arma en otro hilo mientras se crea la ventana (ver splash.rs).
+    let cwd = splash::start_dir(&shell, cwd);
+    let splash = splash::start(&shell, cwd.as_deref(), style.cols, style.rows);
 
     let hwnd = unsafe { create_window(&style)? };
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
@@ -1089,6 +1094,10 @@ fn run() -> Result<(), String> {
     let shared = Arc::new(Shared::new(style.palette.clone()));
     let (tx, rx) = std::sync::mpsc::channel();
     let emu = Arc::new(Mutex::new(Emu::new(cols, rows, Listener { tx: tx.clone(), shared: shared.clone() })));
+    // El splash entra en la grilla antes que la shell: ConPTY hereda el cursor (debajo del grabado).
+    if let Some(bytes) = splash.wait() {
+        emu.lock().unwrap().feed(&bytes);
+    }
     let wake = Arc::new(AtomicBool::new(false));
     let h = hwnd.0 as isize;
     let (w1, h1, h2) = (wake.clone(), h, h);
