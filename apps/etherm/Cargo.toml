@@ -51,5 +51,16 @@ windows = { version = "0.61", features = [
 ] }
 windows-numerics = "0.2"
 
+# Solo para examples/startbench.rs (la medicion de arranque).
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.61", features = [
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Performance",
+  "Win32_System_SystemInformation",
+  "Win32_UI_Accessibility",
+] }
+
 [build-dependencies]
 embed-resource = "3"
