@@ -1087,7 +1087,7 @@ fn run() -> Result<(), String> {
     unsafe {
         let mut rc = RECT { left: 0, top: 0, right: (cols as u32 * m.cell_w + 2 * pad) as i32, bottom: (rows as u32 * m.cell_h + 2 * pad) as i32 };
         let _ = AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi);
-        let _ = SetWindowPos(hwnd, None, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER);
+        let _ = SetWindowPos(hwnd, None, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         os::caption(hwnd, style.palette.bg, style.palette.fg, style.palette.light);
     }
 
