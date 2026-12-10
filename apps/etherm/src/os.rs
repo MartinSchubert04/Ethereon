@@ -77,6 +77,6 @@ pub fn caption(hwnd: HWND, bg: u32, fg: u32, light: bool) {
 
 pub fn error(msg: &str) {
     unsafe {
-        MessageBoxW(None, &HSTRING::from(msg), &HSTRING::from("Ether"), MB_OK | MB_ICONERROR);
+        MessageBoxW(None, &HSTRING::from(msg), &HSTRING::from("Etherm"), MB_OK | MB_ICONERROR);
     }
 }

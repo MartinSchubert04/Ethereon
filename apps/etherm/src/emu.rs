@@ -1,4 +1,4 @@
-//! Emulacion: la grilla de `alacritty_terminal` mas lo que esa libreria no hace y Ether si.
+//! Emulacion: la grilla de `alacritty_terminal` mas lo que esa libreria no hace y Etherm si.
 //!
 //! Los bytes de la shell pasan por `feed`, que los manda al parser tal cual salvo dos cosas:
 //! - **Sixel** (`ESC P ... q ... ESC \`): se decodifica aca y la imagen se escribe en la grilla

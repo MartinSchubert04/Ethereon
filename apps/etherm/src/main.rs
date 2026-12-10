@@ -1,5 +1,5 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
-//! Ether: terminal nativa de Windows para PowerShell, bash, WSL y cmd.
+//! Etherm: terminal nativa de Windows para PowerShell, bash, WSL y cmd.
 //!
 //! Una ventana Win32 sin frameworks, la shell en una ConPTY, la emulacion de `alacritty_terminal` y
 //! un renderer propio de Direct3D 11 (ver render.rs). Se ve como el PowerShell del usuario (la
@@ -258,7 +258,7 @@ impl App {
     /// Titulo, campana y portapapeles que dejo el parser.
     fn after_output(&mut self) {
         if self.shared.title_dirty.swap(false, Ordering::AcqRel) {
-            let t = self.shared.title.lock().unwrap().clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Ether".into());
+            let t = self.shared.title.lock().unwrap().clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Etherm".into());
             unsafe {
                 let _ = SetWindowTextW(self.hwnd, &HSTRING::from(t));
             }
@@ -1047,7 +1047,7 @@ fn run() -> Result<(), String> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
     }
-    // ether [shell] [--cwd carpeta]
+    // etherm [shell] [--cwd carpeta]
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut cwd: Option<PathBuf> = None;
     if let Some(i) = args.iter().position(|a| a == "--cwd") {
@@ -1201,11 +1201,11 @@ unsafe fn create_window(style: &Style) -> Result<HWND, String> {
         hIcon: icon.unwrap_or_default(),
         hIconSm: icon.unwrap_or_default(),
         hCursor: LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
-        lpszClassName: w!("EtherWindow"),
+        lpszClassName: w!("EthermWindow"),
         ..Default::default()
     };
     RegisterClassExW(&class);
     let _ = style;
-    CreateWindowExW(WINDOW_EX_STYLE(0), w!("EtherWindow"), w!("Ether"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, None, None, Some(hinst), None)
+    CreateWindowExW(WINDOW_EX_STYLE(0), w!("EthermWindow"), w!("Etherm"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, None, None, Some(hinst), None)
         .map_err(|e| format!("Could not create the window: {e}"))
 }

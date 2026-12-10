@@ -24,7 +24,7 @@ a single small process remains in the tray that keeps serving the agent.
 | 4 | Full interface with terminal | Svelte 5: Termius-style hosts by group, keychain, rules with "test a command", approvals, agents, audit with verification and export, settings. xterm.js terminal over PTY. Four themes (Default, Warp, Poolsuite FM, Haze) with 25 palettes. Custom title bar with Termius-style tabs, keyboard shortcuts, and the window comes back with the same position, size and maximized state. Import `~/.ssh/config`, key files and Bitwarden; export OpenSSH (Termius), Bitwarden, CSV, JSON and encrypted backup | `svelte-check` clean. Screenshots of each view and of the four themes driving the WebView through DevTools. Terminal tested through the bastion | Done |
 | 5 | Publishing | GitHub repo, CI (`desktop.yml`: tests, types and build), Release by tag with signed installer and automatic updates (`updater.rs`) | The first push runs the full CI | Done. The `TAURI_SIGNING_PRIVATE_KEY` secret is loaded and releases publish `latest.json` |
 | 6 | Serial console | `serial.rs`: second transport (console cable for switches, APs, routers). `Host::transport` (SSH or Serial, old vaults are read as SSH) with port, baud rate, 8N1, prompt pattern, timeout and login and `enable` credentials. Prompt-based `exec` (no exit code: reads up to the prompt, discards the echo, answers `--More--`), one port per host shared between the terminal and the agent, closed on lock. Same rules, approvals, masking and audit; base read-only list for network gear (`show`, `display`, `get`...), replaceable by the host's or group's. Form with SSH / Serial selector and port list; raw terminal | `serial` tests on a fake in-memory port (prompt, pagers, login, `enable`, timeout, truncation) and an end-to-end one in `broker` (login + `enable` + masked command, read-only, no port in `list_hosts`). **Not tested with real hardware**: see "Pending" | Code done; still needs testing with a cable |
-| 7 | Ether, native terminal | `apps/ether`: Win32 window + ConPTY + `alacritty_terminal` + a refterm-style Direct3D 11 renderer (glyph atlas, one pixel shader). PowerShell, Git Bash, WSL, cmd. The user's athanor style with live reload, Sixel, output highlighting, links, search, zoom, performance panel. See [apps/ether/README.md](../apps/ether/README.md) | Unit tests (`cargo test -p ether`). Screenshots of the splash, PSReadLine colors, highlighting, selection, links, Unicode/emoji/Nerd icons, Git Bash, WSL with `less`. 16.5 MB `type`: 10.2 s vs 11.5 s in Windows Terminal, 93 vs 129 MB | Phase 1 done; waiting for the user's test to decide on phase 2 |
+| 7 | Etherm, native terminal | `apps/etherm`: Win32 window + ConPTY + `alacritty_terminal` + a refterm-style Direct3D 11 renderer (glyph atlas, one pixel shader). PowerShell, Git Bash, WSL, cmd. The user's athanor style with live reload, Sixel, output highlighting, links, search, zoom, performance panel. See [apps/etherm/README.md](../apps/etherm/README.md) | Unit tests (`cargo test -p etherm`). Screenshots of the splash, PSReadLine colors, highlighting, selection, links, Unicode/emoji/Nerd icons, Git Bash, WSL with `less`. 16.5 MB `type`: 10.2 s vs 11.5 s in Windows Terminal, 93 vs 129 MB | Phase 1 done; waiting for the user's test to decide on phase 2 |
 
 ### Pending
 
@@ -36,24 +36,24 @@ Ordered by how much they contribute versus how much they cost.
 | Serial console: have the terminal warn if the automatic login failed | 6 | On connect, `test_host` attempts the login and `enable` (`serial::ready`) and the console opens anyway even if there's no prompt (device off, booting); today the reason only ends up in "Show logs" |
 | Serial console: commands that ask for confirmation (`reload`, `write erase`) | 6 | They hit the timeout. If needed, a list of answers to prompts (`[confirm]` → Enter) configurable per host |
 
-### Parked: Ether, a native terminal
+### Parked: Etherm, a native terminal
 
-The idea: a terminal of my own called Ether that opens like PowerShell does today, runs PowerShell and
+The idea: a terminal of my own called Etherm that opens like PowerShell does today, runs PowerShell and
 bash (Git Bash, WSL, cmd too), and is highly optimized like refterm (Casey Muratori's "How fast should an
 unoptimized terminal run?"). At minimum it looks like my current PowerShell (athanor: Srcery palette,
 PxPlus IBM VGA 8x16, oh-my-posh, the Sixel splash) and adds what good custom terminals have: output
 highlighting, links, search.
 
-Phase 1 is built and pushed on the `ether` branch (`apps/ether`, see its README): Win32 window, ConPTY,
+Phase 1 is built and pushed on the `etherm` branch (`apps/etherm`, see its README): Win32 window, ConPTY,
 `alacritty_terminal`, a Direct3D 11 renderer with a glyph atlas and one pixel shader, the athanor style with
 live reload, Sixel, highlighting, Ctrl click links, search, zoom, a performance panel. 16.5 MB `type`:
 10.2 s vs 11.5 s in Windows Terminal, 93 vs 129 MB; 0.3 ms per frame. Not merged and not versioned.
 
 | Next | Notes |
 |---|---|
-| Phase 1 test | Use it as the main PowerShell for a day: typing feel, search, zoom, Ctrl Shift N, `theme`, `ether wsl` with vim / htop. Decide whether to continue |
-| Phase 2 | Tabs and splits, SSH hosts from the vault (through Ethereon, never a credential to Ether), OSC 133 prompt marks, default terminal (`ITerminalHandoff`), IME position, UI Automation |
-| Before merging | Rebase `ether` on `main`; its own version and release, separate from Ethereon's |
+| Phase 1 test | Use it as the main PowerShell for a day: typing feel, search, zoom, Ctrl Shift N, `theme`, `etherm wsl` with vim / htop. Decide whether to continue |
+| Phase 2 | Tabs and splits, SSH hosts from the vault (through Ethereon, never a credential to Etherm), OSC 133 prompt marks, default terminal (`ITerminalHandoff`), IME position, UI Automation |
+| Before merging | Rebase `etherm` on `main`; its own version and release, separate from Ethereon's |
 
 ### Stage 3, how to approach it
 
@@ -70,11 +70,11 @@ live reload, Sixel, highlighting, Ctrl click links, search, zoom, a performance 
 
 | Decision | Discarded alternative | Reason |
 |---|---|---|
-| Ether: `alacritty_terminal` for the emulation | Writing a VT parser and grid | The renderer is the part worth owning; a complete, tested xterm emulation is months of work |
-| Ether: Direct3D 11 + DirectWrite, one full-screen pixel shader over a cell buffer (refterm) | wgpu, or Direct2D drawing text runs | No per-glyph geometry, no breaks per color: the frame cost does not depend on the content (0.3 ms) |
-| Ether: Sixel stored as private-use cells (plane 16) carrying the image id in the foreground color | A separate image list anchored to lines | The image scrolls, goes to history and is erased with the text without tracking anything. Plane 15 is taken by Nerd Font's Material icons |
-| Ether: answer DA1 like Windows Terminal (`61;4;22`) | `alacritty_terminal`'s VT102 answer | ConPTY strips every color if the terminal does not report color (22) |
-| Ether: frames paced to the monitor refresh with a high-resolution waitable timer | Relying on `Present` to block | An occluded window does not block on `Present`: it drew 3000 fps and used 16 s of CPU on a 10 s flood (5 s paced) |
+| Etherm: `alacritty_terminal` for the emulation | Writing a VT parser and grid | The renderer is the part worth owning; a complete, tested xterm emulation is months of work |
+| Etherm: Direct3D 11 + DirectWrite, one full-screen pixel shader over a cell buffer (refterm) | wgpu, or Direct2D drawing text runs | No per-glyph geometry, no breaks per color: the frame cost does not depend on the content (0.3 ms) |
+| Etherm: Sixel stored as private-use cells (plane 16) carrying the image id in the foreground color | A separate image list anchored to lines | The image scrolls, goes to history and is erased with the text without tracking anything. Plane 15 is taken by Nerd Font's Material icons |
+| Etherm: answer DA1 like Windows Terminal (`61;4;22`) | `alacritty_terminal`'s VT102 answer | ConPTY strips every color if the terminal does not report color (22) |
+| Etherm: frames paced to the monitor refresh with a high-resolution waitable timer | Relying on `Present` to block | An occluded window does not block on `Present`: it drew 3000 fps and used 16 s of CPU on a 10 s flood (5 s paced) |
 | Tauri 2 + Svelte 5 | Tauri + React (the spec) | It's Haze's stack: same way of working, less JavaScript, and the window is destroyed on close just like there |
 | Rust with `russh` | Go with `x/crypto/ssh` | A single language with Tauri: the broker is a crate the app links, no second process |
 | `russh` with `ring` | `aws-lc-rs` (the default) | `aws-lc-rs` needs NASM to build on Windows |

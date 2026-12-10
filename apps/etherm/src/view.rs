@@ -1,5 +1,5 @@
 //! Arma el cuadro: de la grilla de la emulacion al arreglo de celdas que sube el renderer
-//! (colores ya resueltos, glifo del atlas, marcas), mas lo que Ether dibuja encima: seleccion,
+//! (colores ya resueltos, glifo del atlas, marcas), mas lo que Etherm dibuja encima: seleccion,
 //! cursor, enlace bajo el mouse, resaltado, coincidencias de la busqueda y los paneles.
 
 use alacritty_terminal::grid::Dimensions;
@@ -315,7 +315,7 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
         }
     }
 
-    // Paneles de Ether encima de la grilla.
+    // Paneles de Etherm encima de la grilla.
     let panel_bg = mix(pal.bg, pal.fg, 0.10);
     if let Some(s) = &v.search {
         let status = if s.query.is_empty() {

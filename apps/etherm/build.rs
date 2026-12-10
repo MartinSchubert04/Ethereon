@@ -3,16 +3,16 @@
 use std::path::{Path, PathBuf};
 
 fn main() {
-    println!("cargo:rerun-if-changed=ether.rc");
-    println!("cargo:rerun-if-changed=ether.ico");
-    println!("cargo:rerun-if-changed=ether.manifest");
+    println!("cargo:rerun-if-changed=etherm.rc");
+    println!("cargo:rerun-if-changed=etherm.ico");
+    println!("cargo:rerun-if-changed=etherm.manifest");
     if std::env::var("CARGO_CFG_WINDOWS").is_err() {
         return;
     }
-    embed_resource::compile("ether.rc", embed_resource::NONE).manifest_optional().unwrap();
+    embed_resource::compile("etherm.rc", embed_resource::NONE).manifest_optional().unwrap();
 
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    // OUT_DIR = target/<perfil>/build/ether-<hash>/out
+    // OUT_DIR = target/<perfil>/build/etherm-<hash>/out
     let Some(dir) = out.ancestors().nth(3) else { return };
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../desktop/src-tauri/conpty");
     for f in ["conpty.dll", "OpenConsole.exe"] {

@@ -1,5 +1,5 @@
-//! Estilo de Ether. Sale de la config de athanor del usuario (`~/.config/athanor`), la misma que
-//! `theme` aplica a Windows Terminal y WezTerm, asi Ether se ve igual que su PowerShell: paleta de
+//! Estilo de Etherm. Sale de la config de athanor del usuario (`~/.config/athanor`), la misma que
+//! `theme` aplica a Windows Terminal y WezTerm, asi Etherm se ve igual que su PowerShell: paleta de
 //! `palettes.json`, fuente PxPlus IBM VGA 8x16 con Hack Nerd Font Mono para los iconos, sin
 //! suavizado, cursor de bloque y 8 px de margen. Con el tema illusi0n (o sin esos archivos) usa
 //! Dark+ con Hack Nerd Font Mono, como Windows Terminal en ese caso.
@@ -16,7 +16,7 @@ pub struct Palette {
     pub fg: u32,
     pub cursor: u32,
     pub selection: u32,
-    /// Para textos secundarios de Ether (la barra de busqueda, el panel de rendimiento).
+    /// Para textos secundarios de Etherm (la barra de busqueda, el panel de rendimiento).
     pub dim: u32,
     pub accent: u32,
     pub ansi: [u32; 16],

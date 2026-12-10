@@ -1,4 +1,4 @@
-# Ether
+# Etherm
 
 A native Windows terminal for PowerShell, Git Bash, WSL and cmd. No WebView: a Win32 window, the shell
 in a ConPTY, `alacritty_terminal` for the emulation and a Direct3D 11 renderer of its own, built like
@@ -11,18 +11,18 @@ Status: **phase 1, a prototype to try out** (see "Phase 1 test" below and stage 
 ## Usage
 
 ```
-ether                  PowerShell 7 (Windows PowerShell if pwsh is not installed)
-ether bash             Git Bash
-ether wsl              WSL, starting in ~
-ether cmd              Command Prompt
-ether powershell       Windows PowerShell 5.1
-ether -- prog args     any other program
-ether --cwd C:\dir     start in that folder (combines with any of the above)
-ether --hud            start with the performance panel on
+etherm                  PowerShell 7 (Windows PowerShell if pwsh is not installed)
+etherm bash             Git Bash
+etherm wsl              WSL, starting in ~
+etherm cmd              Command Prompt
+etherm powershell       Windows PowerShell 5.1
+etherm -- prog args     any other program
+etherm --cwd C:\dir     start in that folder (combines with any of the above)
+etherm --hud            start with the performance panel on
 ```
 
-The shell gets `TERM_PROGRAM=Ether` and `COLORTERM=truecolor`. The PowerShell profile and athanor's
-splash check for `Ether` to pick the athanor theme and show the engraving with Sixel.
+The shell gets `TERM_PROGRAM=Etherm` and `COLORTERM=truecolor`. The PowerShell profile and athanor's
+splash check for `Etherm` to pick the athanor theme and show the engraving with Sixel.
 
 ## Keys
 
@@ -46,7 +46,7 @@ splash check for `Ether` to pick the athanor theme and show the engraving with S
 Read from `~/.config/athanor` (`theme`, `palette`, `palettes.json`), the files `theme` writes. With the
 athanor theme: the palette's colors, PxPlus IBM VGA 8x16 with Hack Nerd Font Mono for icons, no
 antialiasing, block cursor, 8 px padding, 164x46 cells. With illusi0n or without those files: Dark+ and
-Hack Nerd Font Mono. Ether checks those files every 250 ms and reloads like Windows Terminal does.
+Hack Nerd Font Mono. Etherm checks those files every 250 ms and reloads like Windows Terminal does.
 
 ## How it works
 
@@ -73,27 +73,27 @@ keystroke echo is drawn immediately.
 
 ## Debugging
 
-`ETHER_TRACE=file` saves everything the shell sends, byte for byte.
+`ETHERM_TRACE=file` saves everything the shell sends, byte for byte.
 
 ## Numbers (December 2026, release, 164x46, `cmd /c type` of a 16.5 MB file from pwsh -NoProfile)
 
 | | Time | Memory (working set) |
 |---|---|---|
-| Ether | 10.2 s | 93 MB |
+| Etherm | 10.2 s | 93 MB |
 | Windows Terminal 1.25 | 11.5 s | 129 MB |
 
 Both are capped by ConPTY (see the terminal-perf notes): the renderer is not the bottleneck for local
-shells. Ether draws at the monitor's refresh rate (180 fps here) at 0.3 ms per frame.
+shells. Etherm draws at the monitor's refresh rate (180 fps here) at 0.3 ms per frame.
 
 ## Phase 1 test
 
 What to try before deciding whether to continue:
 
-1. Open it from the Start menu (`Ether`) or Win+R `ether`, use it a day as the main PowerShell.
+1. Open it from the Start menu (`Etherm`) or Win+R `etherm`, use it a day as the main PowerShell.
 2. Typing feel (latency) compared with Windows Terminal.
-3. The splash, the prompt, `theme umber` and back (Ether should reload by itself).
+3. The splash, the prompt, `theme umber` and back (Etherm should reload by itself).
 4. Selection, copy/paste, right click, Ctrl click on a link, Ctrl Shift F search, zoom.
-5. `ether bash`, `ether wsl` with `vim` / `htop` (mouse, alternate screen, resizing).
+5. `etherm bash`, `etherm wsl` with `vim` / `htop` (mouse, alternate screen, resizing).
 6. Anything that looks different from Windows Terminal.
 
 Known gaps (phase 2): tabs and splits, the agent's terminals from Ethereon (SSH hosts from the vault),

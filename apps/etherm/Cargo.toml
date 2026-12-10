@@ -1,11 +1,11 @@
 [package]
-name = "ether"
+name = "etherm"
 version = "0.1.0"
-description = "Ether: terminal nativa (Win32 + Direct3D 11) para PowerShell, bash, WSL y cmd"
+description = "Etherm: terminal nativa (Win32 + Direct3D 11) para PowerShell, bash, WSL y cmd"
 edition = "2021"
 
 [[bin]]
-name = "ether"
+name = "etherm"
 path = "src/main.rs"
 
 [dependencies]

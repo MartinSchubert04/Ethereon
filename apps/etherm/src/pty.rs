@@ -1,5 +1,5 @@
 //! La shell en una ConPTY. Usa el `conpty.dll` + `OpenConsole.exe` de Windows Terminal que van
-//! al lado de `ether.exe` (los copia build.rs): el ConPTY de Windows descarta Sixel.
+//! al lado de `etherm.exe` (los copia build.rs): el ConPTY de Windows descarta Sixel.
 //!
 //! Tres hilos: el lector (bytes de la shell -> emulacion, y avisa a la ventana), el escritor
 //! (teclas y respuestas -> shell, asi la ventana nunca se traba si la shell no lee) y el que espera
@@ -30,8 +30,8 @@ fn env_path(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).map(PathBuf::from)
 }
 
-/// `ether` abre PowerShell 7 (o Windows PowerShell si no esta); `ether bash`, `wsl`, `cmd`,
-/// `powershell`; `ether -- programa args` corre cualquier otra cosa.
+/// `etherm` abre PowerShell 7 (o Windows PowerShell si no esta); `etherm bash`, `wsl`, `cmd`,
+/// `powershell`; `etherm -- programa args` corre cualquier otra cosa.
 pub fn resolve(args: &[String]) -> Result<Shell, String> {
     let sys = env_path("SystemRoot").unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("System32");
     let winps = sys.join(r"WindowsPowerShell\v1.0\powershell.exe");
@@ -96,10 +96,10 @@ pub fn spawn(
         cmd.cwd(dir);
     }
     // El perfil de PowerShell y el splash de athanor eligen tema e imagen con esto.
-    cmd.env("TERM_PROGRAM", "Ether");
+    cmd.env("TERM_PROGRAM", "Etherm");
     cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
     cmd.env("COLORTERM", "truecolor");
-    // Si Ether se abrio desde Windows Terminal, la shell no tiene que creer que corre ahi.
+    // Si Etherm se abrio desde Windows Terminal, la shell no tiene que creer que corre ahi.
     cmd.env_remove("WT_SESSION");
     cmd.env_remove("WT_PROFILE_ID");
     if shell.name == "bash" {
@@ -113,8 +113,8 @@ pub fn spawn(
     let received = Arc::new(AtomicU64::new(0));
     let got = received.clone();
     let output = wake.output;
-    // ETHER_TRACE=archivo guarda todo lo que manda la shell, tal cual (para depurar la emulacion).
-    let mut trace = std::env::var_os("ETHER_TRACE").and_then(|p| std::fs::File::create(p).ok());
+    // ETHERM_TRACE=archivo guarda todo lo que manda la shell, tal cual (para depurar la emulacion).
+    let mut trace = std::env::var_os("ETHERM_TRACE").and_then(|p| std::fs::File::create(p).ok());
     std::thread::Builder::new()
         .name("pty-read".into())
         .spawn(move || {
