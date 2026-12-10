@@ -861,6 +861,10 @@ mod tests {
             let out = render(&inp, 164, 46, Now::current()).unwrap();
             let t3 = t0.elapsed();
             println!("sysinfo {:?}  prepare (sysinfo + files) {:?}  render {:?}  ({} bytes) {:?}", t1, t2 - t1, t3 - t2, out.len(), sys.class);
+            // SPLASH_DUMP=archivo guarda la salida, para compararla byte a byte con la de splash.ps1.
+            if let Some(p) = std::env::var_os("SPLASH_DUMP") {
+                std::fs::write(p, &out).unwrap();
+            }
         }
     }
 }
