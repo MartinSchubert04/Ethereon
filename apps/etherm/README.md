@@ -75,6 +75,10 @@ keystroke echo is drawn immediately.
 
 `ETHERM_TRACE=file` saves everything the shell sends, byte for byte.
 
+`ETHERM_TEST=1` is for automated tests: the window appears without being activated, at the bottom of the
+z-order, and errors go to stderr instead of a dialog, so it never takes focus or covers anything. Capture
+it with `PrintWindow(hwnd, PW_RENDERFULLCONTENT)`, which works for covered windows.
+
 ## Numbers (December 2026, release, 164x46, `cmd /c type` of a 16.5 MB file from pwsh -NoProfile)
 
 | | Time | Memory (working set) |

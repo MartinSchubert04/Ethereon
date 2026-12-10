@@ -1034,9 +1034,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
+/// ETHERM_TEST=1: ventana de prueba, nunca toma el foco (ver `run`).
+fn test_mode() -> bool {
+    std::env::var_os("ETHERM_TEST").is_some_and(|v| v == "1")
+}
+
 fn main() {
     if let Err(e) = run() {
-        os::error(&e);
+        // En modo prueba, sin cuadro de dialogo (se activaria).
+        if test_mode() {
+            eprintln!("{e}");
+        } else {
+            os::error(&e);
+        }
     }
     // Los hilos de la consola pueden estar bloqueados leyendo: se sale sin esperarlos.
     std::process::exit(0);
@@ -1147,7 +1157,14 @@ fn run() -> Result<(), String> {
     APP.with(|a| *a.borrow_mut() = Some(app));
 
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        // ETHERM_TEST=1 (pruebas automaticas): la ventana aparece sin activarse y al fondo de todo,
+        // asi no le saca el foco ni le tapa nada al usuario. Se captura con PrintWindow.
+        if test_mode() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
         let fg = GetForegroundWindow() == hwnd;
         with_app(|a| {
             a.v.focused = fg;
