@@ -149,10 +149,10 @@ struct App {
     in_modal: bool,
 }
 
-/// Duracion de un refresco del monitor (DWM); 60 Hz si no se puede saber.
-/// Duracion de un refresco del monitor de la ventana, segun su modo de video (180 Hz aca). No se
-/// usa la frecuencia que informa DWM: con refresco dinamico (en bateria) baja a 30 Hz cuando nada
-/// se mueve y la ventana quedaba dibujando a 30 cuadros para siempre. 60 Hz si no se puede saber.
+/// Duracion de un refresco del monitor de la ventana, segun su modo de video; 60 Hz si no se puede
+/// saber. No se usa la frecuencia que informa DWM: en una de las mediciones informaba 32 Hz con un
+/// monitor mas rapido y cada cuadro esperaba hasta 31 ms (docs/etherm-perf.md). Por escritorio
+/// remoto las dos dicen lo mismo (32 Hz).
 fn refresh_interval(hwnd: HWND) -> Duration {
     use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY};
     let hz = unsafe {
