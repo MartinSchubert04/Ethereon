@@ -12,7 +12,7 @@
 
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
 use windows::core::PCWSTR;
@@ -103,11 +103,16 @@ pub fn hand_off(req: &Request) -> bool {
 
 static HWND_: AtomicIsize = AtomicIsize::new(0);
 static PENDING: Mutex<Option<Request>> = Mutex::new(None);
+/// El repuesto se mostro por el atajo: el hilo del pipe tiene que soltarlo (ver `retire`).
+static GONE: AtomicBool = AtomicBool::new(false);
+static SERVER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+static TEST_PIPE: AtomicBool = AtomicBool::new(false);
 
 /// Del lado del repuesto: abre el pipe (si ya hay otro repuesto, `false`) y espera en otro hilo.
 /// Cuando llega un pedido le avisa a la ventana con `msg` (ver `set_window`).
 pub fn serve(msg: u32, test: bool) -> bool {
     let name = pipe_name(test);
+    TEST_PIPE.store(test, Ordering::Release);
     let h = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
@@ -124,12 +129,19 @@ pub fn serve(msg: u32, test: bool) -> bool {
         return false;
     }
     let h = h.0 as isize;
-    std::thread::Builder::new()
+    let t = std::thread::Builder::new()
         .name("spare".into())
         .spawn(move || {
             let h = HANDLE(h as *mut _);
             loop {
                 let connected = unsafe { ConnectNamedPipe(h, None) }.is_ok() || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                if GONE.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = DisconnectNamedPipe(h);
+                        let _ = CloseHandle(h);
+                    }
+                    return;
+                }
                 let mut len = [0u8; 4];
                 let req = if connected && read_exact(h, &mut len) && u32::from_le_bytes(len) <= 8192 {
                     let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
@@ -159,8 +171,31 @@ pub fn serve(msg: u32, test: bool) -> bool {
                 }
                 return;
             }
-        })
-        .is_ok()
+        });
+    match t {
+        Ok(t) => {
+            *SERVER.lock().unwrap() = Some(t);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// El repuesto se mostro sin pedido por el pipe (el atajo global): suelta el pipe, asi el repuesto
+/// siguiente lo puede abrir. Despierta al hilo conectandose y espera a que lo cierre.
+pub fn retire() {
+    let Some(t) = SERVER.lock().unwrap().take() else { return };
+    if t.is_finished() {
+        return;
+    }
+    GONE.store(true, Ordering::Release);
+    let name = pipe_name(TEST_PIPE.load(Ordering::Acquire));
+    unsafe {
+        if let Ok(h) = CreateFileW(PCWSTR(name.as_ptr()), (GENERIC_READ | GENERIC_WRITE).0, FILE_SHARE_NONE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) {
+            let _ = CloseHandle(h);
+        }
+    }
+    let _ = t.join();
 }
 
 /// La ventana del repuesto ya existe y puede recibir el aviso.

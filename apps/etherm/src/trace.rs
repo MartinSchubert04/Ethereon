@@ -140,6 +140,13 @@ pub fn frame_presented() {
     let Some(t) = get() else { return };
     if !t.first.swap(true, Ordering::AcqRel) {
         mark("first-present");
+        // Cuando DWM compuso ese cuadro (lo que se ve en pantalla): DwmFlush espera la proxima
+        // composicion con lo que estaba presentado. En otro hilo, para no frenar la ventana.
+        std::thread::spawn(|| unsafe {
+            if windows::Win32::Graphics::Dwm::DwmFlush().is_ok() {
+                mark("first-composed");
+            }
+        });
     }
     for name in t.built.lock().unwrap().drain(..) {
         mark(&format!("{name}-shown"));
