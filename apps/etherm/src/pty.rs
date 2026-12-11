@@ -7,7 +7,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -68,6 +68,30 @@ pub struct Pty {
     pub tx: Sender<Vec<u8>>,
     /// Bytes que llegaron de la shell (para el panel de rendimiento).
     pub received: Arc<AtomicU64>,
+    /// ConPTY esta a mitad de uno de sus cuadros desde este momento (`now_us`; 0 = no): ver
+    /// `paint_edge`.
+    pub painting: Arc<AtomicI64>,
+}
+
+/// Microsegundos desde que arranco el proceso (nunca 0).
+pub fn now_us() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as i64 + 1
+}
+
+/// ConPTY manda cada cuadro suyo entre `ESC[?25l` (esconde el cursor al empezar a pintar) y
+/// `ESC[?25h` (lo muestra al terminar), muchas veces en varias escrituras: el eco de una tecla
+/// llega en tres pedazos en ~3 ms. Dibujar con el primero gasta el cuadro en un cursor escondido y
+/// el texto espera el refresco siguiente (docs/etherm-perf.md). Devuelve el ultimo borde que hay
+/// en el pedazo: `Some(true)` empezo a pintar, `Some(false)` termino, `None` ninguno.
+pub fn paint_edge(chunk: &[u8]) -> Option<bool> {
+    let last = |pat: &[u8]| chunk.windows(pat.len()).rposition(|w| w == pat);
+    match (last(b"\x1b[?25l"), last(b"\x1b[?25h")) {
+        (Some(l), Some(h)) => Some(l > h),
+        (Some(_), None) => Some(true),
+        (None, Some(_)) => Some(false),
+        (None, None) => None,
+    }
 }
 
 /// Lo que llena el hilo que abre la consola cuando termina (la ventana ya puede estar usando el
@@ -106,7 +130,8 @@ pub fn spawn(shell: &Shell, cwd: Option<&Path>, cols: u16, rows: u16, emu: Arc<M
         pre_done: (Mutex::new(false), Condvar::new()),
     });
     let received = Arc::new(AtomicU64::new(0));
-    let (inner2, got, shell, cwd) = (inner.clone(), received.clone(), shell.clone(), cwd.map(Path::to_path_buf));
+    let painting = Arc::new(AtomicI64::new(0));
+    let (inner2, got, paint, shell, cwd) = (inner.clone(), received.clone(), painting.clone(), shell.clone(), cwd.map(Path::to_path_buf));
     let started = std::thread::Builder::new().name("pty-spawn".into()).spawn(move || {
         if let Some(pre) = pre {
             if let Some(bytes) = pre() {
@@ -122,7 +147,7 @@ pub fn spawn(shell: &Shell, cwd: Option<&Path>, cols: u16, rows: u16, emu: Arc<M
             cv.notify_all();
         }
         let exit = wake.exit;
-        if let Err(e) = open(&shell, cwd.as_deref(), &inner2, emu, got, rx, wake.output) {
+        if let Err(e) = open(&shell, cwd.as_deref(), &inner2, emu, got, paint, rx, wake.output) {
             *ERROR.lock().unwrap() = Some(e);
             exit(SPAWN_FAILED);
             return;
@@ -141,13 +166,14 @@ pub fn spawn(shell: &Shell, cwd: Option<&Path>, cols: u16, rows: u16, emu: Arc<M
         *m.lock().unwrap() = true;
         cv.notify_all();
     }
-    Pty { inner, tx, received }
+    Pty { inner, tx, received, painting }
 }
 
 /// Por que no arranco la ultima shell que fallo (para el mensaje de la pestaña).
 pub static ERROR: Mutex<Option<String>> = Mutex::new(None);
 
-fn open(shell: &Shell, cwd: Option<&Path>, inner: &Inner, emu: Arc<Mutex<Emu>>, got: Arc<AtomicU64>, rx: Receiver<Vec<u8>>, output: Box<dyn Fn() + Send>) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn open(shell: &Shell, cwd: Option<&Path>, inner: &Inner, emu: Arc<Mutex<Emu>>, got: Arc<AtomicU64>, paint: Arc<AtomicI64>, rx: Receiver<Vec<u8>>, output: Box<dyn Fn() + Send>) -> Result<(), String> {
     let size = *inner.size.lock().unwrap();
     let pair = native_pty_system().openpty(size).map_err(|e| format!("Could not create the console: {e}"))?;
     let mut cmd = CommandBuilder::new(&shell.program);
@@ -188,6 +214,13 @@ fn open(shell: &Shell, cwd: Option<&Path>, inner: &Inner, emu: Arc<Mutex<Emu>>, 
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         got.fetch_add(n as u64, Ordering::Relaxed);
+                        match paint_edge(&buf[..n]) {
+                            Some(true) => {
+                                let _ = paint.compare_exchange(0, now_us(), Ordering::AcqRel, Ordering::Acquire);
+                            }
+                            Some(false) => paint.store(0, Ordering::Release),
+                            None => {}
+                        }
                         if let Some(t) = trace.as_mut() {
                             let _ = t.write_all(&buf[..n]);
                         }
@@ -292,5 +325,18 @@ fn wait_pid(pid: u32) -> Option<u32> {
         let ok = GetExitCodeProcess(h, &mut code).is_ok();
         let _ = CloseHandle(h);
         ok.then_some(code)
+    }
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::paint_edge;
+
+    #[test]
+    fn finds_the_last_edge() {
+        assert_eq!(paint_edge(b"\x1b[?25l"), Some(true));
+        assert_eq!(paint_edge(b"\x1b[?25lx\x1b[?25h"), Some(false));
+        assert_eq!(paint_edge(b"\x1b[?25h\x1b[?25l\x1b[42;3H"), Some(true));
+        assert_eq!(paint_edge(b"hello"), None);
     }
 }

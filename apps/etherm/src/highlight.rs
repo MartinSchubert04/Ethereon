@@ -32,7 +32,13 @@ pub struct Highlighter {
     /// Todas las reglas juntas: una sola pasada dice cuales aparecen en la linea (casi siempre
     /// ninguna o una o dos), y solo esas se buscan de verdad.
     set: RegexSet,
+    /// Rangos ya calculados por texto de linea: entre un cuadro y el siguiente cambian una o dos
+    /// lineas y pasar las reglas por las 44 costaba ~3 ms por cuadro (docs/etherm-perf.md). Se
+    /// vacia cuando junta `CACHE` lineas.
+    cache: std::cell::RefCell<std::collections::HashMap<String, Vec<(usize, usize, Tone)>>>,
 }
+
+const CACHE: usize = 1024;
 
 /// Perfil: Windows (PowerShell, cmd) o Linux (bash, WSL).
 #[derive(Clone, Copy, PartialEq)]
@@ -89,11 +95,25 @@ impl Highlighter {
             r(r"\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b", Dim, false),
         ]);
         let set = RegexSet::new(rules.iter().map(|r| r.re.as_str())).expect("reglas de resaltado");
-        Self { rules, set }
+        Self { rules, set, cache: Default::default() }
     }
 
     /// Rangos (en bytes de `text`) a pintar: no se pisan, gana la primera regla.
     pub fn spans(&self, text: &str, out: &mut Vec<(usize, usize, Tone)>) {
+        let mut cache = self.cache.borrow_mut();
+        if let Some(hit) = cache.get(text) {
+            out.clear();
+            out.extend_from_slice(hit);
+            return;
+        }
+        self.spans_uncached(text, out);
+        if cache.len() >= CACHE {
+            cache.clear();
+        }
+        cache.insert(text.to_string(), out.clone());
+    }
+
+    fn spans_uncached(&self, text: &str, out: &mut Vec<(usize, usize, Tone)>) {
         out.clear();
         if text.trim().is_empty() {
             return;

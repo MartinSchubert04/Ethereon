@@ -12,7 +12,7 @@
 
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
 use windows::core::PCWSTR;
@@ -50,13 +50,16 @@ impl Request {
     }
 }
 
-fn pipe_name() -> Vec<u16> {
+/// Por sesion de Windows y usuario. El de prueba (ETHERM_TEST=1) es otro: un `etherm` de verdad
+/// nunca muestra un repuesto de prueba ni al reves.
+fn pipe_name(test: bool) -> Vec<u16> {
     let mut session = 0u32;
     unsafe {
         let _ = windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut session);
     }
     let user = std::env::var("USERNAME").unwrap_or_default();
-    format!(r"\\.\pipe\etherm-spare-{session}-{user}").encode_utf16().chain(std::iter::once(0)).collect()
+    let kind = if test { "-test" } else { "" };
+    format!(r"\\.\pipe\etherm-spare{kind}-{session}-{user}").encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn write_all(h: HANDLE, bytes: &[u8]) -> bool {
@@ -78,14 +81,15 @@ fn read_exact(h: HANDLE, buf: &mut [u8]) -> bool {
 
 /// Del lado del que arranca: si hay un repuesto, se lo pide. `true` = ya se mostro una ventana.
 pub fn hand_off(req: &Request) -> bool {
-    let name = pipe_name();
+    let name = pipe_name(req.test);
     unsafe {
         let Ok(h) = CreateFileW(PCWSTR(name.as_ptr()), (GENERIC_READ | GENERIC_WRITE).0, FILE_SHARE_NONE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) else {
             return false;
         };
         // El repuesto no tiene permiso para pasar al frente: se lo da este, que lo abrio el usuario.
+        // En modo prueba no: nada de la prueba pasa al frente.
         let mut pid = 0;
-        if GetNamedPipeServerProcessId(h, &mut pid).is_ok() {
+        if !req.test && GetNamedPipeServerProcessId(h, &mut pid).is_ok() {
             let _ = AllowSetForegroundWindow(pid);
         }
         let body: Vec<u8> = req.encode().iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -99,11 +103,16 @@ pub fn hand_off(req: &Request) -> bool {
 
 static HWND_: AtomicIsize = AtomicIsize::new(0);
 static PENDING: Mutex<Option<Request>> = Mutex::new(None);
+/// El repuesto se mostro por el atajo: el hilo del pipe tiene que soltarlo (ver `retire`).
+static GONE: AtomicBool = AtomicBool::new(false);
+static SERVER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+static TEST_PIPE: AtomicBool = AtomicBool::new(false);
 
 /// Del lado del repuesto: abre el pipe (si ya hay otro repuesto, `false`) y espera en otro hilo.
 /// Cuando llega un pedido le avisa a la ventana con `msg` (ver `set_window`).
-pub fn serve(msg: u32) -> bool {
-    let name = pipe_name();
+pub fn serve(msg: u32, test: bool) -> bool {
+    let name = pipe_name(test);
+    TEST_PIPE.store(test, Ordering::Release);
     let h = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
@@ -120,12 +129,19 @@ pub fn serve(msg: u32) -> bool {
         return false;
     }
     let h = h.0 as isize;
-    std::thread::Builder::new()
+    let t = std::thread::Builder::new()
         .name("spare".into())
         .spawn(move || {
             let h = HANDLE(h as *mut _);
             loop {
                 let connected = unsafe { ConnectNamedPipe(h, None) }.is_ok() || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                if GONE.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = DisconnectNamedPipe(h);
+                        let _ = CloseHandle(h);
+                    }
+                    return;
+                }
                 let mut len = [0u8; 4];
                 let req = if connected && read_exact(h, &mut len) && u32::from_le_bytes(len) <= 8192 {
                     let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
@@ -155,8 +171,31 @@ pub fn serve(msg: u32) -> bool {
                 }
                 return;
             }
-        })
-        .is_ok()
+        });
+    match t {
+        Ok(t) => {
+            *SERVER.lock().unwrap() = Some(t);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// El repuesto se mostro sin pedido por el pipe (el atajo global): suelta el pipe, asi el repuesto
+/// siguiente lo puede abrir. Despierta al hilo conectandose y espera a que lo cierre.
+pub fn retire() {
+    let Some(t) = SERVER.lock().unwrap().take() else { return };
+    if t.is_finished() {
+        return;
+    }
+    GONE.store(true, Ordering::Release);
+    let name = pipe_name(TEST_PIPE.load(Ordering::Acquire));
+    unsafe {
+        if let Ok(h) = CreateFileW(PCWSTR(name.as_ptr()), (GENERIC_READ | GENERIC_WRITE).0, FILE_SHARE_NONE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) {
+            let _ = CloseHandle(h);
+        }
+    }
+    let _ = t.join();
 }
 
 /// La ventana del repuesto ya existe y puede recibir el aviso.
@@ -168,10 +207,10 @@ pub fn take() -> Option<Request> {
     PENDING.lock().unwrap().take()
 }
 
-/// Lanza el repuesto siguiente (sin la traza de este).
+/// Lanza el repuesto siguiente (sin la traza de este). Hereda el entorno, ETHERM_TEST incluido.
 pub fn spawn_next() {
     let Ok(exe) = std::env::current_exe() else { return };
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--resident").env_remove("ETHERM_STARTUP_TRACE");
+    cmd.arg("--resident=next").env_remove("ETHERM_STARTUP_TRACE");
     let _ = cmd.spawn();
 }

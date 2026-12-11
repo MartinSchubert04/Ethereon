@@ -19,6 +19,7 @@ mod config;
 mod emu;
 mod glyphs;
 mod highlight;
+mod hotkey;
 mod input;
 mod marks;
 mod os;
@@ -71,17 +72,31 @@ const WM_RESIZE_LATER: u32 = WM_APP + 3;
 const WM_SHOW_MENU: u32 = WM_APP + 4;
 /// Alguien pidio una ventana y esta es el repuesto (ver spare.rs).
 const WM_SPARE: u32 = WM_APP + 5;
+/// Un repuesto nuevo pide el atajo global (wparam = su ventana): quien lo tenga lo suelta y le
+/// contesta con `WM_TAKE_HOTKEY` (ver hotkey.rs).
+const WM_GIVE_HOTKEY: u32 = WM_APP + 6;
+const WM_TAKE_HOTKEY: u32 = WM_APP + 7;
+/// El renderer de la placa de video esta listo (ver `switch_gpu`).
+const WM_GPU_READY: u32 = WM_APP + 8;
 /// WM_MOUSELEAVE (no esta en el crate de windows).
 const WM_MOUSELEAVE_: u32 = 0x02A3;
 const TIMER_BLINK: usize = 1;
 const TIMER_TICK: usize = 2;
 /// El repuesto oculto pone al dia el reloj del splash y del prompt cada minuto.
 const TIMER_SPARE: usize = 4;
+/// El repuesto vuelve a probar de registrar el atajo global (lo tenia otro).
+const TIMER_HOTKEY: usize = 5;
 const BLINK_MS: u32 = 530;
+/// Lo maximo que se espera a que ConPTY termine un cuadro suyo antes de dibujar (ver
+/// `request_frame`); sus cuadros tardan hasta ~3.5 ms en llegar enteros aca.
+const PAINT_WAIT: Duration = Duration::from_millis(6);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
+
+/// El renderer de la placa de video, cuando termina de prepararse (ver `run` y `switch_gpu`).
+static GPU: std::sync::Mutex<Option<render::Prepared>> = std::sync::Mutex::new(None);
 
 /// Corre `f` con la app si no esta ocupada (un mensaje que llega mientras la app atiende otro,
 /// por ejemplo WM_SIZE adentro de SetWindowPos, se atiende con el comportamiento por defecto).
@@ -144,7 +159,17 @@ struct App {
     frame_timer: HANDLE,
     /// Es el repuesto oculto (spare.rs): el minuto que muestran su splash y su prompt.
     spare: Option<u64>,
+    /// El atajo global configurado (solo en el repuesto y en la ventana que fue repuesto), si esta
+    /// ventana lo tiene registrado y cuantas veces se probo sin poder.
+    hotkey: Option<hotkey::Combo>,
+    hotkey_held: bool,
+    hotkey_tries: u32,
+    /// Es un repuesto lanzado por otro (`--resident=next`): si el atajo esta ocupado no avisa.
+    next_spare: bool,
     frame_pending: bool,
+    /// Las constantes del ultimo cuadro: con `cells` y `quads` alcanzan para volver a presentarlo
+    /// sin armarlo (el repuesto al mostrarse, ver `show_frame`).
+    last_consts: Option<Consts>,
     last_frame: Instant,
     interval: Duration,
     /// Moviendo o cambiando el tamano: Windows corre su propio bucle y el timer no se atiende.
@@ -213,19 +238,27 @@ impl App {
         Geom { s: self.dpi as f32 / 96.0, w: self.renderer.width, h: self.renderer.height }
     }
 
-    /// Salida nueva: se dibuja ahora o en el proximo refresco.
+    /// Salida nueva: se dibuja ahora o en el proximo refresco. Si ConPTY esta a mitad de un cuadro
+    /// suyo (ver `pty::paint_edge`), se espera el resto, hasta `PAINT_WAIT`: el pedazo que lo
+    /// cierra llega en unos ms y se dibuja apenas llega.
     fn request_frame(&mut self) {
         if self.in_modal {
             self.render();
             return;
         }
         let since = self.last_frame.elapsed();
-        if since >= self.interval {
+        let began = self.tab().pty.painting.load(Ordering::Acquire);
+        let open = (began != 0).then(|| Duration::from_micros((pty::now_us() - began).max(0) as u64)).filter(|d| *d < PAINT_WAIT);
+        if since >= self.interval && open.is_none() {
             self.render();
         } else if !self.frame_pending {
             self.frame_pending = true;
+            let wait = match open {
+                Some(d) if since >= self.interval => PAINT_WAIT - d,
+                _ => self.interval.saturating_sub(since),
+            };
             // En unidades de 100 ns, negativo = relativo a ahora.
-            let due = -(((self.interval - since).as_nanos() / 100) as i64).max(1);
+            let due = -((wait.as_nanos() / 100) as i64).max(1);
             unsafe {
                 let _ = SetWaitableTimer(self.frame_timer, &due, 0, None, None, false);
             }
@@ -299,6 +332,7 @@ impl App {
             self.quads.push(Quad { rect: [x, top, x + w, top + len], fill, radius: w / 2.0, ..Default::default() });
         }
 
+        self.last_consts = Some(consts);
         let drawn = self.renderer.draw(&self.cells, &consts, &self.quads);
         if drawn.is_ok() {
             trace::frame_presented();
@@ -1155,14 +1189,18 @@ impl App {
                 }
                 spare_timer(self.hwnd);
             }
+            TIMER_HOTKEY => self.take_hotkey(),
             TIMER_BLINK => {
-                if self.focused {
+                // El repuesto oculto no parpadea (se muestra con el cursor prendido).
+                if self.focused && self.spare.is_none() {
                     let t = self.tab_mut();
                     t.v.cursor_on = !t.v.cursor_on;
                     self.render();
                 }
             }
             TIMER_TICK => {
+                // Si avisaron durante un movimiento o cambio de tamaño (WM_GPU_READY lo deja).
+                self.try_gpu();
                 let mut dirty = self.tab().emu.lock().unwrap().tick();
                 // Las pestañas siguen la carpeta de su shell.
                 for t in &mut self.tabs {
@@ -1192,6 +1230,28 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// De WARP a la placa de video (ver `run`): mismo cuadro, otro dispositivo. Si no se puede, se
+    /// sigue con WARP.
+    fn try_gpu(&mut self) {
+        if self.renderer.warp && !self.in_modal {
+            let ready = GPU.lock().unwrap().take();
+            if let Some(p) = ready {
+                self.switch_gpu(p);
+            }
+        }
+    }
+
+    fn switch_gpu(&mut self, p: render::Prepared) {
+        trace::mark("gpu-switch");
+        if self.renderer.adopt(p, self.hwnd).is_err() {
+            return;
+        }
+        // Preparado con el estilo y la escala del arranque: los de ahora (zoom, otro monitor, tema).
+        let _ = self.renderer.set_font(&scaled(&self.style, self.zoom), self.dpi);
+        self.render();
+        trace::mark("gpu-switched");
     }
 
     fn toggle_hud(&mut self) {
@@ -1235,11 +1295,7 @@ impl App {
         self.render();
     }
 
-    /// Termino la shell de una pestaña: con codigo 0 se cierra la pestaña; con otro queda el
-    /// aviso hasta Enter o Esc.
-    /// Este es el repuesto y alguien pidio una ventana: se muestra, con el splash al dia (el reloj
-    /// y la carta), le pide a la shell que vuelva a dibujar el prompt (su hora) y lanza el
-    /// repuesto siguiente.
+    /// Este es el repuesto y alguien pidio una ventana por el pipe (un `etherm` sin argumentos).
     fn on_spare(&mut self) {
         let Some(req) = spare::take() else { return };
         if req.quit {
@@ -1248,25 +1304,122 @@ impl App {
             }
             return;
         }
-        if let Some(path) = &req.trace {
+        self.go(req.test, req.trace.as_deref(), "spare-go");
+    }
+
+    /// El atajo global. Si esta es el repuesto, se muestra. Si ya se mostro (y todavia tiene el
+    /// atajo porque el repuesto siguiente esta arrancando), abre un `etherm` comun: ese usa el
+    /// repuesto nuevo apenas este listo. Cada vez que se aprieta, una ventana nueva.
+    fn on_hotkey(&mut self) {
+        if self.spare.is_some() {
+            // ETHERM_HOTKEY_TRACE: donde anota la traza el banco (examples/startbench.rs --hotkey).
+            let trace = std::env::var_os("ETHERM_HOTKEY_TRACE");
+            self.go(test_mode(), trace.as_deref(), "hotkey");
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else { return };
+        unsafe {
+            // Este hilo recibio la tecla y puede pasar al frente; el `etherm` nuevo tambien.
+            if !test_mode() {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
+        }
+        let _ = std::process::Command::new(exe).env_remove("ETHERM_STARTUP_TRACE").spawn();
+    }
+
+    /// El repuesto se muestra: con el splash al dia (el reloj y la carta), le pide a la shell que
+    /// vuelva a dibujar el prompt (su hora) si cambio el minuto y lanza el repuesto siguiente.
+    fn go(&mut self, test: bool, trace: Option<&std::ffi::OsStr>, mark: &str) {
+        if let Some(path) = trace {
             trace::restart(path, &self.tab().emu.lock().unwrap().term);
         }
-        trace::mark("spare-go");
-        TEST.store(if req.test { 2 } else { 1 }, Ordering::Release);
+        trace::mark(mark);
+        TEST.store(if test { 2 } else { 1 }, Ordering::Release);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_SPARE);
-            show_window(self.hwnd);
-            let fg = GetForegroundWindow() == self.hwnd;
+            let _ = KillTimer(Some(self.hwnd), TIMER_HOTKEY);
+            show_spare(self.hwnd);
+        }
+        self.show_frame();
+        // Oculto se dibujo como va a quedar (con foco salvo en modo prueba); si no, otra vez.
+        let fg = unsafe { GetForegroundWindow() } == self.hwnd;
+        if fg != self.focused {
             self.focused = fg;
             self.tab_mut().v.focused = fg;
+            self.render();
         }
-        self.render();
         // Normalmente ya esta al dia (el timer); si no (la maquina estuvo suspendida), ahora.
         if self.spare.take().is_some_and(|m| m != spare_minute()) {
             self.refresh_spare();
         }
-        // El siguiente (esta ya dibujo su primer cuadro).
-        std::thread::spawn(spare::spawn_next);
+        // El siguiente (esta ya dibujo su primer cuadro), cuando esta solto el pipe. El atajo lo
+        // sigue teniendo esta ventana hasta que el nuevo lo pida (WM_GIVE_HOTKEY).
+        std::thread::spawn(|| {
+            spare::retire();
+            // El siguiente arranca 400 ms despues: su proceso, su ConPTY y su pwsh compitiendo con
+            // la primera tecla demoraban el eco (atajo + tecla: 20 -> 16 ms de mediana).
+            std::thread::sleep(Duration::from_millis(400));
+            spare::spawn_next();
+        });
+    }
+
+    /// El primer cuadro del repuesto al mostrarse: el que ya armo oculto, sin volver a armarlo
+    /// (`view::build` y la barra cuestan ~3 ms y la grilla no cambio). Si llego salida que todavia
+    /// no se dibujo, uno nuevo.
+    fn show_frame(&mut self) {
+        let Some(consts) = self.last_consts.filter(|_| !self.frame_pending) else {
+            self.render();
+            return;
+        };
+        self.last_frame = Instant::now();
+        trace::frame_built();
+        if self.renderer.draw(&self.cells, &consts, &self.quads).is_ok() {
+            trace::frame_presented();
+        } else {
+            self.render();
+        }
+    }
+
+    /// El repuesto (ya listo) registra el atajo. Si lo tiene otro Etherm (la ventana que fue el
+    /// repuesto anterior), se lo pide y vuelve a probar en un rato; si lo tiene otro programa,
+    /// avisa una vez (solo el primer repuesto, el que se lanzo a mano o al iniciar Windows).
+    fn take_hotkey(&mut self) {
+        let Some(combo) = self.hotkey.filter(|_| self.spare.is_some() && !self.hotkey_held) else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HOTKEY);
+            }
+            return;
+        };
+        if hotkey::register(self.hwnd, combo) {
+            self.hotkey_held = true;
+            trace::mark("hotkey-registered");
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HOTKEY);
+            }
+            return;
+        }
+        if self.hotkey_tries == 0 {
+            ask_hotkey(self.hwnd);
+        }
+        self.hotkey_tries += 1;
+        if self.hotkey_tries == 8 && !self.next_spare && !test_mode() {
+            let msg = "Etherm is waiting in the background, but its shortcut is taken by another program.\n\nWrite another one (for example Ctrl+Alt+Y) in %USERPROFILE%\\.config\\etherm\\hotkey, then run etherm --resident=off and etherm --resident.".to_string();
+            std::thread::spawn(move || os::error(&msg));
+        }
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_HOTKEY, if self.hotkey_tries < 8 { 250 } else { 5000 }, None);
+        }
+    }
+
+    /// Otro repuesto pide el atajo: si esta ventana lo tiene, lo suelta y se lo da.
+    fn give_hotkey(&mut self, to: HWND) {
+        if self.hotkey_held {
+            hotkey::unregister(self.hwnd);
+            self.hotkey_held = false;
+        }
+        unsafe {
+            let _ = PostMessageW(Some(to), WM_TAKE_HOTKEY, WPARAM(0), LPARAM(0));
+        }
     }
 
     /// Pone al dia el splash (reloj, barras, carta) y el prompt del repuesto.
@@ -1298,6 +1451,8 @@ impl App {
         });
     }
 
+    /// Termino la shell de una pestaña: con codigo 0 se cierra la pestaña; con otro queda el
+    /// aviso hasta Enter o Esc.
     fn on_exit(&mut self, id: usize, code: u32) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         if code == 0 {
@@ -1443,6 +1598,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_EXIT => with_app(|a| a.on_exit(lp.0 as usize, wp.0 as u32)),
         WM_RESIZE_LATER => with_app(|a| a.on_size()),
         WM_SPARE => with_app(|a| a.on_spare()),
+        WM_HOTKEY if wp.0 == hotkey::ID as usize => with_app(|a| a.on_hotkey()),
+        WM_GIVE_HOTKEY => with_app(|a| a.give_hotkey(HWND(wp.0 as *mut _))),
+        WM_GPU_READY => with_app(|a| a.try_gpu()),
+        WM_TAKE_HOTKEY => with_app(|a| a.take_hotkey()),
         WM_SHOW_MENU => {
             // Debajo del boton, alineado con su borde izquierdo.
             let at = with_app(|a| {
@@ -1610,11 +1769,28 @@ fn spare_minute() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 60).unwrap_or(0)
 }
 
-/// El timer del repuesto, para el segundo 1 del minuto que viene.
+/// El timer del repuesto, para apenas empezado el minuto que viene (250 ms: lo que puede quedar
+/// viejo el reloj si se muestra justo en el cambio de minuto; al mostrarse tambien se revisa).
 fn spare_timer(hwnd: HWND) {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 60_000).unwrap_or(0) as u32;
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 60_000).unwrap_or(0) as u32;
     unsafe {
-        let _ = SetTimer(Some(hwnd), TIMER_SPARE, 61_000 - secs, None);
+        let _ = SetTimer(Some(hwnd), TIMER_SPARE, 60_250 - ms, None);
+    }
+}
+
+/// Pide el atajo a las otras ventanas de Etherm de este usuario (la que lo tenga lo suelta).
+fn ask_hotkey(me: HWND) {
+    let mut prev: Option<HWND> = None;
+    unsafe {
+        while let Ok(h) = FindWindowExW(None, prev, w!("EthermWindow"), PCWSTR::null()) {
+            if h.0.is_null() {
+                break;
+            }
+            prev = Some(h);
+            if h != me {
+                let _ = PostMessageW(Some(h), WM_GIVE_HOTKEY, WPARAM(me.0 as usize), LPARAM(0));
+            }
+        }
     }
 }
 
@@ -1636,6 +1812,19 @@ unsafe fn show_window(hwnd: HWND) {
         let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     } else {
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    trace::mark("window-shown");
+}
+
+/// Muestra el repuesto: una sola llamada (ShowWindow + SetWindowPos costaban 2-4 ms). En modo
+/// prueba sin activarse y al fondo; si no, arriba y al frente (el hilo que recibio el atajo o al
+/// que el `etherm` que pidio le dio permiso puede pasar al frente).
+unsafe fn show_spare(hwnd: HWND) {
+    if test_mode() {
+        let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         let _ = SetForegroundWindow(hwnd);
     }
     trace::mark("window-shown");
@@ -1688,17 +1877,27 @@ fn run() -> Result<(), String> {
     }
     // --hud: arranca con el panel de rendimiento (Ctrl+Shift+F12 lo prende y apaga).
     let hud = args.iter().position(|a| a == "--hud").map(|i| args.remove(i)).is_some();
+    // --autostart=on / off: el repuesto al iniciar Windows (hotkey.rs); no hace nada mas.
+    if let Some(on) = args.iter().find_map(|a| a.strip_prefix("--autostart=")) {
+        return match on {
+            "on" => hotkey::set_autostart(true),
+            "off" => hotkey::set_autostart(false),
+            _ => Err("Use --autostart=on or --autostart=off.".into()),
+        };
+    }
     // --resident: queda un Etherm de repuesto oculto (spare.rs); --resident=off cierra el que haya.
-    let resident = args.iter().position(|a| a == "--resident").map(|i| args.remove(i)).is_some();
+    // --resident=next: lo lanzo el repuesto anterior al mostrarse (spare::spawn_next).
+    let next_spare = args.iter().position(|a| a == "--resident=next").map(|i| args.remove(i)).is_some();
+    let resident = args.iter().position(|a| a == "--resident").map(|i| args.remove(i)).is_some() || next_spare;
     if let Some(i) = args.iter().position(|a| a == "--resident=off") {
-        spare::hand_off(&spare::Request { quit: true, ..Default::default() });
+        spare::hand_off(&spare::Request { quit: true, test: test_mode(), ..Default::default() });
         args.remove(i);
         if args.is_empty() {
             return Ok(());
         }
     }
     if resident {
-        if !spare::serve(WM_SPARE) {
+        if !spare::serve(WM_SPARE, test_mode()) {
             return Ok(()); // ya hay uno
         }
     } else if args.is_empty() && cwd.is_none() && !hud && std::env::var_os("ETHERM_NO_SPARE").is_none() {
@@ -1727,7 +1926,31 @@ fn run() -> Result<(), String> {
     // 3. Direct3D, DirectWrite y los atlas, con la escala del monitor principal (donde abre la ventana).
     let dpi0 = primary_dpi();
     let style2 = style.clone();
-    let prep = std::thread::Builder::new().name("renderer".into()).spawn(move || Renderer::prepare(&style2, dpi0)).map_err(|e| e.to_string())?;
+    // Arranque comun: el primer cuadro con WARP (el dispositivo se crea en ~12 ms) y la placa de
+    // video, que con el driver de NVIDIA tarda ~160 ms, se prepara al lado; la ventana pasa a ella en
+    // el primer tick despues de que este lista (`switch_gpu`). El repuesto no apura: placa de video.
+    // ETHERM_WARP=1: WARP siempre. ETHERM_WARP=0: la placa de video desde el principio.
+    let warp_env = std::env::var("ETHERM_WARP").ok();
+    let kind = if resident || warp_env.is_some() { render::Kind::Gpu } else { render::Kind::Warp };
+    let gpu_target = target.clone();
+    let prep = std::thread::Builder::new()
+        .name("renderer".into())
+        .spawn(move || {
+            let p = Renderer::prepare(&style2, dpi0, kind);
+            // Despues de WARP, no al mismo tiempo: crear los dos dispositivos a la vez los pone en
+            // fila (un lock del runtime) y el primer cuadro esperaba al de la placa de video.
+            if kind == render::Kind::Warp {
+                let _ = std::thread::Builder::new().name("renderer-gpu".into()).spawn(move || {
+                    if let Ok(p) = Renderer::prepare(&style2, dpi0, render::Kind::Gpu) {
+                        trace::mark("gpu-prepared");
+                        *GPU.lock().unwrap() = Some(p);
+                        gpu_target.post(WM_GPU_READY, WPARAM(0), LPARAM(0));
+                    }
+                });
+            }
+            p
+        })
+        .map_err(|e| e.to_string())?;
     // 4. El resaltado compila sus expresiones regulares en otro hilo.
     let prof = profile(&shell);
     let hl = std::thread::spawn(move || highlight::Highlighter::new(prof));
@@ -1785,7 +2008,18 @@ fn run() -> Result<(), String> {
         high_surrogate: None,
         frame_timer: unsafe { CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map_err(|e| e.to_string())?,
         spare: resident.then(spare_minute),
+        hotkey: if resident { hotkey::configured(test_mode()).unwrap_or_else(|e| {
+            if !test_mode() && !next_spare {
+                let msg = format!("Etherm's shortcut {e}. Etherm is waiting in the background without one.");
+                std::thread::spawn(move || os::error(&msg));
+            }
+            None
+        }) } else { None },
+        hotkey_held: false,
+        hotkey_tries: 0,
+        next_spare,
         frame_pending: false,
+        last_consts: None,
         last_frame: Instant::now(),
         interval: refresh_interval(hwnd),
         in_modal: false,
@@ -1802,7 +2036,9 @@ fn run() -> Result<(), String> {
         } else {
             show_window(hwnd);
         }
-        let fg = GetForegroundWindow() == hwnd;
+        // El repuesto oculto se dibuja como va a quedar al mostrarse: con foco (salvo en modo prueba,
+        // que se muestra sin activarse).
+        let fg = if resident { !test_mode() } else { GetForegroundWindow() == hwnd };
         with_app(|a| {
             a.focused = fg;
             a.tab_mut().v.focused = fg;
@@ -1813,6 +2049,11 @@ fn run() -> Result<(), String> {
         });
         let _ = SetTimer(Some(hwnd), TIMER_BLINK, BLINK_MS, None);
         let _ = SetTimer(Some(hwnd), TIMER_TICK, 250, None);
+        // El repuesto ya esta dibujado: recien ahora toma el atajo global, asi una tecla que le
+        // llega se contesta en un cuadro. Hasta aca lo atiende la ventana del repuesto anterior.
+        if resident {
+            with_app(|a| a.take_hotkey());
+        }
 
         // Bucle de mensajes que ademas espera el timer de cuadros.
         let mut msg = MSG::default();

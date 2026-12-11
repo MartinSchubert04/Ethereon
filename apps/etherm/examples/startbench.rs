@@ -46,6 +46,10 @@ static FOUND: AtomicIsize = AtomicIsize::new(0);
 static SHOW_T: AtomicI64 = AtomicI64::new(0);
 static ARMED: AtomicU32 = AtomicU32::new(0);
 static FORCED_MIN: AtomicU32 = AtomicU32::new(0);
+/// Una ventana de la prueba quedo al frente (no deberia pasar nunca): se minimiza y se corta la serie.
+static STOLE: AtomicU32 = AtomicU32::new(0);
+/// El exe que se prueba (lo que va despues de `--`), para reconocer sus ventanas.
+static EXE: Mutex<String> = Mutex::new(String::new());
 
 fn qpc() -> i64 {
     let mut t = 0;
@@ -98,6 +102,29 @@ fn claim(hwnd: HWND) {
     }
 }
 
+/// Si la ventana del frente es de la prueba (la que se encontro o una nueva de esas clases), se
+/// minimiza sin activarla y se anota: el usuario puede estar trabajando y nada de esto le puede
+/// tapar nada ni sacarle el foco.
+fn guard_foreground(pids: &[u32]) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return;
+        }
+        // Solo ventanas de la prueba: la encontrada, las de los procesos lanzados y un Etherm del exe
+        // que se prueba. Nunca una de otro programa (el usuario puede abrir una consola en medio).
+        let pid = owner_pid(fg);
+        let exe = EXE.lock().unwrap().clone();
+        let ours = fg.0 as isize == FOUND.load(Ordering::Acquire)
+            || pids.iter().any(|&p| p != 0 && p == pid)
+            || (class_of(fg) == "EthermWindow" && !exe.is_empty() && image(pid).eq_ignore_ascii_case(&exe) && !EXCLUDE.lock().unwrap().contains(&(fg.0 as isize)));
+        if ours {
+            let _ = ShowWindowAsync(fg, SW_SHOWMINNOACTIVE);
+            STOLE.store(1, Ordering::Release);
+        }
+    }
+}
+
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _ev: u32, hwnd: HWND, obj: i32, child: i32, _: u32, _: u32) {
     if ARMED.load(Ordering::Acquire) == 0 || obj != 0 || child != 0 || FOUND.load(Ordering::Acquire) != 0 {
         return;
@@ -123,10 +150,18 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, l: LPARAM) -> BOOL {
     true.into()
 }
 
+/// `--desktop`: el escritorio aparte donde corre la terminal (0 = el del usuario).
+static DESKTOP: AtomicIsize = AtomicIsize::new(0);
+
 fn all_windows() -> Vec<isize> {
     let mut v: Vec<isize> = Vec::new();
     unsafe {
-        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut v as *mut _ as isize));
+        let d = DESKTOP.load(Ordering::Acquire);
+        if d != 0 {
+            let _ = windows::Win32::System::StationsAndDesktops::EnumDesktopWindows(Some(windows::Win32::System::StationsAndDesktops::HDESK(d as *mut _)), Some(enum_cb), LPARAM(&mut v as *mut _ as isize));
+        } else {
+            let _ = EnumWindows(Some(enum_cb), LPARAM(&mut v as *mut _ as isize));
+        }
     }
     v
 }
@@ -154,6 +189,22 @@ fn processes() -> Vec<Proc> {
         let _ = CloseHandle(snap);
     }
     out
+}
+
+/// Ruta del exe de un proceso.
+fn image(pid: u32) -> String {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+        let _ = CloseHandle(h);
+        if ok {
+            String::from_utf16_lossy(&buf[..n as usize])
+        } else {
+            String::new()
+        }
+    }
 }
 
 /// Sin EcoQoS: Windows no le baja la velocidad aunque no tenga una ventana a la vista.
@@ -274,6 +325,7 @@ struct Args {
     gap_ms: u64,
     linger_ms: u64,
     poll_us: u64,
+    key_delay_ms: u64,
     out: Option<PathBuf>,
     cmd: String,
     show: u16,
@@ -288,6 +340,14 @@ struct Args {
     old_shell: bool,
     /// Etherm de repuesto: la ventana ya existe oculta y la shell ya esta abierta.
     reuse: bool,
+    /// Escritorio aparte (CreateDesktop) donde se lanza la terminal: nunca se ve ni le puede sacar
+    /// el foco al usuario. Para Windows Terminal, que no respeta "minimizada sin activar" y se
+    /// activa sola. Ahi no hay hook de WinEvent: la ventana se busca cada 5 ms.
+    desktop: Option<String>,
+    /// Sin lanzar nada: WM_HOTKEY al repuesto oculto (el atajo global).
+    hotkey: bool,
+    /// Donde anota el repuesto la traza del atajo (su ETHERM_HOTKEY_TRACE).
+    hotkey_trace: Option<PathBuf>,
 }
 
 fn parse() -> Args {
@@ -301,6 +361,7 @@ fn parse() -> Args {
         gap_ms: 1500,
         linger_ms: 400,
         poll_us: 1000,
+        key_delay_ms: 0,
         out: None,
         cmd: String::new(),
         show: SW_SHOWMINNOACTIVE.0 as u16,
@@ -311,6 +372,9 @@ fn parse() -> Args {
         no_throttle: false,
         old_shell: false,
         reuse: false,
+        hotkey: false,
+        desktop: None,
+        hotkey_trace: None,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -326,6 +390,7 @@ fn parse() -> Args {
             "--gap-ms" => a.gap_ms = v(i).parse().unwrap(),
             "--linger-ms" => a.linger_ms = v(i).parse().unwrap(),
             "--poll-us" => a.poll_us = v(i).parse().unwrap(),
+            "--key-delay-ms" => a.key_delay_ms = v(i).parse().unwrap(),
             "--out" => a.out = Some(PathBuf::from(v(i))),
             // min (minimizada, sin activar) o noact (normal, sin activar: solo Etherm en modo prueba, que se va al fondo).
             "--show" => a.show = if v(i) == "noact" { SW_SHOWNOACTIVATE.0 as u16 } else { SW_SHOWMINNOACTIVE.0 as u16 },
@@ -357,6 +422,13 @@ fn parse() -> Args {
                 a.old_shell = true;
                 step = 1;
             }
+            "--desktop" => a.desktop = Some(v(i)),
+            "--hotkey" => {
+                a.hotkey = true;
+                a.reuse = true;
+                a.old_shell = true;
+                a.hotkey_trace = Some(PathBuf::from(v(i)));
+            }
             "--reuse" => {
                 a.reuse = true;
                 a.old_shell = true;
@@ -376,7 +448,7 @@ fn parse() -> Args {
     if a.key && !a.watch.iter().any(|w| w.0 == "echo") {
         a.watch.push(("echo".into(), "\u{276F} x".into()));
     }
-    assert!(!a.class.is_empty() && !a.cmd.is_empty(), "uso: startbench --class CLASE [--runs N] [--key] -- comando");
+    assert!(!a.class.is_empty() && (a.hotkey || !a.cmd.is_empty()), "uso: startbench --class CLASE [--runs N] [--key] -- comando");
     a
 }
 
@@ -428,6 +500,14 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
 
     // Con --reuse solo cuentan las visibles: la del repuesto existe oculta y vale cuando aparece.
     *EXCLUDE.lock().unwrap() = all_windows().into_iter().filter(|&h| !a.reuse || unsafe { IsWindowVisible(HWND(h as *mut _)) }.as_bool()).collect();
+    if a.desktop.is_some() {
+        // Las del escritorio del usuario tampoco son de la prueba (para guard_foreground).
+        let mut mine: Vec<isize> = Vec::new();
+        unsafe {
+            let _ = EnumWindows(Some(enum_cb), LPARAM(&mut mine as *mut _ as isize));
+        }
+        EXCLUDE.lock().unwrap().extend(mine);
+    }
     FOUND.store(0, Ordering::Release);
     SHOW_T.store(0, Ordering::Release);
     FORCED_MIN.store(0, Ordering::Release);
@@ -459,27 +539,75 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
         std::env::set_var(k, v);
     }
 
-    let mut cmd: Vec<u16> = a.cmd.encode_utf16().chain(std::iter::once(0)).collect();
-    let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, dwFlags: STARTF_USESHOWWINDOW, wShowWindow: a.show, ..Default::default() };
-    let mut pi = PROCESS_INFORMATION::default();
-    ARMED.store(1, Ordering::Release);
-    let t0 = qpc();
-    if let Err(e) = unsafe { CreateProcessW(None, Some(PWSTR(cmd.as_mut_ptr())), None, None, false, CREATE_NEW_CONSOLE, None, None, &si, &mut pi) } {
-        r.note = format!("CreateProcess: {e}");
-        return r;
-    }
-    let launched = pi.dwProcessId;
-    unsafe {
-        let _ = CloseHandle(pi.hThread);
-        let _ = CloseHandle(pi.hProcess);
-    }
+    // --hotkey: no se lanza nada. El repuesto (ventana EthermWindow oculta) y su shell ya existen:
+    // el banco se pega a esa consola antes de t0 y t0 = justo antes de mandarle WM_HOTKEY, el
+    // mensaje que Windows le deja en la cola cuando se aprieta el atajo (ver docs/etherm-perf.md
+    // por el costo de esa parte, que aca no esta).
+    let mut pre_attached = None;
+    let trace = match (a.hotkey, a.hotkey_trace.as_ref()) {
+        (true, Some(t)) => {
+            let _ = std::fs::remove_file(t);
+            t.clone()
+        }
+        _ => trace,
+    };
+    let (t0, launched) = if a.hotkey {
+        // Solo el repuesto del exe que se prueba (`-- exe`), no otro Etherm que este arrancando.
+        let want = a.cmd.trim_matches('"').to_ascii_lowercase();
+        let spare = all_windows().into_iter().map(|h| HWND(h as *mut _)).find(|&h| class_of(h) == "EthermWindow" && !unsafe { IsWindowVisible(h) }.as_bool() && (want.is_empty() || image(owner_pid(h)).to_ascii_lowercase() == want));
+        let Some(spare) = spare else {
+            r.note = "no-spare".into();
+            return r;
+        };
+        let pid = owner_pid(spare);
+        let Some(sh) = processes().into_iter().find(|p| p.exe.eq_ignore_ascii_case(&a.shell) && p.parent == pid).map(|p| p.pid) else {
+            r.note = "no-shell".into();
+            return r;
+        };
+        unsafe {
+            let _ = FreeConsole();
+            if AttachConsole(sh).is_err() {
+                r.note = "no-attach".into();
+                return r;
+            }
+        }
+        pre_attached = Some(sh);
+        ARMED.store(1, Ordering::Release);
+        let t0 = qpc();
+        unsafe {
+            let _ = PostMessageW(Some(spare), WM_HOTKEY, WPARAM(1), LPARAM(0));
+        }
+        (t0, pid)
+    } else {
+        let mut cmd: Vec<u16> = a.cmd.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut desk: Vec<u16> = a.desktop.as_deref().map(|d| format!("WinSta0\\{d}")).unwrap_or_default().encode_utf16().chain(std::iter::once(0)).collect();
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: a.show,
+            lpDesktop: if a.desktop.is_some() { PWSTR(desk.as_mut_ptr()) } else { PWSTR::null() },
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        ARMED.store(1, Ordering::Release);
+        let t0 = qpc();
+        if let Err(e) = unsafe { CreateProcessW(None, Some(PWSTR(cmd.as_mut_ptr())), None, None, false, CREATE_NEW_CONSOLE, None, None, &si, &mut pi) } {
+            r.note = format!("CreateProcess: {e}");
+            return r;
+        }
+        unsafe {
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+        }
+        (t0, pi.dwProcessId)
+    };
     let ms = |t: i64| (t - t0) as f64 * 1000.0 / f as f64;
     let deadline = t0 + a.timeout_ms as i64 * f / 1000;
 
     // 1. La shell: hija del proceso lanzado o del dueño de la ventana.
-    let mut shell = None;
+    let mut shell = pre_attached;
     let mut last_poll = 0i64;
-    while qpc() < deadline {
+    while shell.is_none() && qpc() < deadline {
         if FOUND.load(Ordering::Acquire) == 0 && qpc() - last_poll > f / 200 {
             last_poll = qpc();
             if let Some(h) = all_windows().into_iter().map(|h| HWND(h as *mut _)).find(|h| candidate(*h)) {
@@ -498,23 +626,26 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
             }
             break;
         }
+        guard_foreground(&[launched, owner]);
         std::thread::sleep(Duration::from_millis(1));
     }
 
     // 2. Pegarse a su consola, escribir la tecla y mirar el buffer.
     let mut seen: HashMap<String, f64> = HashMap::new();
     if let Some(pid) = shell {
-        unsafe {
-            let _ = FreeConsole();
-        }
-        while qpc() < deadline {
-            if unsafe { AttachConsole(pid) }.is_ok() {
-                break;
+        if pre_attached.is_none() {
+            unsafe {
+                let _ = FreeConsole();
             }
-            std::thread::sleep(Duration::from_millis(1));
+            while qpc() < deadline {
+                if unsafe { AttachConsole(pid) }.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         r.attached = Some(ms(qpc()));
-        if a.key && type_key() {
+        if a.key && a.key_delay_ms == 0 && type_key() {
             r.key = Some(ms(qpc()));
         }
         let out = open_con(windows::core::w!("CONOUT$"));
@@ -541,6 +672,12 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
             if done_at.is_some_and(|d| qpc() - d > a.linger_ms as i64 * f / 1000) {
                 break;
             }
+            // --key-delay-ms: la tecla mas tarde (la latencia de una tecla con todo ya abierto).
+            if a.key && r.key.is_none() && ms(qpc()) >= a.key_delay_ms as f64 && type_key() {
+                r.key = Some(ms(qpc()));
+            }
+            let owner = FOUND.load(Ordering::Acquire);
+            guard_foreground(&[launched, pid, if owner != 0 { owner_pid(HWND(owner as *mut _)) } else { 0 }]);
             std::thread::sleep(Duration::from_micros(a.poll_us));
         }
         if let Some(h) = out {
@@ -559,6 +696,9 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
     let show = SHOW_T.load(Ordering::Acquire);
     if show != 0 {
         r.show = Some(ms(show));
+    }
+    if STOLE.load(Ordering::Acquire) != 0 {
+        r.note.push_str("TOOK-FOREGROUND ");
     }
     if FORCED_MIN.load(Ordering::Acquire) != 0 {
         r.note.push_str("forced-min ");
@@ -602,6 +742,13 @@ fn stats(v: &mut [f64]) -> String {
 
 fn main() {
     let a = parse();
+    *EXE.lock().unwrap() = a.cmd.split_whitespace().next().unwrap_or("").trim_matches('"').to_string();
+    if let Some(d) = &a.desktop {
+        use windows::Win32::System::StationsAndDesktops::{CreateDesktopW, DESKTOP_CONTROL_FLAGS};
+        // Todos los permisos de escritorio (GENERIC_ALL no alcanza para enumerar ventanas en algunos casos).
+        let h = unsafe { CreateDesktopW(&windows::core::HSTRING::from(d.as_str()), None, None, DESKTOP_CONTROL_FLAGS(0), 0x01FF | 0x000F_0000, None) }.expect("CreateDesktop");
+        DESKTOP.store(h.0 as isize, Ordering::Release);
+    }
     *CLASS.lock().unwrap() = a.class.clone();
     hook_thread();
     let f = freq();
@@ -630,6 +777,10 @@ fn main() {
             let _ = writeln!(o, "{line}");
         }
         runs.push(r);
+        if STOLE.load(Ordering::Acquire) != 0 {
+            eprintln!("una ventana de la prueba paso al frente: se corta la serie");
+            std::process::exit(3);
+        }
         std::thread::sleep(Duration::from_millis(a.gap_ms));
     }
     println!("{:<28} {:>8} {:>8}", a.name, "median", "p90");
