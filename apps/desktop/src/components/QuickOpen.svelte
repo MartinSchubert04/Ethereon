@@ -51,6 +51,18 @@
     app.quickOpen = false;
   }
 
+  // El mouse elige solo cuando se mueve: si New tab aparece debajo del cursor quieto, la fila que
+  // quedo abajo no se elige sola (Enter abre la primera hasta que el mouse se mueva).
+  let at: [number, number] | null = null;
+  let moved = false;
+  function hover(e: MouseEvent, i: number) {
+    if (!moved) {
+      if (at && (at[0] !== e.screenX || at[1] !== e.screenY)) moved = true;
+      else at = [e.screenX, e.screenY];
+    }
+    if (moved) sel = i;
+  }
+
   /** Enter abre la terminal; Shift Enter, los archivos del host (no en una consola serial). */
   function pick(it: Item, files = false) {
     close();
@@ -87,7 +99,7 @@
   <div class="list">
     {#each list as it, i (it.kind + (it.kind === "local" ? it.shell.id : it.kind === "host" ? it.host.name : ""))}
       {#if it.kind === "etherm"}
-        <button class="item" class:on={i === sel} onmouseenter={() => (sel = i)} onclick={() => pick(it)}>
+        <button class="item" class:on={i === sel} onmousemove={(e) => hover(e, i)} onclick={() => pick(it)}>
           <span class="icon local"><Logo id="terminal" size={14} /></span>
           <span class="name">Etherm</span>
           <span class="addr ellipsis">Native terminal, in a tab</span>
@@ -95,7 +107,7 @@
           <span class="chip">this PC</span>
         </button>
       {:else if it.kind === "local"}
-        <button class="item" class:on={i === sel} onmouseenter={() => (sel = i)} onclick={() => pick(it)}>
+        <button class="item" class:on={i === sel} onmousemove={(e) => hover(e, i)} onclick={() => pick(it)}>
           <span class="icon local"><Logo id={prefs.term.shellIcons[it.shell.id] ?? "terminal"} size={14} /></span>
           <span class="name">{it.shell.label}</span>
           <span class="grow"></span>
@@ -103,7 +115,7 @@
         </button>
       {:else}
       {@const h = it.host}
-      <button class="item" class:on={i === sel} onmouseenter={() => (sel = i)} onclick={(e) => pick(it, e.shiftKey)}>
+      <button class="item" class:on={i === sel} onmousemove={(e) => hover(e, i)} onclick={(e) => pick(it, e.shiftKey)}>
         <span class="icon {h.env}"><Logo id={hostIcon(h)} size={14} /></span>
         <span class="name">{h.name}</span>
         <span class="addr mono ellipsis">{addrOf(h, app.snap?.credentials)}</span>

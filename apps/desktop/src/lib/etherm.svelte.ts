@@ -213,6 +213,14 @@ function onKey(id: number, chord: string) {
   }, 0);
 }
 
+/** Lo que haria un click afuera de New tab, los menus y las listas abiertas. */
+function clickedOutside() {
+  app.quickOpen = false;
+  const at = { bubbles: true, cancelable: true, clientX: -1, clientY: -1 };
+  document.body.dispatchEvent(new PointerEvent("pointerdown", at));
+  document.body.dispatchEvent(new MouseEvent("mousedown", at));
+}
+
 // ---- avisos de Etherm, teclas y foco de la interfaz
 
 let started = false;
@@ -233,6 +241,10 @@ function init() {
     const p = panes.get(ev.id!);
     if (!p) return;
     if (ev.ev === "key") return onKey(ev.id, ev.chord);
+    // Un click en la terminal es un click afuera de lo que este abierto en la interfaz, pero el
+    // WebView no lo ve (lo recibe la ventana de Etherm): New tab se cierra, y los menus que se
+    // cierran con un click afuera reciben uno.
+    if (ev.ev === "focus") clickedOutside();
     // "ready" tambien llega despues de mudarlo de ventana (`reparent`), que le borra los
     // huecos (y puede darle otra ventana nativa): se vuelven a mandar.
     if (ev.ev === "ready") {
