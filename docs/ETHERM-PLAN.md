@@ -37,5 +37,5 @@ done, the reason is measured and written down, not assumed.
 | 1 | Done |
 | A | Done, merged (splash.rs, sysinfo.rs; ~3 ms debug). Note: splash.ps1 has a `[Math]::Min(1, $x)` integer-overload bug that makes every day 12 h; copied on purpose so both agree |
 | B | Done, merged (chrome.rs, session.rs, second D3D pass for the bar). The reference is Ethereon's **neovim** theme, not athanor |
-| D | `etherm-look` running: terminal look like the reference (bg #0c0c0c, JetBrains Mono 14px embedded, procedural box/block glyphs) |
+| D | Done, merged (`etherm-look`): Neovim terminal style, JetBrains Mono + Symbols Nerd embedded, xterm-like cell metrics (10x23 at 120 DPI), procedural box/block glyphs (`glyphs.rs`), Chromium-like text gamma. Crops vs reference RMS ~0.2-1.4; engraving ~18 |
 | C | Running |
