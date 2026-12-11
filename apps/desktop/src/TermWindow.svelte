@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { overlay } from "./lib/overlay";
   // Ventana de terminales sacada de la principal: la barra con sus pestañas y las
   // terminales, sin vault. Las pestañas se pueden pasar a otra ventana o volver a la principal.
   import { app, start } from "./lib/state.svelte";
   import { installShortcuts } from "./lib/shortcuts";
   import { initWindows } from "./lib/windows";
+  import { initEtherm } from "./lib/etherm.svelte";
   import { prompt } from "./lib/hostkey.svelte";
   import { confirmState } from "./lib/confirm.svelte";
   import Titlebar from "./components/Titlebar.svelte";
@@ -19,6 +21,7 @@
   start();
   installShortcuts();
   initWindows();
+  initEtherm();
 </script>
 
 <div class="frame">
@@ -45,7 +48,7 @@
 
 <div class="toasts">
   {#each app.toasts as t (t.id)}
-    <div class="toast card" class:bad={t.bad} in:toastIn out:fade={{ duration: 150 }}>{t.text}</div>
+    <div class="toast card" class:bad={t.bad} in:toastIn out:fade={{ duration: 150 }} use:overlay>{t.text}</div>
   {/each}
 </div>
 

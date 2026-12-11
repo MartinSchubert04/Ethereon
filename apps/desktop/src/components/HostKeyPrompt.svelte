@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { overlay } from "../lib/overlay";
   // Confirmar una huella nueva o una que cambio.
   import { Fingerprint, TriangleAlert } from "@lucide/svelte";
   import type { SshError } from "../lib/api";
@@ -14,7 +15,7 @@
 </script>
 
 <div class="scrim" role="presentation" onclick={oncancel} transition:fadeQuick|global></div>
-<div class="wrap-center"><div class="dialog card" class:changed role="dialog" transition:pop|global>
+<div class="wrap-center"><div class="dialog card" class:changed role="dialog" transition:pop|global use:overlay>
   <div class="icon">
     {#if changed}<TriangleAlert size={22} />{:else}<Fingerprint size={22} />{/if}
   </div>

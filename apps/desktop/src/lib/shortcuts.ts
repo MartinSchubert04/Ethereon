@@ -4,6 +4,7 @@ import { api } from "./api";
 import { comboOf, matches, prefs } from "./prefs.svelte";
 import { app, closeMember, closeTab, currentTabIndex, goToTab, openEtherm, openLocal, refresh, toast, toggleSidebar } from "./state.svelte";
 import { cssVar } from "./themes";
+import { keyOfChord } from "./chords";
 import { closeLeaf, drop, geometry, leaves, moveLeaf, moveToEdge, swapLeaves, type Rect, type Side } from "./tiles.svelte";
 
 function zoom(d: number) {
@@ -20,8 +21,10 @@ async function newLocal() {
   else toast("No local shell found", true);
 }
 
+/** Dentro de una terminal: la de Ethereon (xterm) o un panel de Etherm (sus teclas llegan
+ *  reenviadas, ver runChord). */
 function inTerminal(e: KeyboardEvent) {
-  return !!(e.target as HTMLElement | null)?.closest?.(".xterm");
+  return !!(e.target as HTMLElement | null)?.closest?.(".xterm, .etherm-pane");
 }
 
 /** Dentro de un panel de archivos (SFTP), que tiene sus propias teclas. */
@@ -117,7 +120,8 @@ function moveMods(): string[] {
   const b = prefs.binds.movePane;
   return b ? b.split("+").slice(0, -1) : [];
 }
-const heldMods = (e: KeyboardEvent) => [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Win"].filter(Boolean);
+type Mods = Pick<KeyboardEvent, "ctrlKey" | "altKey" | "shiftKey" | "metaKey">;
+const heldMods = (e: Mods) => [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Win"].filter(Boolean);
 
 /** La terminal vecina de `from` hacia `side`: la que esta pegada (o la mas cercana) y, entre
  *  esas, la que contiene la altura o columna recordada; si ninguna, la de arriba o izquierda. */
@@ -209,8 +213,10 @@ function cancelMove() {
   drop.edge = null;
 }
 
-/** Se soltaron los modificadores: ahi recien se mueve. */
-function onKeyUp(e: KeyboardEvent) {
+/** Se soltaron los modificadores: ahi recien se mueve. Tambien con el mouse o la tecla
+ *  siguiente: si el movimiento empezo en un panel de Etherm y los modificadores se soltaron
+ *  antes de que el foco llegara al WebView, el soltar no se ve (Etherm no lo avisa). */
+function onKeyUp(e: Mods) {
   if (!moving) return;
   if (heldMods(e).join("+") === moveMods().join("+")) return;
   const m = moving;
@@ -221,6 +227,23 @@ function onKeyUp(e: KeyboardEvent) {
   else if (m.mode === "side" && m.leaf !== m.key) moveLeaf(t, m.key, m.leaf, m.side);
   else if (m.mode === "edge") moveToEdge(t, m.key, m.side);
   t.focus = m.key;
+  // Si es un panel de Etherm, el foco vuelve a el (se habia pasado a la interfaz para ver
+  // cuando se sueltan los modificadores).
+  app.focusTick++;
+}
+
+/** Se esta moviendo un panel del mosaico con el teclado (esperando que se suelten las teclas). */
+export const movingPane = () => moving !== null;
+
+/** Una combinacion que Etherm devolvio desde uno de sus paneles: corre como si se hubiera
+ *  apretado en `el` (el panel), asi cuenta como "dentro de una terminal". Devuelve si algun
+ *  atajo la uso. */
+export function runChord(el: HTMLElement, chord: string): boolean {
+  const init = keyOfChord(chord);
+  if (!init) return false;
+  const e = new KeyboardEvent("keydown", init);
+  el.dispatchEvent(e);
+  return e.defaultPrevented;
 }
 
 /** Teclas con las que el WebView recargaria la pagina y cerraria todas las pestañas. */
@@ -246,8 +269,10 @@ function onKey(e: KeyboardEvent) {
     return;
   }
   // Mover la terminal del mosaico: tambien antes del filtro de "escribiendo".
+  if (moving && e.key !== "Escape" && !ARROW_SIDE[e.key] && !["Control", "Shift", "Alt", "Meta"].includes(e.key)) onKeyUp(e);
   if (moving && e.key === "Escape") {
     cancelMove();
+    app.focusTick++;
     e.preventDefault();
     e.stopPropagation();
     return;
@@ -284,7 +309,9 @@ function onKey(e: KeyboardEvent) {
     newLocal();
   }
   else if (matches(e, "openEtherm") && !modal) {
-    // Desde una pestaña local, la misma shell en su carpeta; si no, la de siempre.
+    // Una pestaña de Etherm. Desde una pestaña local, la misma shell en su carpeta; si no, la
+    // que elija Etherm.
+    app.quickOpen = false;
     const t = app.view === "terminal" ? app.terms.find((x) => x.key === app.activeTerm) : undefined;
     openEtherm(t?.local, t?.local ? t.cwd : undefined);
   }
@@ -331,6 +358,8 @@ export function installShortcuts() {
   // En captura: llega antes que xterm, que si no se queda con las teclas.
   window.addEventListener("keydown", onKey, true);
   window.addEventListener("keyup", onKeyUp, true);
+  window.addEventListener("pointermove", (e) => moving && onKeyUp(e), true);
+  window.addEventListener("pointerdown", (e) => moving && onKeyUp(e), true);
   // Si la ventana pierde el foco con los modificadores apretados, el soltar no llega aca.
   window.addEventListener("blur", cancelMove);
 }

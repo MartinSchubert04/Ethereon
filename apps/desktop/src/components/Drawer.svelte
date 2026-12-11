@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { overlay } from "../lib/overlay";
   // Panel lateral para formularios (crear/editar).
   import { X } from "@lucide/svelte";
   import type { Snippet } from "svelte";
@@ -31,7 +32,7 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="scrim" onclick={onclose} role="presentation" transition:fadeQuick|global></div>
-<aside class="drawer card" in:slideIn|global out:slideOut|global>
+<aside class="drawer card" in:slideIn|global out:slideOut|global use:overlay>
   <header class="titlebar">
     <h2>{title}</h2>
     <button class="icon-btn" onclick={onclose} aria-label="Close"><X size={16} /></button>

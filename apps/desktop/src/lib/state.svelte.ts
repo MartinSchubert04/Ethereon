@@ -2,6 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
+import { prefs } from "./prefs.svelte";
 import { api, errText, fileProtoOf, type Alert, type Approval, type InspectWindow, type Snapshot, type Status, type UpdateInfo } from "./api";
 
 export type View = "hosts" | "keychain" | "network" | "rules" | "approvals" | "agents" | "audit" | "settings" | "terminal";
@@ -14,6 +15,12 @@ export interface TermTab {
   local?: string;
   /** Carpeta donde arranca una shell local. */
   cwd?: string;
+  /** Shell local dibujada por Etherm (un panel nativo encima de la pestaña, ver EthermPane) en
+   *  vez de la terminal de Ethereon. Con `local` "default", la shell que elija Etherm. */
+  engine?: "etherm";
+  /** Con `engine`: el panel de Etherm de esta pestaña, si ya hay uno (al mudarse a otra
+   *  pestaña o ventana lo lleva y el panel nuevo lo toma, sin cortar la shell). */
+  eid?: number;
   /** Pestaña de archivos (SFTP) en vez de terminal. */
   sftp?: boolean;
   /** Las aprobaciones pendientes en vez de una terminal (pestaña o panel del mosaico). */
@@ -101,6 +108,9 @@ export const app = $state({
   /** Los pasos de la ultima conexion a cada host (evento "connlog"), para "Show logs". */
   connLogs: {} as Record<string, ConnLine[]>,
   toasts: [] as { id: number; text: string; bad: boolean }[],
+  /** Sube cada vez que el foco tiene que volver a la terminal activa (otra pestaña, se cerro
+   *  algo encima): un panel de Etherm no se entera solo, el foco de Windows esta en otro lado. */
+  focusTick: 0,
 });
 
 let toastId = 0;
@@ -127,7 +137,7 @@ export async function attempt(f: () => Promise<unknown>, ok?: string): Promise<b
 }
 
 /** Pedido de abrir PowerShell en una carpeta; espera a que el vault este abierto. */
-let openHere: { cwd: string; reuse: boolean } | null = null;
+let openHere: { cwd: string; reuse: boolean; engine: "etherm" | null } | null = null;
 
 async function takeOpenHere() {
   const r = await api.takeOpenHere().catch(() => null);
@@ -137,36 +147,45 @@ async function takeOpenHere() {
 
 async function flushOpenHere() {
   if (!openHere || !app.status?.unlocked) return;
-  const { cwd, reuse } = openHere;
+  const { cwd, reuse, engine } = openHere;
   openHere = null;
   // Atajo sin carpeta y ya hay una terminal local: se va a esa.
-  const existing = reuse ? app.terms.findIndex((t) => t.local) : -1;
+  const existing = reuse ? app.terms.findIndex((t) => t.local && (!engine || t.engine === engine)) : -1;
   if (existing >= 0) return goToTab(existing + 1);
+  if (engine === "etherm") return openEtherm(undefined, cwd);
   const shells = await api.localShells().catch(() => []);
   const sh = shells.find((s) => s.id === "pwsh") ?? shells[0];
   if (!sh) return toast("No local shell found", true);
   openLocal(sh.id, cwd);
 }
 
-/** Abre una shell local. La pestaña se llama como la carpeta, nada mas: el icono ya dice que
- *  es una terminal. Sin carpeta arranca en la del usuario (igual que el backend). */
 /** Etherm (la terminal nativa) se busca una vez por sesion de la interfaz. */
 let etherm: Promise<boolean> | null = null;
 export function hasEtherm(): Promise<boolean> {
   return (etherm ??= api.ethermInfo().then((i) => !!i, () => false));
 }
 
-/** Una ventana de Etherm con esa shell local (sin shell: la de siempre, al instante si el
- *  repuesto esta esperando). */
-export async function openEtherm(shell?: string, cwd?: string) {
-  if (!(await hasEtherm())) return toast("Etherm is not installed", true);
-  await attempt(() => api.ethermOpen(shell ?? null, cwd ?? null));
+/** Si las pestañas de shells locales las dibuja Etherm (Settings → Etherm; sin elegir, si
+ *  esta instalada). */
+export async function localInEtherm(): Promise<boolean> {
+  if (prefs.term.localEngine === "ethereon") return false;
+  return hasEtherm();
 }
 
-export async function openLocal(shell: string, cwd?: string) {
+/** Una pestaña de Etherm con esa shell local (sin shell: la que elija Etherm). */
+export async function openEtherm(shell?: string, cwd?: string) {
+  if (!(await hasEtherm())) return toast("Etherm is not installed", true);
+  openLocal(shell ?? "default", cwd, "etherm");
+}
+
+/** Abre una shell local. La pestaña se llama como la carpeta, nada mas: el icono ya dice que
+ *  es una terminal. Sin carpeta arranca en la del usuario (igual que el backend). Sin
+ *  `engine`, la dibuja quien diga Settings. */
+export async function openLocal(shell: string, cwd?: string, engine?: "etherm" | "ethereon") {
   const dir = cwd ?? (await homeDir().catch(() => undefined));
   const folder = dir ? dir.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || dir : "This PC";
-  openTerminal(folder, shell, dir);
+  const etherm = engine ? engine === "etherm" : await localInEtherm();
+  openTerminal(folder, shell, dir, etherm ? "etherm" : undefined);
 }
 
 export async function refresh() {
@@ -282,10 +301,10 @@ function freeTitle(base: string) {
   return `${base} (${n})`;
 }
 
-export function openTerminal(host: string, local?: string, cwd?: string) {
+export function openTerminal(host: string, local?: string, cwd?: string, engine?: "etherm") {
   rememberVaultView(app.view);
   const key = newKey();
-  app.terms.push({ key, host, local, cwd, title: freeTitle(host), alive: true });
+  app.terms.push({ key, host, local, cwd, engine, title: freeTitle(host), alive: true });
   app.activeTerm = key;
   app.view = "terminal";
 }
@@ -388,6 +407,8 @@ export function goToTab(index: number) {
     if (app.view !== "terminal") lastVaultView = app.view;
     app.activeTerm = t.key;
     app.view = "terminal";
+    // Aunque ya fuera la activa (clic en su pestaña): el foco vuelve a su terminal.
+    app.focusTick++;
   }
 }
 

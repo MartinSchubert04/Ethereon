@@ -18,6 +18,9 @@ interface Moved {
   host: string;
   local?: string;
   cwd?: string;
+  /** Pestaña de Etherm, y su panel (que se muda con ella a la otra ventana). */
+  engine?: "etherm";
+  eid?: number;
   sftp?: boolean;
   approvals?: boolean;
   locked?: boolean;
@@ -39,12 +42,14 @@ const pack = (t: TermTab): Moved => ({
   host: t.host,
   local: t.local,
   cwd: t.cwd,
+  engine: t.engine,
+  eid: t.engine ? t.eid : undefined,
   sftp: t.sftp,
   approvals: t.approvals,
   locked: t.locked,
   collapsed: t.collapsed,
-  attach: t.sftp || t.approvals ? undefined : t.sid,
-  size: t.sftp || t.approvals || t.members ? undefined : sizeOf(t.key),
+  attach: t.sftp || t.approvals || t.engine ? undefined : t.sid,
+  size: t.sftp || t.approvals || t.members || t.engine ? undefined : sizeOf(t.key),
   members: t.members?.map(pack),
   active: t.members ? Math.max(0, t.members.findIndex((m) => m.key === t.activeMember)) : undefined,
   layout: t.layout && t.members ? remap(t.layout, (k) => t.members!.findIndex((m) => m.key === k)) : undefined,
@@ -58,6 +63,8 @@ function unpack(m: Moved): TermTab {
     host: m.host,
     local: m.local,
     cwd: m.cwd,
+    engine: m.engine,
+    eid: m.eid,
     sftp: m.sftp,
     approvals: m.approvals,
     locked: m.locked,
@@ -110,13 +117,21 @@ export async function moveTab(key: number, target: "new" | string, at?: { x: num
   await release(t);
   // Primero se entrega y despues se saca de aca: si era la ultima pestaña de una ventana de
   // terminales, la ventana se cierra al sacarla.
+  // Los paneles de Etherm se mudan ya a la otra ventana (ocultos hasta que su pestaña se
+  // muestre ahi): esta se puede cerrar enseguida si era su ultima pestaña, y se los llevaria.
+  const eids = (t.members ?? [t]).flatMap((m) => (m.engine && m.eid ? [m.eid] : []));
+  // Antes de que la otra ventana tome la pestaña (si no, la mudanza llegaria despues de que su
+  // panel se acomodo y lo ocultaria).
+  const handoff = (label: string) => eids.length && api.ethermPaneHandoff(eids, label).catch((e) => toast(String(e), true));
   try {
     if (target === "new") {
       const small = t.approvals ? APPROVALS_SIZE : {};
-      await invoke("term_window_open", { tabs, x: at?.x ?? null, y: at?.y ?? null, ...small });
+      // La ventana nueva tarda en cargar: la mudanza llega antes de que pida sus pestañas.
+      await handoff(await invoke<string>("term_window_open", { tabs, x: at?.x ?? null, y: at?.y ?? null, ...small }));
     } else {
       await invoke("term_window_give", { label: target, tabs });
       if (target === "main") await invoke("main_window_show");
+      await handoff(target);
       await emitTo(target, "take-tabs");
     }
   } catch (e) {
@@ -205,7 +220,8 @@ async function take() {
   app.view = "terminal";
   const w = getCurrentWindow();
   await w.show();
-  await w.setFocus();
+  // Una copia de prueba (ETHEREON_TEST) nunca se pone adelante.
+  if (!(await invoke<boolean>("window_test_mode").catch(() => false))) await w.setFocus();
 }
 
 // ---- sesion de antes de actualizar
@@ -228,7 +244,9 @@ const packSaved = (t: TermTab): Moved => ({
   ...pack(t),
   attach: undefined,
   size: undefined,
-  replay: t.sftp || t.approvals || t.members ? undefined : textOf(t.key),
+  // Despues de reiniciar no hay panel de Etherm que tomar: se abre uno nuevo en su carpeta.
+  eid: undefined,
+  replay: t.sftp || t.approvals || t.members || t.engine ? undefined : textOf(t.key),
   members: t.members?.map(packSaved),
 });
 

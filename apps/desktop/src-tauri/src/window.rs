@@ -52,11 +52,42 @@ const TERM_MIN: (f64, f64) = (560.0, 340.0);
 /// Mientras nace el WebView se siguen atendiendo eventos: otro pedido la crearia dos veces.
 static OPENING: AtomicBool = AtomicBool::new(false);
 
+/// Solo en desarrollo: una copia de prueba con `ETHEREON_TEST` nunca se pone adelante ni le
+/// saca el foco a lo que se este usando (las pruebas corren en el mismo escritorio).
+pub fn test_mode() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("ETHEREON_TEST").is_some()
+}
+
+/// La interfaz pregunta antes de traer una ventana adelante.
+#[tauri::command]
+pub fn window_test_mode() -> bool {
+    test_mode()
+}
+
+/// Al fondo de todas, sin activarla (copia de prueba).
+fn to_back(w: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+        if let Ok(h) = w.hwnd() {
+            unsafe {
+                let _ = SetWindowPos(HWND(h.0), Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = w;
+}
+
 pub fn show_main(app: &AppHandle) {
+    let test = test_mode();
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
-        let _ = w.set_focus();
+        if !test {
+            let _ = w.set_focus();
+        }
         return;
     }
     if OPENING.swap(true, Ordering::SeqCst) {
@@ -73,6 +104,7 @@ pub fn show_main(app: &AppHandle) {
         .decorations(false)
         .transparent(true)
         .shadow(true)
+        .focused(!test)
         .visible(false);
     if !place {
         b = b.center();
@@ -105,7 +137,11 @@ pub fn show_main(app: &AppHandle) {
         }
     }
     let _ = w.show();
-    let _ = w.set_focus();
+    if test {
+        to_back(&w);
+    } else {
+        let _ = w.set_focus();
+    }
 
     // Moverla o agrandarla actualiza la memoria; el archivo se escribe al cerrarla.
     // Windows avisa que se movio antes de avisar que se maximizo, y esa posicion no es la
@@ -242,7 +278,8 @@ pub async fn term_window_open(
         .min_inner_size(TERM_MIN.0, TERM_MIN.1)
         .decorations(false)
         .transparent(true)
-        .shadow(true);
+        .shadow(true)
+        .focused(!test_mode());
     if let Some(fx) = glass_effects(&app) {
         b = b.effects(fx);
     }
@@ -267,6 +304,9 @@ pub async fn term_window_open(
     }
     if place.is_some() {
         let _ = w.show();
+    }
+    if test_mode() {
+        to_back(&w);
     }
     Ok(label)
 }
@@ -306,7 +346,7 @@ pub fn raise(app: &AppHandle, view: &str) {
     use tauri::Emitter;
     *RAISED.lock().unwrap() = Some(view.to_string());
     show_main(app);
-    if let Some(w) = app.get_webview_window("main") {
+    if let Some(w) = app.get_webview_window("main").filter(|_| !test_mode()) {
         foreground(&w);
     }
     let _ = app.emit_to("main", "raise", ());

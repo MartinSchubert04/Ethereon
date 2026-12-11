@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { overlay } from "../lib/overlay";
   // Modal de confirmacion. Enter confirma, Esc cancela.
   import { TriangleAlert, CircleHelp } from "@lucide/svelte";
   import { confirmState as c } from "../lib/confirm.svelte";
@@ -22,7 +23,7 @@
 
 <div class="scrim" role="presentation" onclick={() => c.resolve?.(false)} transition:fadeQuick|global></div>
 <div class="center">
-  <div class="dialog card" class:danger={c.danger} role="alertdialog" aria-modal="true" transition:pop|global>
+  <div class="dialog card" class:danger={c.danger} role="alertdialog" aria-modal="true" transition:pop|global use:overlay>
     <div class="icon">
       {#if c.danger}<TriangleAlert size={20} />{:else}<CircleHelp size={20} />{/if}
     </div>

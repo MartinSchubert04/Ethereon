@@ -8,6 +8,7 @@
 import type { Terminal } from "@xterm/xterm";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { app } from "./state.svelte";
+import { addOverlay } from "./overlay";
 
 function flag(): boolean {
   try {
@@ -276,6 +277,8 @@ export function installDebug() {
   // Que el panel no le robe el foco ni el arrastre a nada.
   box.addEventListener("pointerdown", (e) => e.stopPropagation());
   document.body.appendChild(box);
+  // Flota encima de las terminales: los paneles de Etherm le dejan un hueco.
+  addOverlay(box);
   setInterval(tick, 400);
 
   window.addEventListener(

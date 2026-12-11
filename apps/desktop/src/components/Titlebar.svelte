@@ -19,6 +19,7 @@
   import { tick } from "svelte";
   import { barTabAt, drop, mergeInto, splittable, tileAt } from "../lib/tiles.svelte";
   import { dbg, sw } from "../lib/debug.svelte";
+  import { overlay } from "../lib/overlay";
 
   let { locked = false }: { locked?: boolean } = $props();
 
@@ -301,7 +302,7 @@
     if (key != null) f(key);
   }
   const menuTab = $derived(menu ? app.terms.find((t) => t.key === menu!.key) : undefined);
-  // "Open in Etherm" en el menu de una pestaña local, si Etherm esta.
+  // "Open in an Etherm tab" en el menu de una pestaña local de Ethereon, si Etherm esta.
   let etherm = $state(false);
   hasEtherm().then((v) => (etherm = v));
   function toggle(field: "locked" | "collapsed") {
@@ -398,11 +399,11 @@
   <div class="drag" data-tauri-drag-region bind:clientWidth={dragW}></div>
 
   {#if drop.ghost}
-    <div class="ghost" style="left:{drop.ghost.x + 14}px;top:{drop.ghost.y + 10}px">{drop.ghost.text}</div>
+    <div class="ghost" style="left:{drop.ghost.x + 14}px;top:{drop.ghost.y + 10}px" use:overlay>{drop.ghost.text}</div>
   {/if}
 
   {#if menu}
-    <div class="tabmenu card" style="left: {menu.x}px" role="menu">
+    <div class="tabmenu card" style="left: {menu.x}px" role="menu" use:overlay>
       <button role="menuitem" onclick={() => act((k) => moveTab(k, "new"))}>Move to new window</button>
       {#each menu.wins as w (w.label)}
         <button role="menuitem" onclick={() => act((k) => moveTab(k, w.label))}>Move to {w.name}</button>
@@ -410,7 +411,7 @@
       <hr />
       <button role="menuitem" onclick={() => toggle("locked")}>{menuTab?.locked ? "Unlock tab" : "Lock tab (can't be closed)"}</button>
       <button role="menuitem" onclick={() => toggle("collapsed")}>{menuTab?.collapsed ? "Expand tab" : "Collapse to icon"}</button>
-      {#if menuTab && !menuTab.sftp && !menuTab.approvals && !menuTab.layout && !menuTab.members}
+      {#if menuTab && !menuTab.sftp && !menuTab.approvals && !menuTab.layout && !menuTab.members && !menuTab.engine}
         {@const hlOn = menuTab.highlight ?? prefs.term.syntax}
         <button
           role="menuitem"
@@ -421,14 +422,14 @@
           }}>{hlOn ? "Turn off syntax highlighting" : "Turn on syntax highlighting"}</button
         >
       {/if}
-      {#if menuTab?.local && etherm}
+      {#if menuTab?.local && !menuTab.engine && !menuTab.members && etherm}
         <button
           role="menuitem"
           onclick={() => {
             const t = menuTab;
             menu = null;
             if (t) openEtherm(t.local, t.cwd);
-          }}>Open in Etherm</button
+          }}>Open in an Etherm tab</button
         >
       {/if}
       {#if menuHost?.transport === "serial"}
