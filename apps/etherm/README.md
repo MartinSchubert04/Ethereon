@@ -38,11 +38,14 @@ splash check for `Etherm` to pick the athanor theme and show the engraving with 
 | Ctrl Shift T, "+ New tab" | New tab with the same shell, in the current tab's folder (OSC 7 / OSC 9;9) |
 | Ctrl Shift W, middle click on a tab, its × | Close the tab (the last one closes the window) |
 | Ctrl Tab / Ctrl Shift Tab | Next / previous tab |
+| Drag a tab | Move it to another place in the bar |
 | Ctrl 1 ... Ctrl 8, Ctrl 9 | Go to that tab; Ctrl 9 goes to the last one |
 | Menu button (≡) | New tab, a tab with another shell (PowerShell, Windows PowerShell, Git Bash, WSL, cmd), new window |
 | Ctrl Shift N | New window in the same folder (OSC 7 / OSC 9;9) |
 | Ctrl + / Ctrl - / Ctrl 0, Ctrl wheel | Font size |
 | Shift PgUp / PgDn, Ctrl Shift Up / Down / Home / End | Scroll the history |
+| Ctrl Up / Ctrl Down | Previous / next prompt (shell-integration marks; without marks, or in vim / htop, the keys go to the shell) |
+| Click on a prompt's mark (left margin) | Select that command's output |
 | Ctrl Shift H | Output highlighting on or off |
 | Ctrl Shift F12 | Performance panel (fps, ms per frame, MB/s in, glyphs, grid, cell size) |
 | Ctrl click | Open the link under the mouse (it is underlined on hover) |
@@ -88,6 +91,24 @@ What makes it look like xterm.js in Chromium rather than like a native terminal:
 `ETHERM_DPI=120` (only with `ETHERM_TEST=1`) forces the scale, to compare captures with ones taken on
 another monitor.
 
+## Shell integration and underlines
+
+The shell marks its prompts with OSC 133 (`A` prompt start, `B` prompt end, `C` command start,
+`D;code` command end), as Windows Terminal, VS Code, WezTerm and Ghostty read them. oh-my-posh sends
+them with `"shell_integration": true` in the theme (set in `athanor.omp.json` and `illusi0n.omp.json`;
+Windows Terminal reads them too and Ethereon ignores them, so nothing changes there). Etherm shows:
+
+- a thin line in the left margin at each prompt: gray while there is no result (the current prompt,
+  a running command, an empty line), green when the command ended with 0, red otherwise. The colors
+  are the palette's (`dim`, ANSI green, ANSI red; `Palette::mark` in `config.rs`);
+- the same marks on the scrollbar while it is visible;
+- Ctrl Up / Ctrl Down to jump between prompts, and a click on a mark to select its command's output.
+
+The mark lives in the grid, like the Sixel cells: a private zero-width character on the first cell
+the prompt writes, so it scrolls, reflows and clears (`Clear-Host`) with the text. Copying leaves it out.
+
+Underlines: SGR 4 and 4:1 to 4:5 (single, double, curly, dotted, dashed), in their own color with
+SGR 58 (`58;5;n`, `58;2;r;g;b`, also with colons) and back to the text color with SGR 59.
 ## Window and tabs
 
 No Windows frame: Etherm draws Ethereon's title bar (`Titlebar.svelte`, with the sizes of the theme in
@@ -99,7 +120,10 @@ and text) with the proportions Ethereon's theme has, so palette changes apply to
 CSS pixels scaled by the monitor's DPI.
 
 Each tab is its own shell with its own grid, history, selection and search; tabs in the background keep
-reading. A tab is named after its shell's folder: the first folder the shell reports right away, later
+reading. Tabs can be dragged to reorder them: a tab takes its neighbor's place once the mouse crosses
+the middle of that neighbor.
+
+A tab is named after its shell's folder: the first folder the shell reports right away, later
 ones after the shell stays there 15 s (Ethereon's default, so passing through folders doesn't flicker).
 When a shell exits with 0 its tab closes; with another code the tab says so until Enter or Esc. With
 many tabs they shrink evenly; narrow ones show the × only on the active or hovered tab, very narrow ones
@@ -121,7 +145,9 @@ mouse leave tracking is off there, so hover can be tested with posted `WM_MOUSEM
 | `chrome.rs` | Title bar, tabs and the terminal panel: layout, colors, drawing (as quads) and what is under the mouse |
 | `session.rs` | One tab: its shell, emulation, view state and folder name |
 | `pty.rs` | Shell resolution, ConPTY, reader / writer / exit threads |
-| `emu.rs` | `alacritty_terminal` plus what it does not do: Sixel (as private-use cells in the grid), OSC 7 / 9;9, DA1 |
+| `emu.rs` | `alacritty_terminal` plus what it does not do: Sixel (as private-use cells in the grid), OSC 7 / 9;9, OSC 133 marks, DA1 |
+| `marks.rs` | Prompt marks in the window: margin lines, scrollbar marks, jump to prompt, select a command's output |
+| `tabdrag.rs` | Dragging tabs to reorder them |
 | `sixel.rs` | Sixel decoder |
 | `view.rs` | Grid -> GPU cells: colors, glyphs, selection, cursor, highlighting, search matches, panels |
 | `glyphs.rs` | Box drawing, block elements and shades drawn by hand, with xterm's definitions |
@@ -137,11 +163,12 @@ With PowerShell and the athanor theme, Etherm builds the splash on a thread whil
 grid before starting the shell and leaves the cursor below the engraving; ConPTY inherits that position
 (`PSEUDOCONSOLE_INHERIT_CURSOR`, which `portable-pty` already passes). The profile skips its own
 `Clear-Host` and greeting under `TERM_PROGRAM=Etherm`; `theme` still redraws it with `splash.ps1`. Both
-share `splash-seen.txt`, so the engravings keep cycling as a playlist. If PowerShell would start in
+share `splash-seen.txt`, so the engravings keep cycling as a playlist (a resident Etherm keeps the engraving it
+picked when it redraws the splash every minute). If PowerShell would start in
 `$HOME`, it starts in `~\Desktop` (what the profile's `cd desktop` does).
 
 Each distinct glyph is drawn once with Direct2D into an atlas texture. Each frame uploads the grid as an
-array of 16-byte cells and a single full-screen pixel shader paints everything, so a frame costs the same
+array of 20-byte cells and a single full-screen pixel shader paints everything, so a frame costs the same
 whatever is on screen (0.3 ms on the user's PC). The reader thread parses at full speed; the window draws
 at most once per monitor refresh while output streams (a high-resolution waitable timer), and a lone
 keystroke echo is drawn immediately.
@@ -154,7 +181,8 @@ keystroke echo is drawn immediately.
 `ETHERM_TRACE=file` saves everything the shell sends, byte for byte.
 
 `ETHERM_TEST=1` is for automated tests: the window appears without being activated, at the bottom of the
-z-order, and errors go to stderr instead of a dialog, so it never takes focus or covers anything. Capture
+z-order, and errors go to stderr instead of a dialog, so it never takes focus or covers anything. It also leaves
+the engraving playlist (`splash-seen.txt`) alone, in Etherm and in `splash.ps1`. Capture
 it with `PrintWindow(hwnd, PW_RENDERFULLCONTENT)`, which works for covered windows.
 
 ## Startup (December 2026, release, medians from `CreateProcess`)
@@ -189,8 +217,10 @@ What to try before deciding whether to continue:
 5. `etherm bash`, `etherm wsl` with `vim` / `htop` (mouse, alternate screen, resizing).
 6. Anything that looks different from Windows Terminal.
 
-Known gaps (phase 2): splits, dragging tabs to reorder them, the agent's terminals from Ethereon (SSH hosts from the vault),
-IME composition window position, accessibility (UI Automation), underline color, the splash image breaks
-into stripes when narrowing the window (text reflow), shell-integration marks (OSC 133). Inherited from
+Known gaps (phase 2): splits, the agent's terminals from Ethereon (SSH hosts from the vault),
+IME composition window position, accessibility (UI Automation), the splash image breaks into stripes
+when narrowing the window (text reflow), SGR 21 (double underline in xterm; `alacritty_terminal` ignores
+it), the shell-integration marks need the shell to send OSC 133 (oh-my-posh does; plain cmd and bash
+without a prompt hook don't). Inherited from
 Windows Terminal's ConPTY (needed for Sixel): Python 3.12's REPL overwrites a line at the bottom row,
 the same as in Windows Terminal and Ethereon.
