@@ -393,6 +393,8 @@ impl App {
     fn on_wake(&mut self, id: usize) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         self.tabs[i].wake.store(false, Ordering::Release);
+        // Paquete D: la recarga de la shell que esperaba a que la pestaña vuelva al prompt.
+        shell::poll(&self.tabs[i]);
         if i == self.active {
             self.request_frame();
             return;
@@ -471,7 +473,11 @@ impl App {
     /// cada opcion que cambio (`Apply`) y hace cada paso una vez. El estilo puede cambiar sin que
     /// cambie la config (`theme` de athanor con el preset `auto`).
     fn apply(&mut self, old: &Config, style: Style) {
-        let (bits, _keys) = config::diff(old, &self.cfg);
+        let (mut bits, _keys) = config::diff(old, &self.cfg);
+        // Paquete D: lo de la shell que sigue al esquema o al tema de athanor se regenera si cambian.
+        if style != self.base && shell::depends_on_style(&self.cfg) {
+            bits |= Apply::SHELL;
+        }
         if style != self.base {
             let font_changed = style.font_differs(&self.base);
             self.base = style.clone();
@@ -534,6 +540,10 @@ impl App {
         }
         t.pty.write(bytes);
         let mut emu = t.emu.lock().unwrap();
+        // Paquete D: con Enter la shell deja de esperar un comando (shell::reapply).
+        if bytes.contains(&b'\r') {
+            emu.at_prompt = false;
+        }
         if emu.term.grid().display_offset() != 0 {
             emu.term.scroll_display(Scroll::Bottom);
         }
@@ -1660,7 +1670,16 @@ fn run() -> Result<(), String> {
     // La config se lee en otro hilo mientras arranca el resto (~0.5 ms de archivos: etherm.toml y
     // los de athanor); la ventana la espera recien al usarla. Si el arranque termina antes (el
     // repuesto toma el pedido, --print-config), el hilo se descarta con el proceso.
-    let mut loading = std::thread::Builder::new().name("config".into()).spawn(|| config::load_all(None)).ok();
+    // Paquete D: shell::sync deja shell/etherm.ps1 al dia antes de que la shell lo lea (sin opciones de
+    // shell, un `metadata`).
+    let mut loading = std::thread::Builder::new()
+        .name("config".into())
+        .spawn(|| {
+            let l = config::load_all(None);
+            shell::sync(&l.cfg, &l.style.palette);
+            l
+        })
+        .ok();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
@@ -1692,6 +1711,10 @@ fn run() -> Result<(), String> {
                 Ok(())
             }
         };
+    }
+    // Paquete D: --connect-profile / --disconnect-profile [--yes], --shell-sample <archivo> (shell::cli).
+    if let Some(r) = shell::cli(&args) {
+        return r;
     }
     // --autostart=on / off: el repuesto al iniciar Windows (hotkey.rs); no hace nada mas.
     if let Some(on) = args.iter().find_map(|a| a.strip_prefix("--autostart=")) {

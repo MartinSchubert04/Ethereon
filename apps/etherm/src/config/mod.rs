@@ -107,6 +107,11 @@ pub struct Config {
     pub profiles: window::Profiles,
     pub prompt: shell::Prompt,
     pub psreadline: shell::PsReadLine,
+    // Paquete D: las subtablas de [prompt] y [psreadline] (sections/shell.rs).
+    pub prompt_show: shell::PromptShow,
+    pub prompt_colors: shell::PromptColors,
+    pub psreadline_colors: shell::PsReadLineColors,
+    pub psreadline_recipes: shell::PsReadLineRecipes,
 }
 
 /// La carpeta de la config: `ETHERM_CONFIG_DIR` (las pruebas nunca tocan la del usuario) o
