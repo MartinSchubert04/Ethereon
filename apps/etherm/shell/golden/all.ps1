@@ -315,6 +315,25 @@ if (-not $global:__etherm -and -not $global:__ethermNow) {
     # opcion vuelve a "auto", vuelve ese valor.
     $e = $global:__etherm
     if (-not $e) { $e = $global:__etherm = @{ Base = @{}; Colors = @{}; Keys = @{}; Omp = $null; Session = $null } }
+    # El `theme` del perfil (athanor): su Complete-ShellTheme, la segunda mitad de Set-ShellTheme, pone
+    # los colores y el prompt del tema encima de los de Etherm. Se envuelve una vez por sesion: antes
+    # vuelven los colores que Etherm habia tapado (asi los del tema nuevo quedan como los del perfil,
+    # los que vuelven con "auto") y despues se carga de nuevo este archivo. Sin esa funcion, nada.
+    if (-not $e.Theme -and ($f = ${function:global:Complete-ShellTheme})) {
+        $e.Theme = $f
+        ${function:global:Complete-ShellTheme} = {
+            $e = $global:__etherm
+            $again = -not $e.Busy -and $global:__shellThemePending
+            if ($again) {
+                $o = [Microsoft.PowerShell.PSConsoleReadLine]::GetOptions()
+                foreach ($k in @($e.Colors.Keys)) { $o.$(if ($k -eq 'Default') { 'DefaultTokenColor' } else { "${k}Color" }) = $e.Colors[$k] }
+                $e.Colors.Clear()
+                $e.Omp = $null
+            }
+            & $e.Theme @args
+            if ($again -and [IO.File]::Exists($global:__ethermPs1)) { . $global:__ethermPs1 }
+        }
+    }
     $o = [Microsoft.PowerShell.PSConsoleReadLine]::GetOptions()
     # Lo que hace hoy una tecla: el nombre de una funcion de PSReadLine, @(nombre, descripcion,
     # scriptblock) si es un atajo propio (del perfil, de oh-my-posh) o '' si no hace nada. El
@@ -351,7 +370,7 @@ if (-not $global:__etherm -and -not $global:__ethermNow) {
     if (-not $omp -and $e.Omp) {
         # Vuelve el prompt del perfil (con sus colores; los de Etherm se ponen de nuevo abajo).
         $e.Omp = $null
-        if (Test-Path Function:\Set-ShellTheme) { $null = Set-ShellTheme }
+        if (Test-Path Function:\Set-ShellTheme) { $e.Busy = 1; try { $null = Set-ShellTheme } finally { $e.Busy = $null } }
     }
 
     # 2. El modo de edicion: cambiarlo borra todos los atajos. Los propios (los del perfil, como Ctrl+f
