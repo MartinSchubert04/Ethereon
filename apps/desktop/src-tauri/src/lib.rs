@@ -152,18 +152,12 @@ fn defer(app: &AppHandle, f: fn(&AppHandle)) {
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Ethereon", true, None::<&str>)?;
-    // Solo si hay Etherm (al lado de ethereon.exe o instalada sola).
-    let etherm = MenuItem::with_id(app, "etherm", "Open Etherm", etherm::path().is_some(), None::<&str>)?;
     let agent = CheckMenuItem::with_id(app, "agent", "Agent access", true, false, None::<&str>)?;
     let lock = MenuItem::with_id(app, "lock", "Lock vault", false, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let menu = if etherm::path().is_some() {
-        Menu::with_items(app, &[&open, &etherm, &sep1, &agent, &lock, &sep2, &quit])?
-    } else {
-        Menu::with_items(app, &[&open, &sep1, &agent, &lock, &sep2, &quit])?
-    };
+    let menu = Menu::with_items(app, &[&open, &sep1, &agent, &lock, &sep2, &quit])?;
     let tray = TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().cloned().unwrap())
         .tooltip("Ethereon")
@@ -171,9 +165,6 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
             "open" => defer(app, show_main),
-            "etherm" => {
-                let _ = etherm::open(None, None);
-            }
             "agent" => {
                 let b = app.state::<AppState>().broker.clone();
                 let on = !b.agent_enabled();
@@ -234,6 +225,13 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .manage(window::PendingTabs::default())
+        .manage(etherm::Embeds::default())
+        // Los paneles de Etherm de una ventana se van con ella (ver etherm.rs).
+        .on_window_event(|w, e| {
+            if let tauri::WindowEvent::Destroyed = e {
+                etherm::window_gone(w.app_handle(), w.label());
+            }
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             let dir = data_dir(&handle);
@@ -413,8 +411,18 @@ pub fn run() {
             terminal::term_open_local,
             terminal::local_shells,
             etherm::etherm_info,
-            etherm::etherm_open,
-            etherm::etherm_set_ready,
+            etherm::etherm_host_start,
+            etherm::etherm_pane_open,
+            etherm::etherm_pane_attach,
+            etherm::etherm_pane_handoff,
+            etherm::etherm_pane_bounds,
+            etherm::etherm_pane_visible,
+            etherm::etherm_pane_holes,
+            etherm::etherm_pane_focus,
+            etherm::etherm_pane_blur,
+            etherm::etherm_pane_input,
+            etherm::etherm_pane_close,
+            etherm::etherm_keys,
             fonts::system_fonts,
             fonts::wt_font,
             hotkey::take_open_here,
@@ -445,6 +453,7 @@ pub fn run() {
                 RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
                 RunEvent::Exit => {
                     save_config(app);
+                    etherm::quit_all(app);
                     let b = app.state::<AppState>().broker.clone();
                     tauri::async_runtime::block_on(b.lock());
                 }
