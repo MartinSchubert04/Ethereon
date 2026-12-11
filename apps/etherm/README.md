@@ -51,7 +51,8 @@ splash check for `Etherm` to pick the athanor theme and show the engraving with 
 | Ctrl Shift C | Copy |
 | Ctrl V, Ctrl Shift V, right click | Paste (right click copies if there is a selection, like Windows Terminal) |
 | Shift Enter | Alt Enter to the shell: PSReadLine adds a line without running (same as the user's Windows Terminal) |
-| Ctrl Shift F | Search. Enter: older match, Shift Enter: newer, Esc: close |
+| Ctrl Shift F | Search. Enter: older match, Shift Enter: newer, Alt R: regex on/off, Alt C: case (smart, sensitive, insensitive), Esc: close |
+| Ctrl Shift Space | Hints: labels on URLs, paths, IPs, MACs, interfaces, UUIDs, hashes and numbers on screen. Type a label to copy it (Shift: paste it into the shell, Alt: open it), Esc closes |
 | Ctrl Shift T, "+ New tab" | New tab with the same shell, in the current tab's folder (OSC 7 / OSC 9;9) |
 | Ctrl Shift W, middle click on a tab, its × | Close the tab (the last one closes the window) |
 | Ctrl Tab / Ctrl Shift Tab | Next / previous tab |
@@ -63,7 +64,7 @@ splash check for `Etherm` to pick the athanor theme and show the engraving with 
 | Shift PgUp / PgDn, Ctrl Shift Up / Down / Home / End | Scroll the history |
 | Ctrl Up / Ctrl Down | Previous / next prompt (shell-integration marks; without marks, or in vim / htop, the keys go to the shell) |
 | Click on a prompt's mark (left margin) | Select that command's output |
-| Ctrl Shift H | Output highlighting on or off |
+| Ctrl Shift H | Output highlighting on or off (on, even with `[highlight] enabled = false`) |
 | Ctrl Shift F12 | Performance panel (fps, ms per frame, MB/s in, glyphs, grid, cell size) |
 | Ctrl click | Open the link under the mouse (it is underlined on hover) |
 | Double / triple click | Select a word / a line; Shift click extends |
@@ -129,6 +130,63 @@ the prompt writes, so it scrolls, reflows and clears (`Clear-Host`) with the tex
 
 Underlines: SGR 4 and 4:1 to 4:5 (single, double, curly, dotted, dashed), in their own color with
 SGR 58 (`58;5;n`, `58;2;r;g;b`, also with colons) and back to the text color with SGR 59.
+
+## Output: highlighting, hints, links, paste, bell
+
+Everything here is in `etherm.toml` (`etherm --print-config` lists every key with its help). With no
+file, Etherm behaves as before; the extras below start off.
+
+- **Highlighting** (`[highlight]`): the rules are Ethereon's (`highlight.ts`), by shell: `profile =
+  "auto"` picks Windows or Linux rules from the shell; `"network"` uses only the switch/router rules
+  (IOS/Junos/MikroTik prompts, `%LINK-3-UPDOWN` by severity, up/down/err-disabled, non-zero error
+  counters, interface names, `shutdown`, config keywords). `[highlight.groups]` turns each group on or
+  off (`network = true` adds the network rules to any profile, for `ssh` from PowerShell);
+  `[highlight.tones]` maps the six tones and `dim` to colors. Only text that arrived without its own
+  color is painted. Your rules go first:
+
+  ```toml
+  [[highlight.rule]]
+  regex = 'prod-\w+'      # smart case: lowercase matches any case
+  fg = "bg"
+  bg = "red"
+  bold = true
+
+  [[highlight.rule]]
+  regex = 'vlan (\d+)'
+  group = 1               # paint only the capture
+  fg = "#e5c07b"
+  underline = "curl"      # none, single, double, curl, dotted, dashed
+  shells = ["bash"]       # only in these shells (empty: all)
+  ```
+- **Hints** (`[hints]`, Ctrl Shift Space): what each label does (`action = "copy"`, `"paste"`,
+  `"open"`), the label letters, which kinds are offered, and your own patterns
+  (`[[hints.pattern]] regex = 'pod/([a-z0-9-]+)'`, `group = 1`). The nearest to the cursor get the
+  shortest labels.
+- **Links** (`[links]`): URLs and OSC 8 links open with Ctrl click. `[[links.rule]]` turns text into a
+  link (`regex = 'INC\d{7}'`, `url = "https://desk.example.com/ticket/$0"`; `$1`, `${name}`; the result
+  must be http or https). `paths = true` makes Windows paths links too, with `:line:col`; `editor =
+  'code -g "{path}:{line}:{col}"'` opens them in an editor (run directly, without a shell). Output never
+  runs anything: a program or script (`.exe`, `.ps1`, `.bat`, `.lnk`...) is shown in Explorer instead of
+  opened.
+- **Selection** (`[selection]`): `copy_on_select` (PuTTY style), `smart` double click (takes the whole
+  URL, IP with mask or port, MAC, path, UUID or interface), `word_delimiters`, and what right click does.
+- **Paste** (`[paste]`): ask before pasting several lines (`warn_multiline = "auto"`: only when the
+  shell would run each line, i.e. without bracketed paste), more than `warn_bytes`, risky commands
+  (`warn_dangerous`: sudo, su, rm -rf, dd, mkfs, shutdown, reboot, `reload`, `write erase`, `erase
+  startup-config`, `delete flash:`, Remove-Item -Recurse, Stop-Computer, kubectl delete...) or your
+  `warn_regex`. The question is a bar at the top: Enter pastes, Esc cancels. `trim_final_newline`,
+  `strip_controls`, and `bracketed = false` for shells that mishandle it.
+- **Bell** (`[bell]`): flash and taskbar blink as before, plus `sound` and `background_tabs`.
+- **Commands** (`[commands]`, needs OSC 133 `C` and `D`, which oh-my-posh sends): `show_time = "last"`
+  or `"all"` writes how long each command took at the right of its prompt line ("2.3 s", in red "exit 1
+  · 405 ms" when it failed), from `min_time_s`; `notify_after_s` blinks the taskbar (and beeps with
+  `notify_sound`) when a long command ends while you are in another window or tab.
+- **Triggers** (`[[triggers.rule]]`): a regex on each new output line (not in vim/htop) does `action =
+  ["taskbar", "sound", "flash", "bell"]`, at most once every 2 seconds per trigger. They never run
+  commands or type anything. For example `regex = '%LINK-3-UPDOWN|BGP.*Down'`.
+- **Search** (`[search]`): `regex`, `case` and `highlight_all` set how the bar starts.
+- `[terminal]`: `scrollback` lines, `wheel_lines` per wheel notch, `osc52 = "off"` to stop programs from
+  writing the clipboard.
 ## Window and tabs
 
 No Windows frame: Etherm draws Ethereon's title bar (`Titlebar.svelte`, with the sizes of the theme in
@@ -163,21 +221,22 @@ mouse leave tracking is off there, so hover can be tested with posted `WM_MOUSEM
 |---|---|
 | `main.rs` | Window (frameless, hit-testing), message loop, tabs, mouse, zoom, timers, applying a reloaded config (`App::apply`) |
 | `keys.rs` | Shortcuts: `Action`, the default keymap and running an action |
-| `search.rs`, `select.rs`, `paste.rs`, `bell.rs` | Search bar, mouse selection and copy, paste, the bell |
-| `links.rs` | Links under the mouse: OSC 8 and URLs in the text |
+| `search.rs`, `select.rs`, `paste.rs`, `bell.rs` | Search bar (literal or regex), mouse selection and copy, paste and its warnings, the bell and output events (triggers, long commands) |
+| `links.rs` | Links under the mouse: OSC 8, URLs, link rules and paths; opening them safely |
+| `hints.rs` | Hints mode (patterns, labels) and the modal layer: hints and a paste waiting for Enter |
 | `chrome.rs` | Title bar, tabs and the terminal panel: layout, colors, drawing (as quads) and what is under the mouse |
 | `session.rs` | One tab: its shell, emulation, view state and folder name |
 | `pty.rs` | Shell resolution, ConPTY, reader / writer / exit threads |
-| `emu.rs` | `alacritty_terminal` plus what it does not do: Sixel (as private-use cells in the grid), OSC 7 / 9;9, OSC 133 marks, DA1 |
+| `emu.rs` | `alacritty_terminal` plus what it does not do: Sixel (as private-use cells in the grid), OSC 7 / 9;9, OSC 133 marks and command timings, triggers, DA1 |
 | `marks.rs` | Prompt marks in the window: margin lines, scrollbar marks, jump to prompt, select a command's output |
 | `tabdrag.rs` | Dragging tabs to reorder them |
 | `sixel.rs` | Sixel decoder |
 | `view.rs` | Grid -> GPU cells: colors, glyphs, selection, cursor |
-| `overlay.rs` | What goes on top of the cells: highlighting, search matches, link underline, search bar, HUD, config notice |
+| `overlay.rs` | What goes on top of the cells: highlighting, search matches, link underline, hint labels, command timings, search / hints / paste bars, HUD, config notice |
 | `glyphs.rs` | Box drawing, block elements and shades drawn by hand, with xterm's definitions |
 | `render.rs` | Direct3D 11 + DirectWrite: embedded fonts, glyph atlas, one pixel shader for the whole window |
 | `ui.rs` | The second pass: rounded rectangles plus an atlas of the bar's texts and icons |
-| `highlight.rs` | Output highlighting rules (same as Ethereon's `highlight.ts`) |
+| `highlight.rs` | Output highlighting: Ethereon's rules (`highlight.ts`) by group and profile, plus the user's |
 | `input.rs` | Keys and mouse -> VT sequences |
 | `config/` | `etherm.toml`: the registry of settings (`schema.rs`, one file per area in `sections/`), reading and surgical writing (`file.rs`), presets that keep today's look (`presets.rs`: Ethereon's Neovim terminal, the old athanor look, Dark+) and color schemes (`schemes.rs`, `schemes_gen.rs` from `scripts/gen-schemes.py`) |
 | `shell/` | What Etherm hands the shell (PSReadLine, prompt); empty for now |

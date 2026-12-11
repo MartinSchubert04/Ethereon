@@ -780,6 +780,33 @@ D `shell/*`, `sections/shell.rs`.
 **Testing.** `ETHERM_CONFIG_DIR=<temp dir>` for every test window (never the user's folder).
 `etherm --print-config --defaults <dir>\etherm.toml` gives the all-defaults file for G2.
 
+### 8.7 Package C status (branch `etherm-set-c`)
+
+Done: M8 highlighting, S1 hints, S2 link rules, S3 selection/paste, S9 bell, S8 timings, C3
+triggers, C8 search options. All settings are in `sections/terminal.rs` (tables `terminal selection
+paste highlight highlight.groups highlight.tones links hints search bell commands triggers`); the
+README section "Output" documents them. Defaults reproduce v0.3.0 (G1/G2 captures identical outside the
+random splash picture); every extra starts off.
+
+- Lists: `[[highlight.rule]]` (regex, fg, bg, bold, italic, underline, group, case, shells, enabled),
+  `[[links.rule]]` (regex, url http(s) only, case), `[[hints.pattern]]` (regex, group),
+  `[[triggers.rule]]` (regex, action = taskbar/sound/flash/bell, case). Validated when read: unknown
+  fields, bad regex and bad colors are errors with line:col; regexes are size-limited.
+- `[[triggers.rule]]` instead of a root `[[trigger]]`: the `settings!` macro's `as ""` arm never
+  matches (the table arrives as an opaque `literal` fragment), so root keys get a leading dot. A2: fix
+  `@key` (match `$tbl:tt`) before anyone needs a root key.
+- Keys: `Action::Hints` (`"hints"`, Ctrl Shift Space) appended to `keys.rs`; that chord no longer
+  reaches the shell (it sent NUL). Search: Alt R / Alt C inside the bar.
+- Hooks in `main.rs` (each marked `Paquete C`): `emu::set_options` before the first tab in `run()`;
+  `self.output_apply()` at the top of `App::apply`; `self.modal_key(vk, m)` in `on_key` before the
+  search; `wheel_lines` in `on_wheel`; `self.output_events(i)` replaces the bell handling in
+  `after_output` / `on_wake`. `view.rs`: `overlay::highlight(…, r)` and `overlay::hints(&mut f, emu, v,
+  pal, r)` get the renderer (bold/italic glyphs, labels, timings).
+- `emu.rs`: `Emu::marks()` is now incremental (full scan only after OSC 133 or when a mark was erased;
+  otherwise the cached list is shifted): 4.3 ms → 3 µs per call with 10 000 lines and 193 marks.
+- Test-only: in debug builds with `ETHERM_TEST=1`, F24 opens hints and F23 a sample paste prompt
+  (Ctrl can't be posted).
+
 ## 9. Sources
 
 Windows Terminal 1.24/1.25 release posts (devblogs.microsoft.com/commandline), Ghostty config reference
