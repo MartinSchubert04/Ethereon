@@ -8,7 +8,6 @@
 // Tambien: reparte los avisos de Etherm a cada panel, corre los atajos que Etherm devuelve,
 // le pasa la lista de esos atajos (de Settings) y le avisa cuando el foco vuelve a la interfaz.
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, errText, type EthermEvent, type EthermRect } from "./api";
 import { onOverlays, overlayRect, overlays } from "./overlay";
 import { prefs } from "./prefs.svelte";
@@ -205,9 +204,11 @@ function onKey(id: number, chord: string) {
     const typing = !!a && a !== document.body && !!(a as HTMLElement).closest?.("input, textarea, [contenteditable], .xterm");
     const leaf = activeLeaf();
     // Mover un panel con el teclado: la interfaz tiene que ver cuando se sueltan las teclas.
-    // Un campo (New tab) o una terminal de Ethereon: el teclado tiene que llegar al WebView.
-    if (movingPane() || typing || app.quickOpen || !leaf || leaf.engine !== "etherm") {
-      getCurrentWebview().setFocus().catch(() => {});
+    // Un campo (New tab), un menu o dialogo, o una terminal de Ethereon: el teclado tiene que
+    // llegar al WebView.
+    const floating = [...overlays()].some((o) => overlayRect(o));
+    if (movingPane() || typing || floating || app.quickOpen || !leaf || leaf.engine !== "etherm") {
+      api.ethermWebviewFocus().catch(() => {});
     } else app.focusTick++;
   }, 0);
 }

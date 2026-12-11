@@ -488,6 +488,7 @@ export const api = {
   ethermPaneHoles: (id: number, rects: EthermRect[]) => invoke<void>("etherm_pane_holes", { id, rects }),
   ethermPaneFocus: (id: number) => invoke<void>("etherm_pane_focus", { id }),
   ethermPaneBlur: () => invoke<void>("etherm_pane_blur"),
+  ethermWebviewFocus: () => invoke<void>("etherm_webview_focus"),
   ethermPaneInput: (id: number, text: string) => invoke<void>("etherm_pane_input", { id, text }),
   ethermPaneClose: (id: number) => invoke<void>("etherm_pane_close", { id }),
   ethermKeys: (chords: string[]) => invoke<void>("etherm_keys", { chords }),

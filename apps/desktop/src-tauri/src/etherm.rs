@@ -519,6 +519,18 @@ pub fn etherm_pane_blur(app: AppHandle) {
     app.state::<Embeds>().send(&Op::Blur);
 }
 
+/// El teclado vuelve al WebView (New tab, un menu o un campo se abrieron con el foco en un panel
+/// de Etherm). Desde Rust y no con `setFocus` de JS: ese pide un permiso que la app no tiene y
+/// fallaba callado, asi que Enter y las flechas seguian yendo a la terminal.
+#[tauri::command]
+pub fn etherm_webview_focus(app: AppHandle, window: tauri::WebviewWindow) {
+    app.state::<Embeds>().send(&Op::Blur);
+    let webview: &tauri::Webview = window.as_ref();
+    if let Err(e) = webview.set_focus() {
+        log::warn!("no se pudo devolver el foco al WebView: {e}");
+    }
+}
+
 #[tauri::command]
 pub fn etherm_pane_input(app: AppHandle, window: tauri::WebviewWindow, id: u64, text: String) {
     app.state::<Embeds>().send_owned(window.label(), id, &Op::Input { id, text });

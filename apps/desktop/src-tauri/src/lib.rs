@@ -422,6 +422,7 @@ pub fn run() {
             etherm::etherm_pane_holes,
             etherm::etherm_pane_focus,
             etherm::etherm_pane_blur,
+            etherm::etherm_webview_focus,
             etherm::etherm_pane_input,
             etherm::etherm_pane_close,
             etherm::etherm_keys,
