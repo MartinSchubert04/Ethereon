@@ -222,7 +222,9 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
             let mut spans = Vec::new();
             for row in 0..rows {
                 let base = row * cols;
-                if !plain[base..base + cols].iter().any(|p| *p) {
+                // Sin texto sin color propio no hay nada que resaltar (los espacios no cuentan: el
+                // splash es todo color y sin esto pasaba las reglas por sus 44 lineas).
+                if !(0..cols).any(|c| plain[base + c] && chars[base + c] != ' ') {
                     continue;
                 }
                 line.clear();
