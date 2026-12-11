@@ -489,7 +489,7 @@ impl App {
         let cwd = self.tabs.get(self.active).and_then(|t| t.cwd()).map(PathBuf::from);
         let v = self.view_state(&shell);
         self.next_id += 1;
-        match Session::spawn(self.next_id, shell, cwd.as_deref(), self.cols, self.rows, self.style.palette.clone(), v, self.hwnd, WM_WAKE, WM_EXIT) {
+        match Session::spawn(self.next_id, shell, cwd.as_deref(), self.cols, self.rows, self.style.palette.clone(), v, self.hwnd, WM_WAKE, WM_EXIT, None) {
             Ok(t) => {
                 let m = self.metrics();
                 *t.shared.size.lock().unwrap() = alacritty_terminal::event::WindowSize { num_lines: self.rows as u16, num_cols: self.cols as u16, cell_width: m.cell_w as u16, cell_height: m.cell_h as u16 };
@@ -974,9 +974,12 @@ impl App {
 
     fn on_move(&mut self, x: i32, y: i32) {
         self.mouse.pos = (x, y);
-        unsafe {
-            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
-            let _ = TrackMouseEvent(&mut tme);
+        // En las pruebas el mouse es de mentira (mensajes): Windows avisaria enseguida que se fue.
+        if !test_mode() {
+            unsafe {
+                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut tme);
+            }
         }
         let dragging = self.mouse.down || self.mouse.reported.is_some();
         if self.in_bar(y) && !dragging {
@@ -1552,7 +1555,9 @@ fn run() -> Result<(), String> {
         hud: None,
         message: None,
     };
-    let first = Session::spawn(0, shell.clone(), cwd.as_deref(), cols, rows, style.palette.clone(), v, hwnd, WM_WAKE, WM_EXIT)?;
+    // El splash entra en la grilla de la primera pestaña antes que la shell: ConPTY hereda el
+    // cursor (debajo del grabado). Las pestañas nuevas abren solo la shell.
+    let first = Session::spawn(0, shell.clone(), cwd.as_deref(), cols, rows, style.palette.clone(), v, hwnd, WM_WAKE, WM_EXIT, splash.wait())?;
 
     let app = App {
         hwnd,

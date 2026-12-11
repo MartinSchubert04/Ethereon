@@ -37,6 +37,8 @@ pub struct Session {
     pub label: String,
     /// Ultima carpeta que aviso la shell y desde cuando.
     seen: Option<(String, Instant)>,
+    /// La shell ya aviso alguna carpeta (la primera vale enseguida: es donde la dejo su perfil).
+    reported: bool,
 }
 
 /// El nombre de la carpeta: lo ultimo de la ruta, o la unidad ("C:") si es la raiz.
@@ -59,12 +61,16 @@ fn hwnd_of(h: isize) -> HWND {
 impl Session {
     /// Abre la shell en `cwd` (o en la carpeta del usuario) con una grilla de `cols` x `rows`.
     /// La salida avisa a la ventana con `wake_msg` (wparam = id) y el fin de la shell con
-    /// `exit_msg` (wparam = codigo, lparam = id).
+    /// `exit_msg` (wparam = codigo, lparam = id). `pre`: bytes que entran en la grilla antes que
+    /// la shell (el splash de la primera pestaña; ConPTY hereda el cursor, debajo de el).
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn(id: usize, shell: pty::Shell, cwd: Option<&Path>, cols: usize, rows: usize, palette: Palette, v: ViewState, hwnd: HWND, wake_msg: u32, exit_msg: u32) -> Result<Session, String> {
+    pub fn spawn(id: usize, shell: pty::Shell, cwd: Option<&Path>, cols: usize, rows: usize, palette: Palette, v: ViewState, hwnd: HWND, wake_msg: u32, exit_msg: u32, pre: Option<Vec<u8>>) -> Result<Session, String> {
         let shared = Arc::new(Shared::new(palette));
         let (tx, rx) = std::sync::mpsc::channel();
         let emu = Arc::new(Mutex::new(Emu::new(cols, rows, Listener { tx: tx.clone(), shared: shared.clone() })));
+        if let Some(bytes) = pre {
+            emu.lock().unwrap().feed(&bytes);
+        }
         let wake = Arc::new(AtomicBool::new(false));
         let h = hwnd.0 as isize;
         let w1 = wake.clone();
@@ -96,7 +102,7 @@ impl Session {
             (Some(d), _) => folder_name(d),
             (None, _) => "This PC".to_string(),
         };
-        Ok(Session { id, shell, emu, shared, pty, wake, v, exited: None, scrollbar_until: None, label, seen: start.map(|d| (d, Instant::now().checked_sub(FOLDER_DELAY).unwrap_or_else(Instant::now))) })
+        Ok(Session { id, shell, emu, shared, pty, wake, v, exited: None, scrollbar_until: None, label, reported: false, seen: start.map(|d| (d, Instant::now().checked_sub(FOLDER_DELAY).unwrap_or_else(Instant::now))) })
     }
 
     /// Carpeta actual de la shell, si la aviso.
@@ -111,8 +117,10 @@ impl Session {
         let now = Instant::now();
         match &self.seen {
             Some((p, _)) if *p == cwd => {}
+            _ if !self.reported => self.seen = Some((cwd.clone(), now.checked_sub(FOLDER_DELAY).unwrap_or(now))),
             _ => self.seen = Some((cwd.clone(), now)),
         }
+        self.reported = true;
         let (path, since) = self.seen.as_ref().unwrap();
         if now.duration_since(*since) < FOLDER_DELAY {
             return false;
