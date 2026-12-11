@@ -46,6 +46,7 @@ pub fn qpc() -> i64 {
     t
 }
 
+#[allow(dead_code)]
 pub fn on() -> bool {
     get().is_some()
 }
@@ -54,6 +55,19 @@ pub fn on() -> bool {
 pub fn mark(phase: &str) {
     if let Some(t) = get() {
         let _ = writeln!(t.file.lock().unwrap(), "{} {phase}", qpc());
+    }
+}
+
+/// Anota la fase solo la primera vez que pasa.
+pub fn mark_once(phase: &'static str) {
+    static DONE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    if get().is_some() {
+        let mut d = DONE.lock().unwrap();
+        if !d.contains(&phase) {
+            d.push(phase);
+            drop(d);
+            mark(phase);
+        }
     }
 }
 

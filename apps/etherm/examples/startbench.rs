@@ -228,6 +228,7 @@ struct Args {
     timeout_ms: u64,
     gap_ms: u64,
     linger_ms: u64,
+    poll_us: u64,
     out: Option<PathBuf>,
     cmd: String,
     show: u16,
@@ -247,6 +248,7 @@ fn parse() -> Args {
         timeout_ms: 30000,
         gap_ms: 1500,
         linger_ms: 400,
+        poll_us: 1000,
         out: None,
         cmd: String::new(),
         show: SW_SHOWMINNOACTIVE.0 as u16,
@@ -267,6 +269,7 @@ fn parse() -> Args {
             "--timeout-ms" => a.timeout_ms = v(i).parse().unwrap(),
             "--gap-ms" => a.gap_ms = v(i).parse().unwrap(),
             "--linger-ms" => a.linger_ms = v(i).parse().unwrap(),
+            "--poll-us" => a.poll_us = v(i).parse().unwrap(),
             "--out" => a.out = Some(PathBuf::from(v(i))),
             // min (minimizada, sin activar) o noact (normal, sin activar: solo Etherm en modo prueba, que se va al fondo).
             "--show" => a.show = if v(i) == "noact" { SW_SHOWNOACTIVATE.0 as u16 } else { SW_SHOWMINNOACTIVE.0 as u16 },
@@ -362,7 +365,10 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
     let trace = std::env::temp_dir().join(format!("startbench-{}-{idx}.trace", std::process::id()));
     let _ = std::fs::remove_file(&trace);
     std::env::set_var("ETHERM_STARTUP_TRACE", &trace);
-    std::env::set_var("BENCH_MARKS", &trace);
+    // Archivos separados: .NET (las marcas del perfil) no abre para agregar uno que Etherm tiene abierto.
+    let marks = trace.with_extension("marks");
+    let _ = std::fs::remove_file(&marks);
+    std::env::set_var("BENCH_MARKS", &marks);
     // El entorno del arnes trae NO_COLOR y TERM: la shell no los tendria abierta a mano (y oh-my-posh cambia con ellos).
     std::env::remove_var("NO_COLOR");
     std::env::remove_var("TERM");
@@ -400,7 +406,7 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
         let owner = FOUND.load(Ordering::Acquire);
         let owner = if owner != 0 { owner_pid(HWND(owner as *mut _)) } else { 0 };
         if let Some(p) = processes().into_iter().find(|p| {
-            p.exe.eq_ignore_ascii_case(&a.shell) && (a.old_shell || !before.contains(&p.pid)) && (p.parent == launched || (owner != 0 && p.parent == owner))
+            p.exe.eq_ignore_ascii_case(&a.shell) && (a.old_shell || !before.contains(&p.pid)) && (p.pid == launched || p.parent == launched || (owner != 0 && p.parent == owner))
         }) {
             r.shell = Some(ms(qpc()));
             shell = Some(p.pid);
@@ -449,7 +455,7 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
             if done_at.is_some_and(|d| qpc() - d > a.linger_ms as i64 * f / 1000) {
                 break;
             }
-            std::thread::sleep(Duration::from_micros(500));
+            std::thread::sleep(Duration::from_micros(a.poll_us));
         }
         if let Some(h) = out {
             unsafe {
@@ -491,7 +497,9 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
         kill(owner);
     }
     r.marks = read_marks(&trace, t0, f);
+    r.marks.extend(read_marks(&marks, t0, f));
     let _ = std::fs::remove_file(&trace);
+    let _ = std::fs::remove_file(&marks);
     r
 }
 
