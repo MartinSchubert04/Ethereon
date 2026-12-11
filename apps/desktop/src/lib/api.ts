@@ -208,7 +208,7 @@ export interface Settings {
 export interface SettingsFile {
   ethereon_settings: number;
   vault: Settings;
-  app: { hotkey?: string | null; open_in?: "wt" | "tab"; update_every_mins?: number };
+  app: { hotkey?: string | null; open_in?: OpenIn; update_every_mins?: number };
   ui: { prefs?: unknown; theme?: unknown };
 }
 
@@ -470,9 +470,17 @@ export const api = {
   hotkeySet: (combo: string | null) => invoke<void>("hotkey_set", { combo }),
   /** Vidrio de Windows detras de todas las ventanas (cuando la opacidad baja del 100 %). */
   windowGlass: (on: boolean) => invoke<void>("window_glass", { on }),
-  openInGet: () => invoke<{ mode: "wt" | "tab"; wt_installed: boolean }>("open_in_get"),
-  openInSet: (mode: "wt" | "tab") => invoke<void>("open_in_set", { mode }),
+  openInGet: () => invoke<{ mode: OpenIn; wt_installed: boolean; etherm_installed: boolean }>("open_in_get"),
+  openInSet: (mode: OpenIn) => invoke<void>("open_in_set", { mode }),
+  /** Etherm, la terminal nativa: null si no esta (ni al lado de Ethereon ni instalada sola). */
+  ethermInfo: () => invoke<{ path: string; ready: boolean } | null>("etherm_info"),
+  ethermOpen: (shell: string | null, cwd: string | null) => invoke<void>("etherm_open", { shell, cwd }),
+  /** El repuesto de Etherm al iniciar sesion y ahora: Ctrl Alt T la abre al instante. */
+  ethermSetReady: (on: boolean) => invoke<void>("etherm_set_ready", { on }),
 };
+
+/** Donde abre la carpeta el atajo global: Windows Terminal, Etherm o una pestaña de Ethereon. */
+export type OpenIn = "wt" | "etherm" | "tab";
 
 export function defaultPolicy(): Policy {
   return { mode: "approval", allow: [], deny: [], timeout_secs: 60, max_output_kb: 256, max_per_minute: 30, allow_sudo: true, files: false, max_file_kb: 1024 };

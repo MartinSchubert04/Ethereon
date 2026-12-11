@@ -13,7 +13,7 @@
   import { prefs, pretty } from "../lib/prefs.svelte";
   import Scramble from "./Scramble.svelte";
   import { onMount } from "svelte";
-  import { app, attempt, closeTab, goToTab, openApprovals, rememberVaultView, toggleSidebar } from "../lib/state.svelte";
+  import { app, attempt, closeTab, goToTab, hasEtherm, openApprovals, openEtherm, rememberVaultView, toggleSidebar } from "../lib/state.svelte";
   import { flipMs, pop } from "../lib/motion";
   import { flip } from "svelte/animate";
   import { tick } from "svelte";
@@ -301,6 +301,9 @@
     if (key != null) f(key);
   }
   const menuTab = $derived(menu ? app.terms.find((t) => t.key === menu!.key) : undefined);
+  // "Open in Etherm" en el menu de una pestaña local, si Etherm esta.
+  let etherm = $state(false);
+  hasEtherm().then((v) => (etherm = v));
   function toggle(field: "locked" | "collapsed") {
     const t = menuTab;
     menu = null;
@@ -416,6 +419,16 @@
             menu = null;
             if (t) t.highlight = !(t.highlight ?? prefs.term.syntax);
           }}>{hlOn ? "Turn off syntax highlighting" : "Turn on syntax highlighting"}</button
+        >
+      {/if}
+      {#if menuTab?.local && etherm}
+        <button
+          role="menuitem"
+          onclick={() => {
+            const t = menuTab;
+            menu = null;
+            if (t) openEtherm(t.local, t.cwd);
+          }}>Open in Etherm</button
         >
       {/if}
       {#if menuHost?.transport === "serial"}

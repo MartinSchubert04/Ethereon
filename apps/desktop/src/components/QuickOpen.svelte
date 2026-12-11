@@ -10,7 +10,7 @@
   import Logo from "./Logo.svelte";
   import { hostIcon } from "../lib/icons";
   import { prefs } from "../lib/prefs.svelte";
-  import { app, openLocal, openSftp, openTerminal } from "../lib/state.svelte";
+  import { app, hasEtherm, openEtherm, openLocal, openSftp, openTerminal } from "../lib/state.svelte";
   import { fadeQuick, pop } from "../lib/motion";
 
   let query = $state("");
@@ -20,6 +20,10 @@
   // Las shells se piden una vez por sesion de la app.
   let shells = $state<LocalShell[]>(cache ?? []);
   if (!cache) api.localShells().then((l) => (shells = cache = l)).catch(() => {});
+
+  // Ctrl Enter abre la shell en Etherm (la terminal nativa), si esta.
+  let etherm = $state(false);
+  hasEtherm().then((v) => (etherm = v));
 
   type Item = { kind: "local"; shell: LocalShell } | { kind: "host"; host: NonNullable<typeof app.snap>["hosts"][number] };
   const list = $derived.by((): Item[] => {
@@ -41,10 +45,12 @@
     app.quickOpen = false;
   }
 
-  /** Enter abre la terminal; Shift Enter, los archivos del host (no en una consola serial). */
-  function pick(it: Item, files = false) {
+  /** Enter abre la terminal; Shift Enter, los archivos del host (no en una consola serial);
+   *  Ctrl Enter, una shell local en Etherm. */
+  function pick(it: Item, files = false, native = false) {
     close();
-    if (it.kind === "local") openLocal(it.shell.id);
+    if (it.kind === "local" && native && etherm) openEtherm(it.shell.id);
+    else if (it.kind === "local") openLocal(it.shell.id);
     else if (files && it.host.transport !== "serial") openSftp(it.host.name);
     else openTerminal(it.host.name);
   }
@@ -53,7 +59,7 @@
     if (e.key === "Escape") close();
     else if (e.key === "ArrowDown") sel = Math.min(sel + 1, list.length - 1);
     else if (e.key === "ArrowUp") sel = Math.max(sel - 1, 0);
-    else if (e.key === "Enter" && list[sel]) pick(list[sel], e.shiftKey);
+    else if (e.key === "Enter" && list[sel]) pick(list[sel], e.shiftKey, e.ctrlKey);
     else return;
     e.preventDefault();
   }
@@ -72,11 +78,11 @@
     />
     <kbd>Esc</kbd>
   </div>
-  <div class="tip">Enter opens a terminal · Shift Enter opens the files</div>
+  <div class="tip">Enter opens a terminal · Shift Enter opens the files{etherm ? " · Ctrl Enter opens a local shell in Etherm" : ""}</div>
   <div class="list">
     {#each list as it, i (it.kind + (it.kind === "local" ? it.shell.id : it.host.name))}
       {#if it.kind === "local"}
-        <button class="item" class:on={i === sel} onmouseenter={() => (sel = i)} onclick={() => pick(it)}>
+        <button class="item" class:on={i === sel} onmouseenter={() => (sel = i)} onclick={(e) => pick(it, false, e.ctrlKey)}>
           <span class="icon local"><Logo id={prefs.term.shellIcons[it.shell.id] ?? "terminal"} size={14} /></span>
           <span class="name">{it.shell.label}</span>
           <span class="grow"></span>

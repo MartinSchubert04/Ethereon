@@ -150,6 +150,19 @@ async function flushOpenHere() {
 
 /** Abre una shell local. La pestaña se llama como la carpeta, nada mas: el icono ya dice que
  *  es una terminal. Sin carpeta arranca en la del usuario (igual que el backend). */
+/** Etherm (la terminal nativa) se busca una vez por sesion de la interfaz. */
+let etherm: Promise<boolean> | null = null;
+export function hasEtherm(): Promise<boolean> {
+  return (etherm ??= api.ethermInfo().then((i) => !!i, () => false));
+}
+
+/** Una ventana de Etherm con esa shell local (sin shell: la de siempre, al instante si el
+ *  repuesto esta esperando). */
+export async function openEtherm(shell?: string, cwd?: string) {
+  if (!(await hasEtherm())) return toast("Etherm is not installed", true);
+  await attempt(() => api.ethermOpen(shell ?? null, cwd ?? null));
+}
+
 export async function openLocal(shell: string, cwd?: string) {
   const dir = cwd ?? (await homeDir().catch(() => undefined));
   const folder = dir ? dir.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || dir : "This PC";

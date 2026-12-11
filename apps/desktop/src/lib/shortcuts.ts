@@ -2,7 +2,7 @@
 // los de copiar y pegar de la terminal los maneja TermPane.
 import { api } from "./api";
 import { comboOf, matches, prefs } from "./prefs.svelte";
-import { app, closeMember, closeTab, currentTabIndex, goToTab, openLocal, refresh, toast, toggleSidebar } from "./state.svelte";
+import { app, closeMember, closeTab, currentTabIndex, goToTab, openEtherm, openLocal, refresh, toast, toggleSidebar } from "./state.svelte";
 import { cssVar } from "./themes";
 import { closeLeaf, drop, geometry, leaves, moveLeaf, moveToEdge, swapLeaves, type Rect, type Side } from "./tiles.svelte";
 
@@ -282,6 +282,11 @@ function onKey(e: KeyboardEvent) {
     // La terminal nueva tapa "New tab": se cierra, como si se hubiera elegido desde ahi.
     app.quickOpen = false;
     newLocal();
+  }
+  else if (matches(e, "openEtherm") && !modal) {
+    // Desde una pestaña local, la misma shell en su carpeta; si no, la de siempre.
+    const t = app.view === "terminal" ? app.terms.find((x) => x.key === app.activeTerm) : undefined;
+    openEtherm(t?.local, t?.local ? t.cwd : undefined);
   }
   else if (matches(e, "newItem") && !modal && !term && !inFiles(e)) {
     goToTab(0);

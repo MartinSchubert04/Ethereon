@@ -3,8 +3,8 @@
 //! carpeta del Explorador (o el Escritorio), la interfaz abre PowerShell 7 en esa ruta,
 //! como "Abrir en Terminal".
 //!
-//! La carpeta se abre en Windows Terminal (con el perfil y el tema de la persona) o en una
-//! pestaña de Ethereon, segun Settings. La carpeta se lee antes de mostrar la ventana:
+//! La carpeta se abre en Windows Terminal (con el perfil y el tema de la persona), en Etherm
+//! (la terminal nativa, etherm.rs) o en una pestaña de Ethereon, segun Settings. La carpeta se lee antes de mostrar la ventana:
 //! despues, la activa ya es Ethereon.
 
 use serde::Serialize;
@@ -31,7 +31,7 @@ pub struct OpenHere {
 pub struct HotkeyState {
     pub combo: Mutex<Option<String>>,
     pub pending: Mutex<Option<OpenHere>>,
-    /// Donde se abre la carpeta: "wt" (Windows Terminal) o "tab" (pestaña de Ethereon).
+    /// Donde se abre la carpeta: "wt" (Windows Terminal), "etherm" o "tab" (pestaña de Ethereon).
     pub open_in: Mutex<String>,
 }
 
@@ -70,12 +70,13 @@ pub fn register(app: &AppHandle, combo: Option<&str>) -> Result<(), String> {
 fn pressed(app: &AppHandle) {
     let folder = active_folder();
     let st = app.state::<AppState>();
-    let in_wt = st.hotkey.open_in.lock().unwrap().as_str() == "wt";
-    // Con una carpeta y Windows Terminal elegido, se abre ahi y Ethereon no se muestra.
-    if let (Some(dir), true) = (&folder, in_wt) {
-        if open_wt(dir) {
-            return;
-        }
+    let mode = st.hotkey.open_in.lock().unwrap().clone();
+    // Con Windows Terminal o Etherm elegido, la carpeta se abre ahi y Ethereon no se muestra.
+    // Etherm sin carpeta abre su ventana de siempre (el repuesto, si esta esperando).
+    match (&folder, mode.as_str()) {
+        (Some(dir), "wt") if open_wt(dir) => return,
+        (_, "etherm") if crate::etherm::open(None, folder.as_deref()).is_ok() => return,
+        _ => {}
     }
     // Con carpeta: una terminal ahi. Sin carpeta: PowerShell en el Escritorio.
     let open = match folder {
@@ -109,16 +110,17 @@ pub fn hotkey_get(s: tauri::State<AppState>) -> Option<String> {
 pub struct OpenIn {
     mode: String,
     wt_installed: bool,
+    etherm_installed: bool,
 }
 
 #[tauri::command]
 pub fn open_in_get(s: tauri::State<AppState>) -> OpenIn {
-    OpenIn { mode: s.hotkey.open_in.lock().unwrap().clone(), wt_installed: wt_path().is_some() }
+    OpenIn { mode: s.hotkey.open_in.lock().unwrap().clone(), wt_installed: wt_path().is_some(), etherm_installed: crate::etherm::path().is_some() }
 }
 
 #[tauri::command]
 pub fn open_in_set(app: AppHandle, s: tauri::State<AppState>, mode: String) -> Result<(), ethereon_core::Error> {
-    if mode != "wt" && mode != "tab" {
+    if !["wt", "etherm", "tab"].contains(&mode.as_str()) {
         return Err(ethereon_core::Error::Invalid(format!("unknown place: {mode}")));
     }
     *s.hotkey.open_in.lock().unwrap() = mode;

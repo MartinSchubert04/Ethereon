@@ -1,8 +1,8 @@
 <script lang="ts">
   import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
   import { open, save } from "@tauri-apps/plugin-dialog";
-  import { api, errText, type ExportFormat, type Settings, type SettingsFile } from "../lib/api";
-  import { app, attempt, toast } from "../lib/state.svelte";
+  import { api, errText, type ExportFormat, type OpenIn, type Settings, type SettingsFile } from "../lib/api";
+  import { app, attempt, openEtherm, toast } from "../lib/state.svelte";
   import KeyBinds from "../components/KeyBinds.svelte";
   import { comboOf, matches, prefs, prefsExport, prefsImport, pretty } from "../lib/prefs.svelte";
   import Select from "../components/Select.svelte";
@@ -223,13 +223,27 @@
   }
 
   // Donde se abre la carpeta del Explorador: Windows Terminal (con el perfil y el tema de
-  // la persona) o una pestaña de Ethereon.
-  let openIn = $state<"wt" | "tab">("wt");
+  // la persona), Etherm o una pestaña de Ethereon.
+  let openIn = $state<OpenIn>("wt");
   let wtInstalled = $state(true);
-  api.openInGet().then((o) => ((openIn = o.mode), (wtInstalled = o.wt_installed)));
-  async function setOpenIn(m: "wt" | "tab") {
+  let ethermInstalled = $state(false);
+  api.openInGet().then((o) => ((openIn = o.mode), (wtInstalled = o.wt_installed), (ethermInstalled = o.etherm_installed)));
+  async function setOpenIn(m: OpenIn) {
     if (m === "wt" && !wtInstalled) return toast("Windows Terminal is not installed", true);
+    if (m === "etherm" && !ethermInstalled) return toast("Etherm is not installed", true);
     if (await attempt(() => api.openInSet(m))) openIn = m;
+  }
+
+  // Etherm, la terminal nativa: viene con Ethereon (o instalada sola). "Ready" deja su repuesto
+  // al iniciar sesion, para que Ctrl Alt T la abra al instante desde cualquier lado.
+  let etherm = $state<{ path: string; ready: boolean } | null>(null);
+  let ethermBusy = $state(false);
+  api.ethermInfo().then((i) => (etherm = i)).catch(() => {});
+  async function setEthermReady(on: boolean) {
+    ethermBusy = true;
+    if (await attempt(() => api.ethermSetReady(on), on ? "Etherm is ready: Ctrl Alt T opens it" : "Etherm no longer waits in the background") && etherm)
+      etherm.ready = on;
+    ethermBusy = false;
   }
 
   // Graba la combinacion: hace falta Ctrl, Alt o Win, y una letra, numero o F1-F12.
@@ -323,8 +337,9 @@
         skipped.push("the global shortcut (something else uses it)");
       }
     }
-    if ((a.open_in === "wt" || a.open_in === "tab") && a.open_in !== openIn) {
+    if ((a.open_in === "wt" || a.open_in === "etherm" || a.open_in === "tab") && a.open_in !== openIn) {
       if (a.open_in === "wt" && !wtInstalled) skipped.push("opening folders in Windows Terminal (not installed)");
+      else if (a.open_in === "etherm" && !ethermInstalled) skipped.push("opening folders in Etherm (not installed)");
       else if (await api.openInSet(a.open_in).then(() => true, () => false)) openIn = a.open_in;
     }
     if (typeof a.update_every_mins === "number" && a.update_every_mins !== updateEvery) {
@@ -539,6 +554,32 @@
     </Section>
 
     <Section
+      id="etherm"
+      title="Etherm"
+      icon={SquareTerminal}
+      summary={etherm ? (etherm.ready ? "Ready · Ctrl Alt T opens it from anywhere" : "The native terminal") : "Not installed"}
+    >
+      {#if etherm}
+        <div class="row">
+          <span class="grow">
+            <div>A native terminal with your PowerShell, opened in its own window</div>
+            <div class="faint small ellipsis" title={etherm.path}>{etherm.path}</div>
+          </span>
+          <button class="btn" onclick={() => openEtherm()}>Open Etherm</button>
+        </div>
+        <Switch checked={etherm.ready} disabled={ethermBusy} onchange={setEthermReady}>Keep Etherm ready</Switch>
+        <div class="faint small">
+          A hidden Etherm waits from the moment you sign in to Windows, so Ctrl Alt T opens a window instantly from
+          anywhere. It uses about 310 MB.
+        </div>
+      {:else}
+        <div class="faint small">
+          Etherm comes with Ethereon's installer, or download it alone from the Releases page on GitHub.
+        </div>
+      {/if}
+    </Section>
+
+    <Section
       id="files"
       title="Files (SFTP)"
       icon={FolderOpen}
@@ -611,6 +652,7 @@
               value={openIn}
               options={[
                 { value: "wt", label: "Windows Terminal" },
+                ...(ethermInstalled ? [{ value: "etherm" as const, label: "Etherm" }] : []),
                 { value: "tab", label: "Ethereon" },
               ]}
               onchange={setOpenIn}
@@ -618,7 +660,9 @@
             <span class="hint">
               {openIn === "wt"
                 ? "With your Windows Terminal profile, theme and font. Ethereon stays in the tray."
-                : "A PowerShell 7 tab in Ethereon."}
+                : openIn === "etherm"
+                  ? "A new Etherm window. Ethereon stays in the tray."
+                  : "A PowerShell 7 tab in Ethereon."}
             </span>
           </div>
         </div>
