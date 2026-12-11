@@ -284,23 +284,39 @@ impl Chrome {
             self.hits.push((Hit::Tab(i), rr));
             let color = if is_on || hovered { c.text } else { c.text2 };
             // Muy angosta: solo el icono, centrado (como .tiny).
-            let tiny = w < 14.0 + 2.0 * 8.0 + 18.0 + 10.0;
-            let icon_x = if tiny { x + w / 2.0 } else { x + 1.0 + 12.0 + 7.0 };
+            // Angosta (.slim): menos relleno y la X solo en la activa o bajo el mouse, encima del
+            // borde derecho, asi el nombre se queda con el lugar. Muy angosta (.tiny): solo el
+            // icono, centrado (se cierra con el boton del medio o Ctrl Shift W).
+            let tiny = w < 56.0;
+            let slim = !tiny && even.is_some() && w < 120.0;
+            let (pad_l, gap) = if slim { (8.0, 6.0) } else { (12.0, 8.0) };
+            let icon_x = if tiny { x + w / 2.0 } else { x + 1.0 + pad_l + 7.0 };
             o.icon(r, Icon::Terminal, 14.0, icon_x, mid, OPAQUE | if t.alive { c.accent } else { c.text3 });
             if !tiny {
-                let label_x = x + 1.0 + 12.0 + 14.0 + 8.0;
-                let room = w - fixed;
+                let label_x = x + 1.0 + pad_l + 14.0 + gap;
+                let room = if slim { w - (1.0 + 8.0 + 14.0 + 6.0 + 8.0 + 1.0) } else { w - fixed };
                 if let Some(l) = labels[i] {
                     let l = if l.adv / s <= room + 0.5 { Some(l) } else { fit(r, t.label, room * s, l, TAB_FONT * s) };
                     if let Some(l) = l {
                         o.sprite(l, label_x * s, mid * s - l.h as f32 / 2.0, OPAQUE | color);
                     }
                 }
-                let xx = x + w - 1.0 - 10.0 - 18.0;
                 let on_x = hover == Some(Hit::TabClose(i));
-                let xr = o.rect(xx, mid - 9.0, 18.0, 18.0, if on_x { c.hover } else { 0 }, 4.0);
-                self.hits.push((Hit::TabClose(i), xr));
-                o.icon(r, Icon::X, 12.0, xx + 9.0, mid, alpha(color, if on_x { 1.0 } else { 0.55 }));
+                if !slim || is_on || hovered {
+                    let xx = if slim { x + w - 4.0 - 18.0 } else { x + w - 1.0 - 10.0 - 18.0 };
+                    if slim {
+                        // Tapa el final del nombre, como `background: inherit` en Ethereon.
+                        o.rect(xx - 4.0, mid - 9.0, 22.0, 18.0, OPAQUE | fill, 4.0);
+                    }
+                    let xr = o.rect(xx, mid - 9.0, 18.0, 18.0, if on_x { c.hover } else { 0 }, 4.0);
+                    self.hits.push((Hit::TabClose(i), xr));
+                    let a = match (on_x, slim) {
+                        (true, _) => 1.0,
+                        (false, true) => 0.85,
+                        _ => 0.55,
+                    };
+                    o.icon(r, Icon::X, 12.0, xx + 9.0, mid, alpha(color, a));
+                }
             }
             x += w + GAP;
         }
