@@ -19,9 +19,26 @@ etherm powershell       Windows PowerShell 5.1
 etherm -- prog args     any other program
 etherm --cwd C:\dir     start in that folder (combines with any of the above)
 etherm --hud            start with the performance panel on
-etherm --resident       keep a hidden, ready Etherm so the next `etherm` opens in ~35 ms (~310 MB)
+etherm --resident       keep a hidden, ready Etherm: the next `etherm` opens in ~22 ms, the hotkey in ~4 ms (~310 MB)
 etherm --resident=off   close it
+etherm --autostart=on   start `etherm --resident` at logon (HKCU Run value "Etherm"); =off removes it
 ```
+
+### Hotkey
+
+The resident Etherm registers a global hotkey, **Ctrl+Alt+T** by default (Ethereon uses
+Ctrl+Shift+Alt+T). A press shows the hidden window in one frame, already with the splash and the
+prompt, and the next hidden Etherm starts building in the background. After a press, the window
+that was shown keeps the hotkey until the new hidden one is ready and takes it over; a press in
+between opens a normal `etherm`. So every press opens a new window, like `wt -w new`.
+
+To change it, write the combination on the first line of `%USERPROFILE%\.config\etherm\hotkey`
+(lines starting with `#` are ignored), or set `ETHERM_HOTKEY`, then restart the resident one
+(`etherm --resident=off`, `etherm --resident`). Examples: `Ctrl+Alt+T`, ``Win+` ``, `Ctrl+Shift+F12`,
+`F13`. `off` turns it off. Modifiers: Ctrl, Alt, Shift, Win. Keys: letters, digits, F1–F24, `` ` ``,
+Space, Enter, Tab, Esc and the other named keys in `src/hotkey.rs`. A key without a modifier is only
+accepted for F keys. If another program already holds the combination, the resident Etherm keeps
+retrying and shows one message saying which file to change.
 
 The shell gets `TERM_PROGRAM=Etherm` and `COLORTERM=truecolor`. The PowerShell profile and athanor's
 splash check for `Etherm` to pick the athanor theme and show the engraving with Sixel.
@@ -157,16 +174,23 @@ keystroke echo is drawn immediately.
 z-order, and errors go to stderr instead of a dialog, so it never takes focus or covers anything. Capture
 it with `PrintWindow(hwnd, PW_RENDERFULLCONTENT)`, which works for covered windows.
 
-## Startup (December 2026, release, medians from `CreateProcess`)
+## Startup (December 2026, release, medians)
 
-| | First frame | Splash on screen | Prompt ready |
-|---|---|---|---|
-| Windows Terminal + pwsh (lower bounds) | 610 ms | 1962 ms | 2219 ms |
-| Etherm | 113 ms | 113 ms | 1275 ms |
-| Etherm with `--resident` waiting | 34 ms | 34 ms | 102 ms |
+On the user's desktop (i5-12600KF, RTX 5070, 143 Hz, the real profile), from `CreateProcess` or
+from the hotkey message:
 
-Method, floors and why 100x can't be reached by a new process: [docs/etherm-perf.md](../../docs/etherm-perf.md).
-`ETHERM_STARTUP_TRACE=file` writes a timestamp per startup phase.
+| | First frame | Splash on screen | Prompt on screen | Prompt + key echoed |
+|---|---|---|---|---|
+| Windows Terminal + pwsh (lower bounds) | 438 ms | 1231 ms | 1436 ms | 1456 ms |
+| Etherm | 58 ms | 58 ms | 692 ms | 725 ms |
+| Etherm, `etherm` with `--resident` waiting | 22 ms | 22 ms | 22 ms | 39 ms |
+| Etherm, hotkey with `--resident` waiting | 3.4 ms | 3.6 ms | 3.6 ms | 14 ms |
+
+Method, floors and the 100x verdict (reached with the hotkey: 129x, 342x, 399x and 105x for the key echo, which is mostly pwsh's own time): [docs/etherm-perf.md](../../docs/etherm-perf.md).
+`ETHERM_STARTUP_TRACE=file` writes a timestamp per startup phase. `ETHERM_WARP=1` draws with WARP (software Direct3D)
+all the time and `ETHERM_WARP=0` uses the GPU from the first frame; by default a normal start draws
+its first frames with WARP (its device is ready in ~44 ms, the NVIDIA one in ~190) and switches to the GPU
+when that is ready.
 
 ## Throughput (December 2026, release, 164x46, `cmd /c type` of a 16.5 MB file from pwsh -NoProfile)
 

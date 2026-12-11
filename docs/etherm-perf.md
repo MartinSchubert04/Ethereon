@@ -1,13 +1,191 @@
 # Etherm startup speed
 
-Goal (phase 2): Etherm should open and show everything 100x faster
+Goal (phases 2 and 3): Etherm should open and show everything 100x faster
 than PowerShell. "Everything" means the window is up, the athanor splash is drawn (engraving,
 sigil, clock, sheet, bars, card) and the prompt is ready to take a keystroke. This document has the
 method, the numbers, what was tried, the floors of this machine, and the verdict.
 
-Measured on branch `etherm-perf` rebased on `origin/etherm` at **4c1980b** (the merged terminal look).
+There are two measurement sets. **Second machine** (next section, phase 3, the user's desktop) adds
+the global hotkey and is the current verdict. **Notebook** (from "Verdict (notebook)" on) is the
+phase 2 record and is kept as it was.
 
-## Verdict
+## Second machine (desktop, phase 3)
+
+Branch `etherm-perf2`. New since the notebook: the user's profile and `splash.ps1` recognize Etherm
+on this machine, a global hotkey answered by the spare (`src/hotkey.rs`), a WARP first frame, and
+a faster key echo.
+
+### Verdict (second machine)
+
+**With the hotkey, 100x is reached at the median for all of them:** (a) first frame 129x, (b)
+splash 342x, prompt on screen 399x and (c) prompt + a keystroke echoed 105x. (c) is borderline. Its
+p90 is 84x, and most of its 14 ms is pwsh's own key echo (see "How close (c) is to its floor"). Without
+the hotkey, a new process can't reach 100x, as on the notebook (see "Floors").
+
+| ms, median / p90 (10 interleaved rounds) | (a) first frame | (b) splash on screen | prompt on screen | (c) prompt + key echoed |
+|---|---|---|---|---|
+| PowerShell in Windows Terminal (baseline, lower bounds) | 438 / 519 | 1231 / 1341 | 1436 / 1524 | 1456 / 1546 |
+| 100x would need | 4.4 | 12.3 | 14.4 | 14.6 |
+| **Etherm, hotkey** (spare shows on `WM_HOTKEY`) | **3.4 / 5.0 (129x)** | **3.6 / 5.1 (342x)** | **3.6 / 5.2 (399x)** | **13.9 / 17.4 (105x)** |
+| Etherm, `etherm` with the spare waiting | 22 / 23 (20x) | 22 / 23 (56x) | 22 / 24 (66x) | 39 / 41 (38x) |
+| Etherm, normal start (WARP first frame) | 58 / 60 (7.5x) | 58 / 60 (21x) | 692 / 716 (2.1x) | 725 / 754 (2.0x) |
+| Etherm, normal start, GPU from the start (`ETHERM_WARP=0`) | 203 / 214 (2.2x) | 203 / 214 (6.1x) | 674 / 686 (2.1x) | 709 / 722 (2.1x) |
+| Etherm v0.2.0 (phase 2 build), normal start | 205 / 217 | 205 / 217 | 693 / 733 | 732 / 774 |
+
+How to read (a): it is Etherm's `first-present` (the frame handed to DWM) against WT's
+window-shown time, the same comparison as on the notebook. On the hotkey path the window is shown
+at 2 / 2 ms and the frame is composed on screen at 9.9 / 11.1 ms (`first-composed`, a `DwmFlush`
+after the present). Being on screen adds up to one 143 Hz refresh (7 ms) for any terminal,
+including WT, whose window-shown time comes before its first paint. Comparing Etherm's composed
+time with WT's window-shown time anyway gives 44x for (a).
+
+### Machine and conditions (second machine)
+
+| | |
+|---|---|
+| CPU / RAM / GPU | Intel i5-12600KF (10 cores, 16 threads), 31.8 GB, NVIDIA RTX 5070 |
+| OS / session | Windows 11 Enterprise 10.0.26300, **local console session** (no Remote Desktop) |
+| Display | 1920x1080 at **143 Hz** |
+| Power | Desktop on AC, "Maximum performance" plan |
+| Security | Defender real-time on; ABA installed in alert-only mode |
+| Software | Windows Terminal 1.25.3131.0, pwsh 7.6.11 (MSI), oh-my-posh 28.3.1 (MSIX), PSReadLine 2.4.5, Terminal-Icons 0.11.0 |
+| Profile | The user's real profile with the Etherm blocks (`apps/etherm/bench/profile-etherm.ps1`). oh-my-posh theme with `shell_integration: true` (OSC 133) |
+| Load | No cargo/rustc running during the series. CPU busy 2–5% median, 13–19% p90, in the 500 ms before each run (`busy`; Chrome and the user's apps). The user was away from the desktop |
+| Windows | Etherm with `ETHERM_TEST=1` (shown no-activate at the bottom of the z-order, never in front). **Windows Terminal ran on a separate desktop** (`CreateDesktop`, `STARTUPINFO.lpDesktop`, `startbench --desktop`) because WT ignores `SW_SHOWMINNOACTIVE` and took the foreground once. A WT on a desktop that is not shown doesn't present to the screen, so its numbers are lower bounds |
+| Date | 2026-12-10, 23:55–00:00 (final build `fa7dc08`) |
+
+### Method (what is new)
+
+- **t0.** For a process launch, t0 is the QPC right before `CreateProcess`, as on the notebook. For
+  the hotkey, the bench (`startbench --hotkey <trace>`) finds the hidden spare window of the
+  tested exe, attaches to its pwsh's console *before* t0, takes t0, and posts `WM_HOTKEY` to the
+  spare window. `PostMessage` is what Windows does when the key is pressed, so the time from the
+  physical key to `WM_HOTKEY` in the queue is not in the table. See "OS hotkey dispatch" below. The
+  spare runs with `ETHERM_TEST=1`, which never registers the real hotkey, and `ETHERM_HOTKEY_TRACE`,
+  which writes its phases to the trace on `WM_HOTKEY`.
+- **(c)** is the same as on the notebook: the bench types an `x` into pwsh's console input right
+  after t0 (hotkey) or as soon as it can attach (other variants), and (c) is the frame that shows
+  `❯ x`.
+- `bench/series2.ps1` runs the six variants interleaved; `bench/analyze.py` makes the table.
+
+### Where the hotkey's 3.4 ms go (trace, final series)
+
+| Phase | ms after `WM_HOTKEY` was posted |
+|---|---|
+| `WM_HOTKEY` handled | 0.4 |
+| window shown (one `SetWindowPos(SWP_SHOWWINDOW)`, plus `SetForegroundWindow` outside test mode) | ~2 |
+| first present: the frame built while hidden, presented again without rebuilding it | 2.6–5.3 |
+| composed on screen (`DwmFlush`) | 6.5–11.3 |
+| key typed at t0, echoed by pwsh in its console | 11.6–15.7 |
+| echo on screen | 12.7–17.5 |
+
+While hidden, the spare renders itself the way it will look when shown: focused, with the current
+minute's clock. It refreshes the splash and the prompt clock every minute. So a press only shows
+the window and presents the frame it already has. Before the cached frame, the first present took
+6–9 ms.
+
+### How close (c) is to its floor
+
+(c) needs the shell to echo a key: PSReadLine reads it and writes `❯ x` to its console, and then the
+terminal draws it. 100x means 14.6 ms from the press.
+
+1. **Most of it is pwsh, not the terminal.** In the hotkey runs, the `x` typed at t0 is in pwsh's
+   console buffer at 11.6–15.7 ms (the bench reads the buffer directly). Etherm has it on screen
+   0.5–5 ms after that (`echo-fed` → `echo-shown`): ConPTY passes the paint on, Etherm waits for
+   the end of the paint, builds the frame and presents it. A terminal that cost nothing would still
+   be at 11.6–15.7 ms.
+2. **pwsh's best case is close to the line.** A warm pwsh in Windows Terminal, typing long after the
+   prompt, echoes a key in 7.4–8.3 ms (console buffer). The screen then needs the next refresh (up
+   to 7 ms at 143 Hz) plus composition. So no terminal can reliably show this shell's echo in under
+   ~15 ms: 100x for (c) sits at that floor, and run-to-run noise decides each run (median 105x,
+   p90 84x).
+3. **What was removed.** Before the 400 ms delay on the next spare, the first key took pwsh 18–22 ms
+   to echo (the next spare's process, ConPTY and pwsh started in the same millisecond). Before the
+   ConPTY paint wait, Etherm's share of an echo was a whole refresh longer (below).
+
+The user can type right away anyway: ConPTY buffers keys that arrive before the shell reads them.
+
+### OS hotkey dispatch
+
+The hotkey rows start at `PostMessage(WM_HOTKEY)`. A real press adds the time from the key event
+entering the input stream to `WM_HOTKEY` arriving in the queue. `examples/hotkeyfloor.rs` measures
+it with 10 presses of F24. No keyboard has F24, and the registered hotkey swallows the key-down, so
+no application sees it. Median / p90:
+
+| | median | p90 |
+|---|---|---|
+| key event (`SendInput`) → `GetMessage` returns `WM_HOTKEY` | 0.154 ms | 0.236 ms |
+| `PostMessage(WM_HOTKEY)` → `GetMessage` returns it (the bench's t0) | 0.018 ms | 0.050 ms |
+
+So the OS side of a press adds about 0.14 ms, which doesn't change any number in the table. Not
+included, for any terminal: the keyboard's own scan and USB polling (1–8 ms depending on the
+keyboard). That comes before t0 for a shortcut or Win+R too.
+
+### Floors (second machine)
+
+`examples/floor.rs 15` and `bench/shell-floors.ps1 -Runs 12` (median / p90, ms from `CreateProcess`):
+
+| Minimal program | reaches | median | p90 |
+|---|---|---|---|
+| empty Rust exe | `main` | 22.6 | 25.9 |
+| empty Rust exe | exited | 26.0 | 28.7 |
+| Win32 window + GDI `FillRect` | painted | 34.3 | 43.1 |
+| window + D3D11 **hardware** device + swapchain + clear + `Present` | presented | 197.6 | 212.8 |
+| — `D3D11CreateDevice` (NVIDIA driver) | done | 190.8 | 204.5 |
+| same with **WARP** (software D3D11) | presented | 49.8 | 55.5 |
+| — `D3D11CreateDevice(WARP)` | done | 43.8 | 50.5 |
+| DirectWrite factory + system font | done | 28.0 | 31.3 |
+| `cmd /c exit` | exited | 27 | 29 |
+| `pwsh -NoLogo -NoProfile -c exit` | exited | 241 | 248 |
+
+So a new process can't show anything before ~23 ms: 438 / 23 = 19x for (a) at best. The spare
+reaches 22 ms. This is why only the hotkey, which doesn't start a process, gets past 100x.
+
+### Changes measured on this machine
+
+| Change | Result | Kept |
+|---|---|---|
+| **Hotkey in the spare** (`src/hotkey.rs`, `RegisterHotKey`, Ctrl+Alt+T by default) | 3.4–3.6 ms to the first frame, splash and prompt; 13.9 ms with a key echoed | yes |
+| **Cached frame when the spare is shown** (present the last built frame again, no rebuild) | hotkey first present 6–9 → 2.6–5 ms | yes |
+| **WARP first frame** (`render::Kind::Warp`). The hardware device takes ~190 ms on this NVIDIA driver (the notebook's Intel iGPU took ~40), WARP takes ~44. Etherm draws the first frames with WARP, prepares the GPU renderer on a thread, and switches the window to it as soon as it is ready (`Renderer::adopt`, about 14 ms on the UI thread, at ~220–320 ms) | normal start (a) and (b) 203 → 58 ms. The prompt is 18 ms later (692 vs 674 median), because WARP frames cost ~10 ms of CPU each until the switch. No blank frame at the switch (PrintWindow captures every ~13 ms during it, 4 runs, all with the full content). The spare and the hotkey keep the GPU from the start | yes |
+| **Wait for the end of a ConPTY paint** (`pty::paint_edge`: OpenConsole wraps each paint in `ESC[?25l` … `ESC[?25h` and sends it in several writes ~3 ms apart; Etherm waits up to 6 ms for the closing edge instead of presenting the first piece and the rest a refresh later) | steady-state key echo on screen 17–18 → 10–11 ms | yes |
+| **Highlight cache** (`highlight.rs`, spans per row text) and skipping rows with no plain text | `view::build` 3.15 → 0.2–0.3 ms per frame; first build ~4 → 1.5 ms | yes |
+| **Next spare starts 400 ms after a show** (not at once) | its process, ConPTY and pwsh start no longer compete with the first key: hotkey (c) 20 / 30 → 16 / 21 ms, first frame 4 / 7 → 3 / 4 ms (8 runs each, alternating blocks). The next spare is ready ~400 ms later, which nobody notices | yes |
+| **GPU switch on a message** (`WM_GPU_READY`) instead of the next 250 ms tick | fewer WARP frames before the switch: prompt +30 → +17 ms against GPU-from-the-start (8 paired runs, noisy) | yes |
+| **Spare releases its pipe before starting the next one** (`spare::retire`) | fixes a bug: after a show, the next spare failed to own the pipe | yes |
+| Cached `oh-my-posh init` under Etherm (in the user's profile) | see the profile copy in `bench/profile-etherm.ps1`; the cache copies oh-my-posh's session cache file to the new session id (a new id without it rendered oh-my-posh's default theme) | yes |
+
+### The hotkey: behaviour
+
+- `etherm --resident` registers the hotkey, configured in `%USERPROFILE%\.config\etherm\hotkey`
+  (first non-comment line) or `ETHERM_HOTKEY`, and **Ctrl+Alt+T** if neither is set. `off` disables
+  it. It must not collide with Ethereon's Ctrl+Shift+Alt+T.
+- A press shows the spare with its frame and takes the foreground (the thread that receives
+  `WM_HOTKEY` may call `SetForegroundWindow`). The shown window then releases the spare pipe and
+  starts the next spare.
+- The shown window keeps the hotkey registration until the next spare is ready and asks for it
+  (`WM_GIVE_HOTKEY` / `WM_TAKE_HOTKEY`). A press in that gap opens a normal `etherm`, which hands
+  off to a spare if there is one. **Every press opens a new window** (like `wt -w new`); it doesn't
+  bring back an existing one.
+- If another program holds the combination, the spare retries (every 250 ms, then every 5 s) and
+  shows one message naming the file to change.
+- `etherm --autostart=on` writes `"<etherm.exe>" --resident` to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+  (value `Etherm`), and `--autostart=off` removes it. It is not enabled on this machine.
+
+### Left open (second machine)
+
+- **Spare memory** was not trimmed (about 310 MB working set, measured on the notebook). Trimming the
+  working set of a hidden spare would make the hotkey's first frame page memory back in. It was not
+  measured, so it was not done.
+- **A pre-built WARP frame for the normal start.** WARP rasterizes the splash in ~10 ms per frame.
+  Fewer frames before the GPU switch, or a smaller first frame, could win back the 18 ms that the
+  prompt loses.
+- **The first key after a show** is pwsh's 11–16 ms. Making it faster is up to PSReadLine, or a shell
+  kept warm by typing into it, which would change its state and was not tried.
+
+## Verdict (notebook)
+
+Measured on branch `etherm-perf` rebased on `origin/etherm` at **4c1980b** (the merged terminal look).
 
 **100x was not reached, and it cannot be reached on this machine by a terminal that is started as a new process.**
 The numbers below are medians of 10 interleaved runs per variant. The baseline is Windows Terminal + pwsh with the original profile.
@@ -22,7 +200,7 @@ The numbers below are medians of 10 interleaved runs per variant. The baseline i
 
 Just creating a process on this machine takes 33 ms (median) before `main()` runs. A new Etherm cannot show anything sooner than that, so the best possible ratios for a new process are 18x for (a), 59x for (b) and 67x for (c). The proof is below. To go past them, the keystroke that opens the terminal has to reach a process that is already running (a global hotkey in the spare): see "Left on the table".
 
-## Machine and conditions
+## Machine and conditions (notebook)
 
 | | |
 |---|---|
@@ -282,6 +460,9 @@ frame already built). That would give about 2219 / 10 ≈ 200x for (c). This was
 - `apps/etherm/examples/startbench.rs`: the bench (no focus stealing, console polling, trace marks).
 - `apps/etherm/examples/floor.rs`: the floors.
 - `apps/etherm/bench/series.ps1`, `bench/analyze.py`: the final interleaved series and its tables.
+- `apps/etherm/bench/series2.ps1`: the second machine's series (WT on a separate desktop, hotkey).
+- `apps/etherm/examples/hotkeyfloor.rs`: OS hotkey dispatch time.
+- `apps/etherm/src/hotkey.rs`: hotkey parsing, registration and autostart.
 - `apps/etherm/bench/profile-marks.ps1`: profile breakdown; `bench/profile-block.ps1`: copy of the profile block.
 - `apps/etherm/src/trace.rs`: `ETHERM_STARTUP_TRACE`.
 - `apps/etherm/src/spare.rs`: the spare.
