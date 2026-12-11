@@ -563,8 +563,15 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         None => crate::start_dir(&cfg, &shell, None),
     };
     let host = with_host(|h| h.hwnd).unwrap_or_default();
+    // El splash de athanor, como en la primera pestaña de una ventana suelta: el perfil no lo dibuja
+    // dentro de Etherm (cuenta con que ya lo dibujo Etherm), asi que sin esto no sale nunca.
+    let splash_on = tab_cfg.startup.splash != config::sections::window::Splash::Off;
+    let pre: Option<crate::pty::Pre> = splash_on.then(|| {
+        let sp = crate::splash::start(&shell, dir.as_deref(), cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16);
+        Box::new(move || sp.wait()) as crate::pty::Pre
+    });
     // La sesion avisa al host (por id), no a la ventana del panel: ver el comentario de arriba.
-    let session = Session::spawn(id as usize, shell.clone(), dir.as_deref(), cols, rows, style.palette.clone(), v, Target::new(host), crate::WM_WAKE, crate::WM_EXIT, None);
+    let session = Session::spawn(id as usize, shell.clone(), dir.as_deref(), cols, rows, style.palette.clone(), v, Target::new(host), crate::WM_WAKE, crate::WM_EXIT, pre);
     let session = match session {
         Ok(s) => s,
         Err(e) => {
