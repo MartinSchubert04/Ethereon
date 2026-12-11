@@ -205,6 +205,32 @@ impl Ui {
         })
     }
 
+    /// Otra interfaz en el mismo dispositivo (un panel de embed.rs): los mismos shaders, otro atlas.
+    pub(crate) unsafe fn sibling(&self, device: &ID3D11Device, d2d: &ID2D1DeviceContext) -> Result<Self> {
+        let consts = buffer(device, 16, D3D11_BIND_CONSTANT_BUFFER, 0, 0)?;
+        let (tex, srv, target) = atlas(device, d2d, self.base)?;
+        Ok(Self {
+            vs: self.vs.clone(),
+            ps: self.ps.clone(),
+            blend: self.blend.clone(),
+            consts,
+            quads: None,
+            _tex: tex,
+            srv,
+            target,
+            size: self.base,
+            base: self.base,
+            shelf: (0, 0, 0),
+            map: HashMap::new(),
+            pending: Vec::new(),
+            full: false,
+            collection: self.collection.clone(),
+            formats: HashMap::new(),
+            factory: self.factory.clone(),
+            stroke: self.stroke.clone(),
+        })
+    }
+
     fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
         let (mut x, mut y, mut sh) = self.shelf;
         if x + w > self.size {
