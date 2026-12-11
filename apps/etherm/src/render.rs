@@ -605,6 +605,19 @@ impl Renderer {
                 }
                 let t: Vec<u16> = text.encode_utf16().collect();
                 let fmt = &self.fonts.formats[style as usize & 3];
+                // Una letra de una celda que sale del respaldo de Windows mas ancha que la celda (el
+                // signo de reemplazo de Segoe UI Symbol, que deja una UTF-8 rota): achicada hasta
+                // entrar, centrada en el alto. Si no, el recorte de la celda dejaba media letra.
+                let fit = if wide || !fit_candidate(&text) { 1.0 } else { fit_scale(advance(&self.dwrite, &t, fmt), m.cell_w as f32) };
+                if fit < 1.0 {
+                    let cy = rect.top + m.cell_h as f32 / 2.0;
+                    self.d2d.SetTransform(&windows_numerics::Matrix3x2 { M11: fit, M12: 0.0, M21: 0.0, M22: fit, M31: rect.left * (1.0 - fit), M32: cy * (1.0 - fit) });
+                    let r = D2D_RECT_F { right: rect.left + w as f32 / fit + 1.0, ..rect };
+                    self.d2d.DrawText(&t, fmt, &r, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+                    self.d2d.SetTransform(&windows_numerics::Matrix3x2::identity());
+                    self.d2d.PopAxisAlignedClip();
+                    continue;
+                }
                 let layout = self.fonts.typography.as_ref().and_then(|typo| {
                     // Con caracteristicas OpenType: un layout con la tipografia (DrawText no la lleva).
                     let l = self.dwrite.CreateTextLayout(&t, fmt, text_rect.right - text_rect.left, text_rect.bottom - text_rect.top).ok()?;
@@ -726,6 +739,37 @@ impl Renderer {
     pub fn translucent(&self) -> bool {
         self.comp.is_some()
     }
+}
+
+/// Si una letra de una celda puede salir mas ancha que la celda y hay que medirla: una sola, fuera
+/// de ASCII y de los iconos (uso privado: los de Nerd Font ya vienen a la medida, y las fuentes de la
+/// lista tienen su escala en el respaldo).
+fn fit_candidate(text: &str) -> bool {
+    let mut it = text.chars();
+    let (Some(c), None) = (it.next(), it.next()) else { return false };
+    let v = c as u32;
+    v > 0x7F && !(0xE000..=0xF8FF).contains(&v) && v < 0xF0000
+}
+
+/// Escala para que un avance de `adv` pixeles entre en la celda: 1 si entra o pasa el borde hasta
+/// la mitad de una celda (con xterm la celda es el avance redondeado para abajo: todas pasan un
+/// poco, ≡ del respaldo un 27 %; esas se ven como siempre).
+fn fit_scale(adv: f32, cell_w: f32) -> f32 {
+    if adv > cell_w * 1.5 {
+        cell_w / adv
+    } else {
+        1.0
+    }
+}
+
+/// El avance de `t` con el formato (con el respaldo), en pixeles. 0 si no se puede medir.
+unsafe fn advance(dw: &IDWriteFactory2, t: &[u16], fmt: &IDWriteTextFormat) -> f32 {
+    let Ok(l) = dw.CreateTextLayout(t, fmt, 4096.0, 1024.0) else { return 0.0 };
+    let mut tm = DWRITE_TEXT_METRICS::default();
+    if l.GetMetrics(&mut tm).is_err() {
+        return 0.0;
+    }
+    tm.widthIncludingTrailingWhitespace
 }
 
 /// Las familias monoespaciadas instaladas, con las que vienen adentro primero (JetBrains Mono),
@@ -1285,6 +1329,40 @@ mod tests {
         let f = gsub_features(&t);
         assert_eq!(f, [("ss02".to_string(), "Stylistic set 2".to_string()), ("zero".to_string(), "Slashed zero".to_string())]);
         assert!(gsub_features(&[0, 1]).is_empty());
+    }
+
+    #[test]
+    fn replacement_char_fits_its_cell() {
+        // El signo de reemplazo (de una UTF-8 cortada, como el `type` de cmd que lee de a 512
+        // bytes) sale del respaldo de Windows con dos celdas de ancho: se achica hasta entrar en una.
+        assert!(fit_candidate("\u{FFFD}") && fit_candidate("\u{2261}"));
+        assert!(!fit_candidate("a") && !fit_candidate("\u{F408}") && !fit_candidate("\u{F0001}") && !fit_candidate("ab"));
+        assert_eq!(fit_scale(10.0, 10.0), 1.0);
+        assert_eq!(fit_scale(15.0, 10.0), 1.0);
+        assert_eq!(fit_scale(20.0, 10.0), 0.5);
+        unsafe {
+            let dw: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            let emb = embedded(&dw);
+            let style = crate::config::Style {
+                palette: crate::config::schemes::ETHEREON_NEOVIM.palette(),
+                fonts: vec!["JetBrains Mono".into(), "Symbols Nerd Font Mono".into()],
+                size_pt: 9.75,
+                aliased: false,
+                xterm: true,
+                cols: 80,
+                rows: 24,
+                font_x: Default::default(),
+            };
+            let f = make_fonts(&dw, emb.as_ref(), &style, 96).unwrap();
+            let cell = f.metrics.cell_w as f32;
+            let adv = |s: &str| advance(&dw, &s.encode_utf16().collect::<Vec<u16>>(), &f.formats[0]);
+            // ≡ pasa un poco el borde y queda como estaba; la de reemplazo (casi dos celdas), achicada.
+            let e = adv("\u{2261}");
+            assert!(e > cell && fit_scale(e, cell) == 1.0, "{e} {cell}");
+            let r = adv("\u{FFFD}");
+            assert!(r > cell * 1.5, "{r} {cell}");
+            assert!(r * fit_scale(r, cell) <= cell + 0.01);
+        }
     }
 
     #[test]

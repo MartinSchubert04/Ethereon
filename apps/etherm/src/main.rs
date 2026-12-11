@@ -2499,6 +2499,9 @@ unsafe fn create_window(style: &Style) -> Result<HWND, String> {
     let _ = style;
     // WS_OVERLAPPEDWINDOW aunque no se vea el marco: con el Windows anima, ajusta (snap) y
     // maximiza como a cualquier ventana. El marco lo saca WM_NCCALCSIZE.
-    CreateWindowExW(WINDOW_EX_STYLE(0), w!("EthermWindow"), w!("Etherm"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, None, None, Some(hinst), None)
+    // En modo prueba, WS_EX_NOACTIVATE: Windows tampoco la pasa al frente cuando se cierra la
+    // ventana que tenia el foco (sin esto, una ventana de prueba al fondo podia quedar activa).
+    let ex = if test_mode() { WS_EX_NOACTIVATE } else { WINDOW_EX_STYLE(0) };
+    CreateWindowExW(ex, w!("EthermWindow"), w!("Etherm"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, None, None, Some(hinst), None)
         .map_err(|e| format!("Could not create the window: {e}"))
 }
