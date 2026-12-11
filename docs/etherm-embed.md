@@ -1,7 +1,8 @@
-# Etherm inside Ethereon: plan
+# Etherm inside Ethereon
 
-Temporary brief for branch `etherm-embed`. Delete when merged; what survives goes to `docs/PLAN.md`,
-`apps/etherm/README.md` and header comments.
+How Etherm runs as tabs inside Ethereon (`etherm --embed`): the design and protocol written in
+December 2026, and what each side built, measured and left open. The protocol tables are also in
+`apps/etherm/README.md` ("Embedded in Ethereon").
 
 ## The request
 
@@ -85,38 +86,6 @@ menu...) and sends `holes` whenever they change (open, close, move). Use a singl
 frontend (e.g. an `overlay` action `use:overlay` on each floating element, with ResizeObserver) instead
 of hunting DOM classes. Include shadows in the rect. Inside the hole the webview draws the pane's
 background color so nothing flashes.
-
-## Work split (two agents in parallel, then integration)
-
-- **E (Etherm side), branch `embed-e`**: `--embed` host mode in `apps/etherm` (new module `embed.rs`
-  + the minimum changes in main.rs/view/ui): the protocol above, child panes, holes via SetWindowRgn,
-  key forwarding, DPI from the parent's monitor, no foreground/activation tricks. A test harness:
-  `etherm --embed-test` (debug only) or a small Rust test binary/script that creates a plain top-level
-  window, starts the host as its child and drives the protocol, capturing with PrintWindow. Unit tests
-  for protocol parsing. `cargo test -p etherm` green, release build without warnings, normal Etherm
-  startup unchanged.
-- **T (Ethereon side), branch `embed-t`**: Rust in `apps/desktop/src-tauri/src/etherm.rs` (host
-  process lifecycle, stdin writer, stdout reader → Tauri events `etherm-embed`, commands
-  `etherm_pane_open/bounds/visible/holes/focus/close/input`, `keys` from prefs), frontend
-  `EthermPane.svelte` used by TilePane/WorkspacePane where a member is an Etherm local tab, tab model
-  (`engine: "etherm"` or similar on local tabs, persisted in the session), QuickOpen row, the Settings
-  choice, the overlay registry and holes, focus/blur, forwarded keys → existing shortcut handlers.
-  Develop against a **fake host** (a tiny script or Rust test double speaking the protocol) until E
-  lands. `npm run check` 0/0, root `cargo test` green.
-- **Integration** (me): merge both into `etherm-embed`, end-to-end in the debug copy of Ethereon,
-  bump Etherm 0.5.0 + Ethereon 3.2.0, publish.
-
-## Hard rules for every agent
-
-- Never kill or restart the installed Ethereon (`%LOCALAPPDATA%\Ethereon`, it runs Claude's MCP) or the
-  user's Etherm. Stop only processes you started, by PID.
-- Test windows never come to the front or take focus from the user (`ETHERM_TEST=1`, no-activate,
-  bottom of z-order). Read `~/.claude/projects/C--Users-Martin-Desktop-ComputerScience-Projects-Ethereon/memory/no-focus-stealing.md`,
-  `dev-ui-testing.md` and `ether-native-terminal.md` before testing.
-- Build with `CARGO_TARGET_DIR` set to `<repo>\target-e` or `<repo>\target-t`; delete it when done.
-- Code comments in Spanish, docs in English, UI text in English (DESIGN.md). Themes only via variables.
-- Commit often on your branch (message prefix `Etherm embed:`), do not push tags, do not bump versions,
-  do not merge into main.
 
 ## E status (Etherm side, branch `embed-e`)
 

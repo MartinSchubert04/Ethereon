@@ -6,7 +6,7 @@
 //! renderer, ConPTY, config que se recarga sola, resaltado, busqueda, pistas, settings y la paleta.
 //!
 //! Ethereon manda ordenes por stdin y Etherm contesta con eventos por stdout, un JSON por linea
-//! (`Op` y `Ev`; la tabla esta en docs/ETHERM-EMBED-PLAN.md y en el README). Por stdout no sale
+//! (`Op` y `Ev`; la tabla esta en docs/etherm-embed.md y en el README). Por stdout no sale
 //! nada mas. Un hilo lee stdin y deja las ordenes en `QUEUE` (avisa a la ventana del host, una
 //! ventana solo de mensajes); otro escribe los eventos, asi un Ethereon que no lee nunca traba la
 //! ventana (que esta atada a la cola de entrada de la de Ethereon).
