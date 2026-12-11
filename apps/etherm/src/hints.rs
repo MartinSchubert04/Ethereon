@@ -67,7 +67,8 @@ pub fn patterns() -> &'static [Pattern] {
             p("ip", r"(?i)\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?:/\d{1,2}|:\d{1,5})?\b|\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?(?:/\d{1,3})?", 0),
             p("iface", r"(?i)\b(?:(?:Gi(?:gabitEthernet)?|Fa(?:stEthernet)?|Te(?:nGigabitEthernet)?|Twe(?:ntyFiveGigE)?|Fo(?:rtyGigabitEthernet)?|Hu(?:ndredGigE)?|Eth(?:ernet)?|Po(?:rt-channel)?|Vl(?:an)?|Lo(?:opback)?|Tu(?:nnel)?|Se(?:rial)?)\s?\d+(?:[/:.]\d+)*|(?:ge|xe|et|ae)-\d+(?:/\d+)*(?:\.\d+)?|(?:ether|sfp-sfpplus|bridge|wlan|eth|ens|eno|enp\w*|wlp\w*|docker|veth\w*|bond|tun|tap|wg)\d+)\b", 0),
             p("hash", r"\b[0-9a-f]{7,64}\b", 0),
-            p("number", r"\b\d{3,}\b", 0),
+            // Numeros sueltos (PIDs, puertos, contadores): no los de una fecha, hora o version.
+            p("number", r"(?:^|[\s(\[=,])(\d{3,})(?:$|[\s)\],;]|\.(?:$|\s))", 1),
         ]
     })
 }
@@ -240,6 +241,19 @@ impl App {
     /// Una tecla con la capa modal abierta (pistas o pegado por confirmar). `true`: ya se atendio
     /// (la capa se queda con todo el teclado mientras esta abierta). Hook de main.rs (`on_key`).
     pub(crate) fn modal_key(&mut self, vk: u16, m: Mods) -> bool {
+        // Solo para las capturas de prueba (compilacion de depuracion con ETHERM_TEST=1): Ctrl no se
+        // puede mandar con mensajes, asi que F24 abre las pistas y F23 un pegado de ejemplo.
+        #[cfg(debug_assertions)]
+        if crate::test_mode() && self.tab().v.hints.is_none() {
+            if vk == 0x87 {
+                self.hints_open();
+                return true;
+            }
+            if vk == 0x86 {
+                self.paste_text("sudo reload\r\nshow running-config\r\n".into());
+                return true;
+            }
+        }
         let Some(h) = self.tab().v.hints.clone() else { return false };
         match h {
             Hints::Paste { text, .. } => {
@@ -362,7 +376,7 @@ mod tests {
         assert!(texts.contains(&("number", "4242")), "{texts:?}");
         assert!(texts.contains(&("iface", "Gi1/0/24")), "{texts:?}");
         // "10/12" no es una ruta, "deadbeef" sin digitos no es un hash.
-        let e2 = term_with("on 10/12 the deadbeef", 80);
+        let e2 = term_with("on 10/12 the deadbeef at 2026-12-11 10:41:02 v1.234.5", 80);
         assert!(find(&e2.term, &cfg, None).is_empty());
         // El cursor esta en la fila 3: las de la fila 2 llevan las etiquetas de una letra.
         let alphabet: Vec<char> = "asdfghjkl".chars().collect();

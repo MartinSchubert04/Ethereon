@@ -372,8 +372,8 @@ pub struct Emu {
     /// Cuantas veces se llamo `feed` (para saber si la lista de marcas sigue valiendo).
     feeds: u64,
     /// Todas las marcas (linea de la grilla, marca), de arriba hacia abajo, y para que estado de la
-    /// grilla se calcularon (`feeds`, columnas, filas, historial).
-    marks: ((u64, usize, usize, usize), Vec<(i32, Mark)>),
+    /// grilla se calcularon (`feeds`, columnas, filas, historial, pantalla alternativa).
+    marks: (MarksKey, Vec<(i32, Mark)>),
     /// Las marcas de las filas que se ven en el ultimo cuadro (fila, marca); las anota view.rs.
     pub visible_marks: Vec<(usize, Mark)>,
     /// Lo que dice la config (ver `Options`).
@@ -423,7 +423,7 @@ impl Emu {
             cwd: None,
             marking: false,
             feeds: 0,
-            marks: ((u64::MAX, 0, 0, 0), Vec::new()),
+            marks: (MARKS_STALE, Vec::new()),
             visible_marks: Vec::new(),
             opts,
             shared,
@@ -452,20 +452,20 @@ impl Emu {
     }
 
     /// Las marcas de prompt de toda la grilla (historial incluido), de arriba hacia abajo: (linea,
-    /// marca), con las lineas como las de `Term` (negativas en el historial). Se recorre la grilla
-    /// solo si cambio desde la ultima vez.
+    /// marca), con las lineas como las de `Term` (negativas en el historial).
+    ///
+    /// Sin recorrer el historial en cada salida: las marcas solo aparecen o cambian con OSC 133
+    /// (entonces `feed` invalida la lista y se recorre todo, una vez por comando); entre medio la
+    /// salida solo las corre hacia arriba (`shift_marks`) o las borra (se nota y se recorre todo).
     pub fn marks(&mut self) -> &[(i32, Mark)] {
         let g = self.term.grid();
-        let key = (self.feeds, g.columns(), g.screen_lines(), g.history_size());
-        if self.marks.0 != key {
-            let mut list = Vec::new();
-            let cols = g.columns();
-            for l in g.topmost_line().0..=g.bottommost_line().0 {
-                let row = &g[Line(l)];
-                if let Some(m) = (0..cols).find_map(|c| cell_mark(&row[Column(c)])) {
-                    list.push((l, m));
-                }
-            }
+        let alt = self.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
+        let key = (self.feeds, g.columns(), g.screen_lines(), g.history_size(), alt);
+        let old = self.marks.0;
+        if old != key {
+            // Mismo tamaño, misma pantalla y el historial no se borro: alcanza con correrlas.
+            let same = old.1 == key.1 && old.2 == key.2 && old.4 == key.4 && key.3 >= old.3;
+            let list = same.then(|| shift_marks(g, &self.marks.1)).flatten().unwrap_or_else(|| scan_marks(g));
             self.marks = (key, list);
         }
         &self.marks.1
@@ -510,8 +510,12 @@ impl Emu {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        let mut cmd = Cmd { start: self.cmd_start, next: self.next_stamp, done: Vec::new() };
+        let mut cmd = Cmd { start: self.cmd_start, next: self.next_stamp, done: Vec::new(), marked: self.marking };
         self.feed_inner(bytes, &mut cmd);
+        // Una marca nueva o cambiada (OSC 133, o la que esperaba ubicarse): la lista se recorre entera.
+        if cmd.marked || self.marking {
+            self.marks.0 = MARKS_STALE;
+        }
         self.cmd_start = cmd.start;
         self.next_stamp = cmd.next;
         // Comandos que terminaron: su duracion (la marca ya lleva el numero) y el aviso.
@@ -764,6 +768,52 @@ impl Emu {
     }
 }
 
+/// `Emu::marks`: (`feeds`, columnas, filas, historial, pantalla alternativa).
+type MarksKey = (u64, usize, usize, usize, bool);
+/// Una clave que no coincide con ninguna: la lista se vuelve a armar recorriendo todo.
+const MARKS_STALE: MarksKey = (u64::MAX, 0, 0, 0, false);
+
+/// La marca de prompt de una linea de la grilla.
+fn row_mark(g: &alacritty_terminal::grid::Grid<Cell>, l: i32) -> Option<Mark> {
+    let row = &g[Line(l)];
+    (0..g.columns()).find_map(|c| cell_mark(&row[Column(c)]))
+}
+
+/// Todas las marcas, recorriendo la grilla entera (historial incluido).
+fn scan_marks(g: &alacritty_terminal::grid::Grid<Cell>) -> Vec<(i32, Mark)> {
+    (g.topmost_line().0..=g.bottommost_line().0).filter_map(|l| row_mark(g, l).map(|m| (l, m))).collect()
+}
+
+/// Las marcas de antes, corridas por lo que subio la grilla desde entonces, sin recorrer el
+/// historial: la de mas abajo se busca hacia arriba desde donde estaba (cuesta lo que subio) y las
+/// demas se comprueban en su lugar nuevo. Sin OSC 133 entre medio no aparecen marcas nuevas, asi
+/// que la primera que se encuentra es esa. `None`: alguna se borro o se piso (hay que recorrer todo).
+fn shift_marks(g: &alacritty_terminal::grid::Grid<Cell>, old: &[(i32, Mark)]) -> Option<Vec<(i32, Mark)>> {
+    let Some(&(last, _)) = old.last() else { return Some(Vec::new()) };
+    let top = g.topmost_line().0;
+    let mut l = last.min(g.bottommost_line().0);
+    while l >= top && row_mark(g, l).is_none() {
+        l -= 1;
+    }
+    if l < top {
+        return None;
+    }
+    let s = last - l;
+    let mut out = Vec::with_capacity(old.len());
+    for &(line, m) in old {
+        let n = line - s;
+        if n < top {
+            // Salio del historial.
+            continue;
+        }
+        if row_mark(g, n) != Some(m) {
+            return None;
+        }
+        out.push((n, m));
+    }
+    Some(out)
+}
+
 /// Ubica la marca que dejo OSC 133;A: la primera celda escrita con ella en la plantilla queda como
 /// marca del prompt y las demas (el resto del prompt) se limpian. Si todavia no se escribio nada,
 /// sigue esperando salvo con `force` (llego otra marca: un prompt vacio no lleva marca).
@@ -822,6 +872,8 @@ struct Cmd {
     next: u16,
     /// Los que terminaron: codigo, duracion y el numero que quedo en su marca.
     done: Vec<(i64, Duration, Option<u16>)>,
+    /// Llego OSC 133 (las marcas pueden haber cambiado).
+    marked: bool,
 }
 
 /// OSC 133: marcas de la shell (ver el comentario de arriba). Otros campos (`133;A;cl=m`,
@@ -829,6 +881,7 @@ struct Cmd {
 fn osc133(term: &mut Term<Listener>, marking: &mut bool, cmd: &mut Cmd, rest: &str) {
     let mut parts = rest.split(';');
     let kind = parts.next().unwrap_or("");
+    cmd.marked = true;
     if *marking {
         settle(term, marking, true);
     }
@@ -1083,6 +1136,63 @@ mod tests {
         e.feed(b"\x1b]133;A\x07\x1b]133;B\x07texto");
         assert!(e.marks().is_empty());
         assert!(!has_fresh(&e.term.grid().cursor.template));
+    }
+
+    /// La lista de marcas se corre con la salida sin recorrer todo, y da lo mismo que recorrerlo.
+    #[test]
+    fn marks_follow_output_incrementally() {
+        let (mut e, _rx) = emu();
+        e.term.set_options(Config { scrolling_history: 50, ..Config::default() });
+        for i in 0..6 {
+            e.feed(format!("\x1b]133;A\x07$ \x1b]133;B\x07cmd {i}\r\n\x1b]133;C\x07").as_bytes());
+            for j in 0..7 {
+                e.feed(format!("out {i} {j}\r\n").as_bytes());
+            }
+            e.feed(format!("\x1b]133;D;{}\x07", i % 2).as_bytes());
+            assert_eq!(e.marks().to_vec(), scan_marks(e.term.grid()), "{i}");
+        }
+        // Salida sin marcas: con el historial lleno (50) las primeras se van por arriba.
+        for k in 0..40 {
+            e.feed(format!("more {k}\r\n").as_bytes());
+            assert_eq!(e.marks().to_vec(), scan_marks(e.term.grid()), "{k}");
+        }
+        assert!(!e.marks().is_empty());
+        // Borrar la linea de un prompt (sin OSC 133) se lleva su marca: se nota.
+        let (mut e, _rx) = emu();
+        e.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\nfile\r\n");
+        assert_eq!(e.marks(), &[(0, Mark::Prompt)]);
+        e.feed(b"\x1b[H\x1b[2K\x1b[3B");
+        assert!(e.marks().is_empty());
+    }
+
+    /// `cargo test --release -p etherm bench_marks -- --ignored --nocapture`: la lista de marcas
+    /// con 10000 lineas de historial y 200 prompts, recorriendo todo contra corriendola.
+    #[test]
+    #[ignore]
+    fn bench_marks() {
+        let (mut e, _rx) = emu();
+        e.term.resize(alacritty_terminal::term::test::TermSize::new(200, 50));
+        for i in 0..200 {
+            e.feed(format!("\x1b]133;A\x07$ \x1b]133;B\x07cmd {i}\r\n\x1b]133;C\x07").as_bytes());
+            for j in 0..50 {
+                e.feed(format!("out {i} {j} {}\r\n", "x".repeat(120)).as_bytes());
+            }
+            e.feed(b"\x1b]133;D;0\x07");
+        }
+        e.marks();
+        let n = 200;
+        let t = Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(scan_marks(e.term.grid()));
+        }
+        let full = t.elapsed() / n;
+        let t = Instant::now();
+        for k in 0..n {
+            e.feed(format!("line {k}\r\n").as_bytes());
+            std::hint::black_box(e.marks());
+        }
+        let inc = t.elapsed() / n;
+        println!("marcas: {} en {} lineas; recorrer todo {full:?}, con una linea nueva (feed incluido) {inc:?}", e.marks().len(), e.term.grid().history_size());
     }
 
     /// Lo que view.rs le pasa al shader: estilo de subrayado (SGR 4:x) y su color (SGR 58 / 59).

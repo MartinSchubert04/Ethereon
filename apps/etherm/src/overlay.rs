@@ -288,7 +288,7 @@ pub fn panels(out: &mut [GpuCell], cols: usize, rows: usize, v: &ViewState, pal:
                     HintAction::Paste => "paste",
                     HintAction::Open => "open",
                 };
-                format!(" Type a label: {act}  Shift: paste  Alt: open  Esc: close ")
+                format!(" Type a label to {act}  Shift: paste  Alt: open  Esc: close ")
             };
             bar(out, cols, " Hints ", &text, pal.dim, pal, panel_bg, r);
         }
