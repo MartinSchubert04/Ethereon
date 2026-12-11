@@ -477,6 +477,8 @@ export const api = {
   // Paneles de Etherm adentro de Ethereon (ver src-tauri/src/etherm.rs y lib/etherm.svelte.ts).
   // Los rectangulos son [x, y, ancho, alto] en pixeles fisicos de esta ventana.
   ethermHostStart: () => invoke<void>("etherm_host_start"),
+  /** La pagina de esta ventana empieza: cierra los paneles que tenia (si se recargo). */
+  ethermWindowReset: () => invoke<void>("etherm_window_reset"),
   ethermPaneOpen: (shell: string | null, cwd: string | null, rect: EthermRect, visible: boolean, focus: boolean) =>
     invoke<number>("etherm_pane_open", { shell, cwd, rect, visible, focus }),
   ethermPaneAttach: (id: number, rect: EthermRect, visible: boolean) => invoke<void>("etherm_pane_attach", { id, rect, visible }),

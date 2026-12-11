@@ -21,7 +21,7 @@
 //! manda asi.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -230,6 +230,8 @@ impl Host {
 pub struct Embeds {
     host: Mutex<Option<Host>>,
     panes: Mutex<HashMap<u64, String>>,
+    /// Los que se mudaron a otra ventana (`etherm_pane_handoff`) y esa todavia no tomo.
+    pending: Mutex<HashSet<u64>>,
     keys: Mutex<Vec<String>>,
     gen: AtomicU64,
     next: AtomicU64,
@@ -257,6 +259,18 @@ impl Embeds {
 
     fn owner(&self, id: u64) -> Option<String> {
         self.panes.lock().unwrap().get(&id).cloned()
+    }
+
+    /// Los paneles de la ventana `label` que no se le estan mudando, que deja de tener: su
+    /// pagina volvio a empezar (se recargo) y ya no sabe de ellos.
+    fn orphans_of(&self, label: &str) -> Vec<u64> {
+        let pending = self.pending.lock().unwrap();
+        let mut panes = self.panes.lock().unwrap();
+        let ids: Vec<u64> = panes.iter().filter(|(id, l)| *l == label && !pending.contains(id)).map(|(id, _)| *id).collect();
+        for id in &ids {
+            panes.remove(id);
+        }
+        ids
     }
 
     /// Manda `op` si hay proceso. Sin proceso no hay paneles: no hay nada que hacer.
@@ -371,7 +385,9 @@ pub fn window_gone(app: &AppHandle, label: &str) {
         }
         ids
     };
+    let mut pending = st.pending.lock().unwrap();
     for id in ids {
+        pending.remove(&id);
         st.send(&Op::Close { id });
     }
 }
@@ -436,6 +452,7 @@ pub fn etherm_pane_attach(app: AppHandle, window: tauri::WebviewWindow, id: u64,
         let Some(owner) = panes.get_mut(&id) else { return Err(err("that Etherm pane is gone".into())) };
         *owner = window.label().to_string();
     }
+    st.pending.lock().unwrap().remove(&id);
     h.send(&Op::Reparent { id, parent, rect, visible });
     Ok(())
 }
@@ -460,10 +477,21 @@ pub async fn etherm_pane_handoff(app: AppHandle, ids: Vec<u64>, label: String) -
         // Si la otra ventana ya lo tomo (`etherm_pane_attach` llego antes), queda como esta.
         let moved = st.panes.lock().unwrap().get_mut(&id).filter(|o| **o != label).map(|o| *o = label.clone()).is_some();
         if moved {
+            st.pending.lock().unwrap().insert(id);
             st.send(&Op::Reparent { id, parent, rect: PARKED, visible: false });
         }
     }
     Ok(())
+}
+
+/// La pagina de esta ventana empieza (o se recargo): los paneles que tenia ya no los dibuja
+/// nadie y se cierran. Los que se le estan mudando quedan: los toma enseguida.
+#[tauri::command]
+pub fn etherm_window_reset(app: AppHandle, window: tauri::WebviewWindow) {
+    let st = app.state::<Embeds>();
+    for id in st.orphans_of(window.label()) {
+        st.send(&Op::Close { id });
+    }
 }
 
 #[tauri::command]
@@ -607,6 +635,17 @@ mod tests {
             clean_chords(vec!["Ctrl+T".into(), " Ctrl+T".into(), "".into(), "Ctrl+Tab".into(), "Ctrl+,".into(), "ctrl+c".into(), "Ctrl+Shift+Arrows".into()]),
             ["Ctrl+T", "Ctrl+Tab", "Ctrl+Shift+Arrows"]
         );
+    }
+
+    #[test]
+    fn reloaded_windows_lose_their_panes() {
+        let st = Embeds::default();
+        st.panes.lock().unwrap().extend([(1, "main".to_string()), (2, "main".to_string()), (3, "term-1".to_string())]);
+        st.pending.lock().unwrap().insert(2); // se le esta mudando a "main"
+        assert_eq!(st.orphans_of("main"), [1]);
+        assert_eq!(st.owner(2).as_deref(), Some("main"));
+        assert_eq!(st.owner(3).as_deref(), Some("term-1"));
+        assert!(st.orphans_of("main").is_empty());
     }
 
     #[test]

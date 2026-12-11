@@ -219,6 +219,8 @@ let lastKeys = "";
 function init() {
   if (started) return;
   started = true;
+  // Si esta pagina se recargo, los paneles de antes quedaron sin dueño encima: se cierran.
+  api.ethermWindowReset().catch(() => {});
   listen<EthermEvent>("etherm-embed", (e) => {
     const ev = e.payload;
     if (ev.ev === "gone") {

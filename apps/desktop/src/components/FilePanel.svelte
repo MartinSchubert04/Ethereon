@@ -48,6 +48,7 @@
 </script>
 
 <script lang="ts">
+  import { overlay } from "../lib/overlay";
   import {
     ArrowUp,
     Eye,
@@ -544,7 +545,7 @@
 </div>
 
 {#if menu}
-  <div class="ctx card" style="left: {menu.x}px; top: {menu.y}px" transition:pop={{ start: 0.95 }} role="menu">
+  <div class="ctx card" style="left: {menu.x}px; top: {menu.y}px" transition:pop={{ start: 0.95 }} role="menu" use:overlay>
     {#if selected.length}
       {@const one = selected.length === 1 ? entries.find((e) => e.name === selected[0]) : null}
       {#if one?.dir}<button role="menuitem" onclick={() => ((menu = null), one && open(one))}>Open<kbd>Enter</kbd></button>{/if}

@@ -413,6 +413,7 @@ pub fn run() {
             terminal::local_shells,
             etherm::etherm_info,
             etherm::etherm_host_start,
+            etherm::etherm_window_reset,
             etherm::etherm_pane_open,
             etherm::etherm_pane_attach,
             etherm::etherm_pane_handoff,
