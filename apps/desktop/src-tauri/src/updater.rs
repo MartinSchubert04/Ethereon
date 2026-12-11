@@ -147,8 +147,12 @@ pub async fn check_now(app: &AppHandle) -> Result<Option<String>, String> {
     Ok(status(app).map(|i| i.version))
 }
 
+/// Busca la ultima version publicada y la baja. Si ya habia una bajada y salio otra mas nueva,
+/// baja la nueva y reemplaza a la anterior: "Update" instala siempre la ultima, no la primera
+/// que se encontro (que obligaba a actualizar dos veces).
 async fn check_and_download(app: &AppHandle) -> Result<(), String> {
-    if status(app).is_some() {
+    let had = status(app);
+    if had.as_ref().is_some_and(|i| i.status == "downloading") {
         return Ok(());
     }
     let updater = app.updater().map_err(|e| e.to_string())?;
@@ -156,7 +160,13 @@ async fn check_and_download(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     };
     let version = update.version.clone();
-    set_info(app, Some(UpdateInfo { version: version.clone(), status: "downloading".into() }));
+    if had.as_ref().is_some_and(|i| !is_newer(&version, &i.version)) {
+        return Ok(()); // la que ya esta bajada es la ultima
+    }
+    // Mientras baja la nueva, la anterior sigue lista (el boton no desaparece).
+    if had.is_none() {
+        set_info(app, Some(UpdateInfo { version: version.clone(), status: "downloading".into() }));
+    }
     match update.download(|_, _| {}, || {}).await {
         Ok(bytes) => {
             app.state::<AppState>().update.lock().unwrap().ready = Some((update, bytes));
@@ -164,9 +174,41 @@ async fn check_and_download(app: &AppHandle) -> Result<(), String> {
             Ok(())
         }
         Err(e) => {
-            set_info(app, None); // se reintenta en el proximo chequeo
+            // se reintenta en el proximo chequeo; si habia una lista, queda esa
+            set_info(app, had);
             Err(e.to_string())
         }
+    }
+}
+
+/// `a` es una version posterior a `b` ("3.1.10" > "3.1.9"; lo que no es numero cuenta 0).
+fn is_newer(a: &str, b: &str) -> bool {
+    let parts = |v: &str| -> Vec<u64> {
+        v.trim_start_matches('v').split(['.', '-', '+']).take(3).map(|x| x.parse().unwrap_or(0)).collect()
+    };
+    parts(a) > parts(b)
+}
+
+/// "Update" de la barra o de Settings: antes de instalar mira si salio otra mas nueva desde que
+/// se bajo esta, para no instalar una vieja y tener que actualizar de nuevo.
+pub async fn update_now(app: &AppHandle) {
+    if let Err(e) = check_and_download(app).await {
+        log::warn!("no se pudo buscar una version mas nueva antes de actualizar: {e}");
+    }
+    apply(app).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_newer;
+
+    #[test]
+    fn newer_compares_numbers_not_text() {
+        assert!(is_newer("3.1.10", "3.1.9"));
+        assert!(is_newer("3.2.0", "3.1.11"));
+        assert!(is_newer("v4.0.0", "3.9.9"));
+        assert!(!is_newer("3.1.1", "3.1.1"));
+        assert!(!is_newer("3.1.0", "3.1.1"));
     }
 }
 

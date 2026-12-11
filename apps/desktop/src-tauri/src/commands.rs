@@ -808,5 +808,5 @@ pub async fn update_check(app: tauri::AppHandle) -> Result<Option<String>, Strin
 
 #[tauri::command]
 pub async fn update_now(app: tauri::AppHandle) {
-    crate::updater::apply(&app).await;
+    crate::updater::update_now(&app).await;
 }

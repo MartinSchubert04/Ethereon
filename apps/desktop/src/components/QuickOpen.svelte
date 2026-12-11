@@ -25,11 +25,16 @@
   let etherm = $state(false);
   hasEtherm().then((v) => (etherm = v));
 
-  type Item = { kind: "local"; shell: LocalShell } | { kind: "host"; host: NonNullable<typeof app.snap>["hosts"][number] };
+  type Item =
+    | { kind: "local"; shell: LocalShell }
+    | { kind: "etherm" }
+    | { kind: "host"; host: NonNullable<typeof app.snap>["hosts"][number] };
   const list = $derived.by((): Item[] => {
     const q = query.toLowerCase();
     const has = (...xs: string[]) => !q || xs.some((x) => x.toLowerCase().includes(q));
     return [
+      // Primero Etherm, la terminal nativa, en su propia ventana (al instante si el repuesto espera).
+      ...(etherm && has("Etherm", "native terminal", "local") ? [{ kind: "etherm" as const }] : []),
       ...shells.filter((sh) => has(sh.label, sh.id, "local")).map((shell) => ({ kind: "local" as const, shell })),
       ...(app.snap?.hosts ?? [])
         .filter((h) => has(h.name, h.hostname, ...(h.alt_addrs ?? []), h.serial?.port ?? "", h.group ?? "", h.description, ...h.tags))
@@ -49,7 +54,8 @@
    *  Ctrl Enter, una shell local en Etherm. */
   function pick(it: Item, files = false, native = false) {
     close();
-    if (it.kind === "local" && native && etherm) openEtherm(it.shell.id);
+    if (it.kind === "etherm") openEtherm();
+    else if (it.kind === "local" && native && etherm) openEtherm(it.shell.id);
     else if (it.kind === "local") openLocal(it.shell.id);
     else if (files && it.host.transport !== "serial") openSftp(it.host.name);
     else openTerminal(it.host.name);
@@ -78,10 +84,18 @@
     />
     <kbd>Esc</kbd>
   </div>
-  <div class="tip">Enter opens a terminal · Shift Enter opens the files{etherm ? " · Ctrl Enter opens a local shell in Etherm" : ""}</div>
+  <div class="tip">Enter opens a terminal · Shift Enter opens the files{etherm ? " · Ctrl Enter opens a shell in Etherm" : ""}</div>
   <div class="list">
-    {#each list as it, i (it.kind + (it.kind === "local" ? it.shell.id : it.host.name))}
-      {#if it.kind === "local"}
+    {#each list as it, i (it.kind + (it.kind === "local" ? it.shell.id : it.kind === "host" ? it.host.name : ""))}
+      {#if it.kind === "etherm"}
+        <button class="item" class:on={i === sel} onmouseenter={() => (sel = i)} onclick={() => pick(it)}>
+          <span class="icon local"><Logo id="terminal" size={14} /></span>
+          <span class="name">Etherm</span>
+          <span class="addr ellipsis">Native terminal, in its own window</span>
+          <span class="grow"></span>
+          <span class="chip">this PC</span>
+        </button>
+      {:else if it.kind === "local"}
         <button class="item" class:on={i === sel} onmouseenter={() => (sel = i)} onclick={(e) => pick(it, false, e.ctrlKey)}>
           <span class="icon local"><Logo id={prefs.term.shellIcons[it.shell.id] ?? "terminal"} size={14} /></span>
           <span class="name">{it.shell.label}</span>
