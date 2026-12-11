@@ -804,6 +804,9 @@ random splash picture); every extra starts off.
   pal, r)` get the renderer (bold/italic glyphs, labels, timings).
 - `emu.rs`: `Emu::marks()` is now incremental (full scan only after OSC 133 or when a mark was erased;
   otherwise the cached list is shifted): 4.3 ms → 3 µs per call with 10 000 lines and 193 marks.
+- Performance: `cmd /c type` of a 30 MB log (IPs, URLs, paths, errors) with default highlighting, 5
+  alternating release runs: base 24.4 s wall / 15.2 s CPU, package C 22.7 s / 13.9 s (ConPTY-bound and
+  noisy: no slowdown). `bench_spans`: 1.1 µs per line (default rules), 1.0 µs (network profile).
 - Test-only: in debug builds with `ETHERM_TEST=1`, F24 opens hints and F23 a sample paste prompt
   (Ctrl can't be posted).
 
