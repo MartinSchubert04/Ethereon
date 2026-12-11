@@ -33,6 +33,11 @@ splash check for `Etherm` to pick the athanor theme and show the engraving with 
 | Ctrl V, Ctrl Shift V, right click | Paste (right click copies if there is a selection, like Windows Terminal) |
 | Shift Enter | Alt Enter to the shell: PSReadLine adds a line without running (same as the user's Windows Terminal) |
 | Ctrl Shift F | Search. Enter: older match, Shift Enter: newer, Esc: close |
+| Ctrl Shift T, "+ New tab" | New tab with the same shell, in the current tab's folder (OSC 7 / OSC 9;9) |
+| Ctrl Shift W, middle click on a tab, its × | Close the tab (the last one closes the window) |
+| Ctrl Tab / Ctrl Shift Tab | Next / previous tab |
+| Ctrl 1 ... Ctrl 8, Ctrl 9 | Go to that tab; Ctrl 9 goes to the last one |
+| Menu button (≡) | New tab, a tab with another shell (PowerShell, Windows PowerShell, Git Bash, WSL, cmd), new window |
 | Ctrl Shift N | New window in the same folder (OSC 7 / OSC 9;9) |
 | Ctrl + / Ctrl - / Ctrl 0, Ctrl wheel | Font size |
 | Shift PgUp / PgDn, Ctrl Shift Up / Down / Home / End | Scroll the history |
@@ -48,16 +53,43 @@ athanor theme: the palette's colors, PxPlus IBM VGA 8x16 with Hack Nerd Font Mon
 antialiasing, block cursor, 8 px padding, 164x46 cells. With illusi0n or without those files: Dark+ and
 Hack Nerd Font Mono. Etherm checks those files every 250 ms and reloads like Windows Terminal does.
 
+## Window and tabs
+
+No Windows frame: Etherm draws Ethereon's title bar (`Titlebar.svelte`, with the sizes of the theme in
+the reference screenshot): menu button, tabs (terminal icon, folder name, ×, the active one boxed with a
+border), "+ New tab" and minimize / maximize / close; below, the terminal inside a panel with a 1 px
+border and rounded corners (`TermPane.svelte`). The bar uses JetBrains Mono Bold (embedded in the exe as
+woff2, OFL) and lucide's icons drawn with the same strokes. Colors come from the palette (background
+and text) with the proportions Ethereon's theme has, so palette changes apply to the bar too. Sizes are
+CSS pixels scaled by the monitor's DPI.
+
+Each tab is its own shell with its own grid, history, selection and search; tabs in the background keep
+reading. A tab is named after its shell's folder: the first folder the shell reports right away, later
+ones after the shell stays there 15 s (Ethereon's default, so passing through folders doesn't flicker).
+When a shell exits with 0 its tab closes; with another code the tab says so until Enter or Esc. With
+many tabs they shrink evenly; narrow ones show the × only on the active or hovered tab, very narrow ones
+only the icon.
+
+Windows still moves, snaps, resizes and maximizes the window: `WM_NCHITTEST` reports the bar as the
+caption (drag, double click maximizes), the edges for resizing and the maximize button as
+`HTMAXBUTTON`, so Windows 11 shows the snap layouts there. Maximized, the client area is inset by the
+frame Windows pushes off screen.
+
+`ETHERM_TEST=1` (automatic tests): the window opens without activating and at the bottom of the z-order;
+mouse leave tracking is off there, so hover can be tested with posted `WM_MOUSEMOVE` messages.
+
 ## How it works
 
 | File | What it does |
 |---|---|
-| `main.rs` | Window, message loop, keyboard, mouse, selection, search, zoom, timers |
+| `main.rs` | Window (frameless, hit-testing), message loop, tabs, keyboard, mouse, selection, search, zoom, timers |
+| `chrome.rs` | Title bar, tabs and the terminal panel: layout, colors, drawing (as quads) and what is under the mouse |
+| `session.rs` | One tab: its shell, emulation, view state and folder name |
 | `pty.rs` | Shell resolution, ConPTY, reader / writer / exit threads |
 | `emu.rs` | `alacritty_terminal` plus what it does not do: Sixel (as private-use cells in the grid), OSC 7 / 9;9, DA1 |
 | `sixel.rs` | Sixel decoder |
 | `view.rs` | Grid -> GPU cells: colors, glyphs, selection, cursor, highlighting, search matches, panels |
-| `render.rs` | Direct3D 11 + DirectWrite: glyph atlas, one pixel shader for the whole window |
+| `render.rs` | Direct3D 11 + DirectWrite: glyph atlas, one pixel shader for the whole window, and a second pass of rounded rectangles plus an atlas of the bar's texts and icons |
 | `highlight.rs` | Output highlighting rules (same as Ethereon's `highlight.ts`) |
 | `input.rs` | Keys and mouse -> VT sequences |
 | `config.rs` | The athanor style |
@@ -110,7 +142,7 @@ What to try before deciding whether to continue:
 5. `etherm bash`, `etherm wsl` with `vim` / `htop` (mouse, alternate screen, resizing).
 6. Anything that looks different from Windows Terminal.
 
-Known gaps (phase 2): tabs and splits, the agent's terminals from Ethereon (SSH hosts from the vault),
+Known gaps (phase 2): splits, dragging tabs to reorder them, the agent's terminals from Ethereon (SSH hosts from the vault),
 IME composition window position, accessibility (UI Automation), underline color, the splash image breaks
 into stripes when narrowing the window (text reflow), shell-integration marks (OSC 133). Inherited from
 Windows Terminal's ConPTY (needed for Sixel): Python 3.12's REPL overwrites a line at the bottom row,
