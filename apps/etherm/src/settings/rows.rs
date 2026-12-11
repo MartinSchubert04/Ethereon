@@ -586,4 +586,28 @@ mod tests {
         let keys = build(Section::Keys, "", &cfg, &km, &HashSet::new());
         assert!(keys.iter().any(|r| r.kind == RowKind::Binding(Action::NewTab)));
     }
+
+    /// Cada opcion del registro (las de todos los paquetes) tiene su fila en su seccion, y esa
+    /// seccion esta en el riel.
+    #[test]
+    fn every_setting_has_a_row() {
+        let cfg = Config::default();
+        let km = keys::Keymap::new(&cfg);
+        let visible = visible_sections();
+        let mut n = 0;
+        for s in sections::all() {
+            assert!(visible.contains(&s.section), "{} sin seccion en el riel", s.key);
+            if matches!(s.key, "keys" | "profile") {
+                continue;
+            }
+            let rows = build(s.section, "", &cfg, &km, &HashSet::new());
+            let found = rows.iter().any(|r| match &r.kind {
+                RowKind::Edit { target, .. } | RowKind::Add(target) => std::ptr::eq(target.setting(), s),
+                _ => false,
+            });
+            assert!(found, "{} no tiene fila en {:?}", s.key, s.section);
+            n += 1;
+        }
+        assert!(n > 100, "{n}");
+    }
 }
