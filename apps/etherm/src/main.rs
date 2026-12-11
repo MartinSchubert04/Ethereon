@@ -83,10 +83,16 @@ const TIMER_SPARE: usize = 4;
 /// El repuesto vuelve a probar de registrar el atajo global (lo tenia otro).
 const TIMER_HOTKEY: usize = 5;
 const BLINK_MS: u32 = 530;
+/// Lo maximo que se espera a que ConPTY termine un cuadro suyo antes de dibujar (ver
+/// `request_frame`); sus cuadros tardan hasta ~3.5 ms en llegar enteros aca.
+const PAINT_WAIT: Duration = Duration::from_millis(6);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
+
+/// El renderer de la placa de video, cuando termina de prepararse (ver `run` y `switch_gpu`).
+static GPU: std::sync::Mutex<Option<render::Prepared>> = std::sync::Mutex::new(None);
 
 /// Corre `f` con la app si no esta ocupada (un mensaje que llega mientras la app atiende otro,
 /// por ejemplo WM_SIZE adentro de SetWindowPos, se atiende con el comportamiento por defecto).
@@ -157,6 +163,9 @@ struct App {
     /// Es un repuesto lanzado por otro (`--resident=next`): si el atajo esta ocupado no avisa.
     next_spare: bool,
     frame_pending: bool,
+    /// Las constantes del ultimo cuadro: con `cells` y `quads` alcanzan para volver a presentarlo
+    /// sin armarlo (el repuesto al mostrarse, ver `show_frame`).
+    last_consts: Option<Consts>,
     last_frame: Instant,
     interval: Duration,
     /// Moviendo o cambiando el tamano: Windows corre su propio bucle y el timer no se atiende.
@@ -225,19 +234,27 @@ impl App {
         Geom { s: self.dpi as f32 / 96.0, w: self.renderer.width, h: self.renderer.height }
     }
 
-    /// Salida nueva: se dibuja ahora o en el proximo refresco.
+    /// Salida nueva: se dibuja ahora o en el proximo refresco. Si ConPTY esta a mitad de un cuadro
+    /// suyo (ver `pty::paint_edge`), se espera el resto, hasta `PAINT_WAIT`: el pedazo que lo
+    /// cierra llega en unos ms y se dibuja apenas llega.
     fn request_frame(&mut self) {
         if self.in_modal {
             self.render();
             return;
         }
         let since = self.last_frame.elapsed();
-        if since >= self.interval {
+        let began = self.tab().pty.painting.load(Ordering::Acquire);
+        let open = (began != 0).then(|| Duration::from_micros((pty::now_us() - began).max(0) as u64)).filter(|d| *d < PAINT_WAIT);
+        if since >= self.interval && open.is_none() {
             self.render();
         } else if !self.frame_pending {
             self.frame_pending = true;
+            let wait = match open {
+                Some(d) if since >= self.interval => PAINT_WAIT - d,
+                _ => self.interval.saturating_sub(since),
+            };
             // En unidades de 100 ns, negativo = relativo a ahora.
-            let due = -(((self.interval - since).as_nanos() / 100) as i64).max(1);
+            let due = -((wait.as_nanos() / 100) as i64).max(1);
             unsafe {
                 let _ = SetWaitableTimer(self.frame_timer, &due, 0, None, None, false);
             }
@@ -310,6 +327,7 @@ impl App {
             self.quads.push(Quad { rect: [x, top, x + w, top + len], fill, radius: w / 2.0, ..Default::default() });
         }
 
+        self.last_consts = Some(consts);
         let drawn = self.renderer.draw(&self.cells, &consts, &self.quads);
         if drawn.is_ok() {
             trace::frame_presented();
@@ -1154,13 +1172,20 @@ impl App {
             }
             TIMER_HOTKEY => self.take_hotkey(),
             TIMER_BLINK => {
-                if self.focused {
+                // El repuesto oculto no parpadea (se muestra con el cursor prendido).
+                if self.focused && self.spare.is_none() {
                     let t = self.tab_mut();
                     t.v.cursor_on = !t.v.cursor_on;
                     self.render();
                 }
             }
             TIMER_TICK => {
+                if self.renderer.warp && !self.in_modal {
+                    let ready = GPU.lock().unwrap().take();
+                    if let Some(p) = ready {
+                        self.switch_gpu(p);
+                    }
+                }
                 let mut dirty = self.tab().emu.lock().unwrap().tick();
                 // Las pestañas siguen la carpeta de su shell.
                 for t in &mut self.tabs {
@@ -1190,6 +1215,19 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// De WARP a la placa de video (ver `run`): mismo cuadro, otro dispositivo. Si no se puede, se
+    /// sigue con WARP.
+    fn switch_gpu(&mut self, p: render::Prepared) {
+        trace::mark("gpu-switch");
+        if self.renderer.adopt(p, self.hwnd).is_err() {
+            return;
+        }
+        // Preparado con el estilo y la escala del arranque: los de ahora (zoom, otro monitor, tema).
+        let _ = self.renderer.set_font(&scaled(&self.style, self.zoom), self.dpi);
+        self.render();
+        trace::mark("gpu-switched");
     }
 
     fn toggle_hud(&mut self) {
@@ -1276,19 +1314,43 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_SPARE);
             let _ = KillTimer(Some(self.hwnd), TIMER_HOTKEY);
-            show_window(self.hwnd);
-            let fg = GetForegroundWindow() == self.hwnd;
+            show_spare(self.hwnd);
+        }
+        self.show_frame();
+        // Oculto se dibujo como va a quedar (con foco salvo en modo prueba); si no, otra vez.
+        let fg = unsafe { GetForegroundWindow() } == self.hwnd;
+        if fg != self.focused {
             self.focused = fg;
             self.tab_mut().v.focused = fg;
+            self.render();
         }
-        self.render();
         // Normalmente ya esta al dia (el timer); si no (la maquina estuvo suspendida), ahora.
         if self.spare.take().is_some_and(|m| m != spare_minute()) {
             self.refresh_spare();
         }
-        // El siguiente (esta ya dibujo su primer cuadro). El atajo lo sigue teniendo esta ventana
-        // hasta que el nuevo lo pida (WM_GIVE_HOTKEY).
-        std::thread::spawn(spare::spawn_next);
+        // El siguiente (esta ya dibujo su primer cuadro), cuando esta solto el pipe. El atajo lo
+        // sigue teniendo esta ventana hasta que el nuevo lo pida (WM_GIVE_HOTKEY).
+        std::thread::spawn(|| {
+            spare::retire();
+            spare::spawn_next();
+        });
+    }
+
+    /// El primer cuadro del repuesto al mostrarse: el que ya armo oculto, sin volver a armarlo
+    /// (`view::build` y la barra cuestan ~3 ms y la grilla no cambio). Si llego salida que todavia
+    /// no se dibujo, uno nuevo.
+    fn show_frame(&mut self) {
+        let Some(consts) = self.last_consts.filter(|_| !self.frame_pending) else {
+            self.render();
+            return;
+        };
+        self.last_frame = Instant::now();
+        trace::frame_built();
+        if self.renderer.draw(&self.cells, &consts, &self.quads).is_ok() {
+            trace::frame_presented();
+        } else {
+            self.render();
+        }
     }
 
     /// El repuesto (ya listo) registra el atajo. Si lo tiene otro Etherm (la ventana que fue el
@@ -1727,6 +1789,19 @@ unsafe fn show_window(hwnd: HWND) {
     trace::mark("window-shown");
 }
 
+/// Muestra el repuesto: una sola llamada (ShowWindow + SetWindowPos costaban 2-4 ms). En modo
+/// prueba sin activarse y al fondo; si no, arriba y al frente (el hilo que recibio el atajo o al
+/// que el `etherm` que pidio le dio permiso puede pasar al frente).
+unsafe fn show_spare(hwnd: HWND) {
+    if test_mode() {
+        let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    trace::mark("window-shown");
+}
+
 /// Puntos por pulgada de la ventana. En modo prueba, `ETHERM_DPI` los fija (120 = 125 %), para
 /// comparar capturas con las de otra pantalla.
 unsafe fn window_dpi(hwnd: HWND) -> u32 {
@@ -1823,7 +1898,29 @@ fn run() -> Result<(), String> {
     // 3. Direct3D, DirectWrite y los atlas, con la escala del monitor principal (donde abre la ventana).
     let dpi0 = primary_dpi();
     let style2 = style.clone();
-    let prep = std::thread::Builder::new().name("renderer".into()).spawn(move || Renderer::prepare(&style2, dpi0)).map_err(|e| e.to_string())?;
+    // Arranque comun: el primer cuadro con WARP (el dispositivo se crea en ~12 ms) y la placa de
+    // video, que con el driver de NVIDIA tarda ~160 ms, se prepara al lado; la ventana pasa a ella en
+    // el primer tick despues de que este lista (`switch_gpu`). El repuesto no apura: placa de video.
+    // ETHERM_WARP=1: WARP siempre. ETHERM_WARP=0: la placa de video desde el principio.
+    let warp_env = std::env::var("ETHERM_WARP").ok();
+    let kind = if resident || warp_env.is_some() { render::Kind::Gpu } else { render::Kind::Warp };
+    let prep = std::thread::Builder::new()
+        .name("renderer".into())
+        .spawn(move || {
+            let p = Renderer::prepare(&style2, dpi0, kind);
+            // Despues de WARP, no al mismo tiempo: crear los dos dispositivos a la vez los pone en
+            // fila (un lock del runtime) y el primer cuadro esperaba al de la placa de video.
+            if kind == render::Kind::Warp {
+                let _ = std::thread::Builder::new().name("renderer-gpu".into()).spawn(move || {
+                    if let Ok(p) = Renderer::prepare(&style2, dpi0, render::Kind::Gpu) {
+                        trace::mark("gpu-prepared");
+                        *GPU.lock().unwrap() = Some(p);
+                    }
+                });
+            }
+            p
+        })
+        .map_err(|e| e.to_string())?;
     // 4. El resaltado compila sus expresiones regulares en otro hilo.
     let prof = profile(&shell);
     let hl = std::thread::spawn(move || highlight::Highlighter::new(prof));
@@ -1892,6 +1989,7 @@ fn run() -> Result<(), String> {
         hotkey_tries: 0,
         next_spare,
         frame_pending: false,
+        last_consts: None,
         last_frame: Instant::now(),
         interval: refresh_interval(hwnd),
         in_modal: false,
@@ -1908,7 +2006,9 @@ fn run() -> Result<(), String> {
         } else {
             show_window(hwnd);
         }
-        let fg = GetForegroundWindow() == hwnd;
+        // El repuesto oculto se dibuja como va a quedar al mostrarse: con foco (salvo en modo prueba,
+        // que se muestra sin activarse).
+        let fg = if resident { !test_mode() } else { GetForegroundWindow() == hwnd };
         with_app(|a| {
             a.focused = fg;
             a.tab_mut().v.focused = fg;

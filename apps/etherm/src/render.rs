@@ -126,7 +126,10 @@ struct ImageAtlas {
 pub struct Renderer {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
-    swap: IDXGISwapChain1,
+    /// `None` solo un momento, al pasar de WARP a la placa de video (`adopt`).
+    swap: Option<IDXGISwapChain1>,
+    /// Dibuja con WARP (Direct3D por software), ver `Kind`.
+    pub warp: bool,
     rtv: Option<ID3D11RenderTargetView>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -153,8 +156,20 @@ pub struct Renderer {
     ui: Ui,
 }
 
+/// Con que dispositivo dibujar.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// La placa de video (WARP si no hay).
+    Gpu,
+    /// WARP, el Direct3D por software de Windows: se crea en ~12 ms contra ~160 ms del driver de
+    /// NVIDIA de la PC del usuario, asi que el primer cuadro sale con este y la ventana pasa a la
+    /// placa de video cuando esta lista (docs/etherm-perf.md).
+    Warp,
+}
+
 /// Un renderer sin ventana todavia (ver `Renderer::prepare`).
 pub struct Prepared {
+    warp: bool,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     factory: IDXGIFactory2,
@@ -191,9 +206,10 @@ impl Prepared {
             let _ = self.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             crate::trace::mark("swapchain");
             let r = Renderer {
+                warp: self.warp,
                 device: self.device,
                 ctx: self.ctx,
-                swap,
+                swap: Some(swap),
                 rtv: None,
                 vs: self.vs,
                 ps: self.ps,
@@ -223,23 +239,70 @@ impl Prepared {
 
 impl Renderer {
     pub fn new(hwnd: HWND, style: &Style, dpi: u32) -> Result<Self> {
-        Self::prepare(style, dpi)?.attach(hwnd)
+        Self::prepare(style, dpi, Kind::Gpu)?.attach(hwnd)
+    }
+
+    /// Pasa a dibujar con `p` (la placa de video, despues de arrancar con WARP) en la misma
+    /// ventana. Una ventana tiene una sola cadena de intercambio: se suelta la de ahora y se crea
+    /// la nueva. Los glifos y las imagenes se vuelven a dibujar en el atlas nuevo cuando se usan.
+    /// Si falla, sigue con el dispositivo de ahora.
+    pub fn adopt(&mut self, p: Prepared, hwnd: HWND) -> Result<()> {
+        let (w, h) = (self.width, self.height);
+        self.rtv = None;
+        unsafe {
+            self.ctx.ClearState();
+            self.ctx.Flush();
+        }
+        self.swap = None;
+        match p.attach(hwnd) {
+            Ok(mut r) => {
+                r.resize(w, h)?;
+                *self = r;
+                Ok(())
+            }
+            Err(e) => {
+                // La de antes otra vez, con el dispositivo de antes.
+                unsafe {
+                    let dxgi: IDXGIDevice1 = self.device.cast()?;
+                    let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+                    let desc = DXGI_SWAP_CHAIN_DESC1 {
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                        BufferCount: 2,
+                        Scaling: DXGI_SCALING_NONE,
+                        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                        Width: w.max(1),
+                        Height: h.max(1),
+                        ..Default::default()
+                    };
+                    self.swap = Some(factory.CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None)?);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Todo lo que no necesita la ventana (dispositivo, shaders, fuentes, atlas): se arma en otro
     /// hilo mientras se crea la ventana (ver `run` en main.rs).
-    pub fn prepare(style: &Style, dpi: u32) -> Result<Prepared> {
+    pub fn prepare(style: &Style, dpi: u32, kind: Kind) -> Result<Prepared> {
         unsafe {
             let mut device = None;
             let mut ctx = None;
             let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
             let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
-            let hw = D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, Some(&levels), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx));
-            if hw.is_err() {
+            // ETHERM_WARP=1: siempre WARP (para medir: crear el dispositivo de la placa de video
+            // cuesta ~160 ms con el driver de NVIDIA de la PC del usuario y WARP ~12 ms; ver
+            // docs/etherm-perf.md).
+            let warp = kind == Kind::Warp || std::env::var_os("ETHERM_WARP").is_some_and(|v| v == "1");
+            let hw = if warp { Err(windows::core::Error::empty()) } else { D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, Some(&levels), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx)) };
+            let warp = hw.is_err();
+            if warp {
                 // Sin GPU usable (escritorio remoto viejo, VM): WARP, por software.
                 D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), flags, Some(&levels), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))?;
             }
-            crate::trace::mark("d3d-device");
+            crate::trace::mark(if warp { "warp-device" } else { "d3d-device" });
             let device: ID3D11Device = device.unwrap();
             let ctx: ID3D11DeviceContext = ctx.unwrap();
             let dxgi_device: IDXGIDevice1 = device.cast()?;
@@ -267,7 +330,7 @@ impl Renderer {
             crate::trace::mark("atlas");
             let ui = Ui::new(&device, &d2d, embedded.as_ref().map(|e| e.main.clone()))?;
             crate::trace::mark("ui-atlas");
-            Ok(Prepared { device, ctx, factory, vs, ps, consts, d2d, brush, dwrite, embedded, fonts, atlas, ui })
+            Ok(Prepared { warp, device, ctx, factory, vs, ps, consts, d2d, brush, dwrite, embedded, fonts, atlas, ui })
         }
     }
 
@@ -460,7 +523,8 @@ impl Renderer {
         unsafe {
             self.ctx.OMSetRenderTargets(None, None);
             self.ctx.Flush();
-            self.swap.ResizeBuffers(0, width.max(1), height.max(1), DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            let Some(swap) = &self.swap else { return Ok(()) };
+            swap.ResizeBuffers(0, width.max(1), height.max(1), DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
         }
         self.width = width;
         self.height = height;
@@ -474,7 +538,8 @@ impl Renderer {
         crate::trace::mark_once("raster");
         unsafe {
             if self.rtv.is_none() {
-                let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+                let Some(swap) = &self.swap else { return Ok(()) };
+                let back: ID3D11Texture2D = swap.GetBuffer(0)?;
                 let mut rtv = None;
                 self.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
                 self.rtv = rtv;
@@ -517,7 +582,9 @@ impl Renderer {
             // Los recursos atados no pueden ser destino de Direct2D en el proximo cuadro.
             self.ctx.PSSetShaderResources(0, Some(&[None, None, None]));
             self.ui_draw(quads)?;
-            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            if let Some(swap) = &self.swap {
+                swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            }
         }
         Ok(())
     }
