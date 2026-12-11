@@ -59,11 +59,11 @@
     }
   });
 
-  // Con las pestañas locales en Etherm, Etherm arranca ya (sin ventanas propias): asi la
-  // primera tambien abre al instante.
+  // Con las pestañas locales en Etherm, Etherm arranca con Ethereon (sin ventanas propias): el
+  // primer panel tarda ~200 ms mas si Etherm recien arranca (prepara la GPU), despues ~15 ms.
   $effect(() => {
     void prefs.term.localEngine;
-    if (app.status?.unlocked) localInEtherm().then((yes) => yes && prestart());
+    localInEtherm().then((yes) => yes && prestart());
   });
 
   async function shellOnStart() {

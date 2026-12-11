@@ -131,10 +131,20 @@ mod win {
         let id = v["id"].as_u64().unwrap_or(0);
         let rect = |v: &Value| -> [i32; 4] {
             let a = v.as_array().cloned().unwrap_or_default();
-            let n = |i: usize| a.get(i).and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+            // Etherm acepta fracciones (redondea los bordes).
+            let n = |i: usize| a.get(i).and_then(|x| x.as_f64()).unwrap_or(0.0).round() as i32;
             [n(0), n(1), n(2), n(3)]
         };
-        match v["op"].as_str().unwrap_or("") {
+        // Como Etherm: un id que no existe es un error, y abrir uno que ya existe tambien.
+        let op = v["op"].as_str().unwrap_or("");
+        let known = hwnd_of(id).is_some();
+        if op == "open" && known {
+            return emit(json!({ "ev": "error", "id": id, "message": format!("pane {id} already exists") }));
+        }
+        if matches!(op, "reparent" | "bounds" | "visible" | "holes" | "focus" | "input" | "close") && !known {
+            return emit(json!({ "ev": "error", "id": id, "message": format!("no pane {id}") }));
+        }
+        match op {
             "open" => {
                 // La ventana de Ethereon de este panel; sin `parent`, la de `--embed`.
                 let parent = v["parent"].as_u64().map(|p| HWND(p as isize as *mut _)).unwrap_or_else(|| PARENT.with(|p| *p.borrow()));
@@ -283,28 +293,26 @@ mod win {
         }
     }
 
-    /// El nombre de la combinacion, como lo manda Ethereon en `keys`: "ctrl+shift+t", "ctrl+tab",
-    /// "ctrl+shift+left", "ctrl+1", "ctrl+,".
-    fn chord(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> Option<String> {
-        let key = match vk {
-            0x41..=0x5A => ((vk as u8 - 0x41 + b'a') as char).to_string(),
-            0x30..=0x39 => ((vk as u8) as char).to_string(),
-            0x70..=0x87 => format!("f{}", vk - 0x6F),
-            0x09 => "tab".into(),
-            0x0D => "enter".into(),
-            0x1B => "escape".into(),
-            0x20 => "space".into(),
-            0x25 => "left".into(),
-            0x26 => "up".into(),
-            0x27 => "right".into(),
-            0x28 => "down".into(),
-            0x21 => "pageup".into(),
-            0x22 => "pagedown".into(),
-            0x23 => "end".into(),
-            0x24 => "home".into(),
-            0x2D => "insert".into(),
-            0x2E => "delete".into(),
-            0x08 => "backspace".into(),
+    /// El nombre de la tecla como lo escribe Ethereon ("T", "1", "F5", "Tab", "ArrowLeft", ",").
+    fn key_name(vk: u32) -> Option<String> {
+        Some(match vk {
+            0x41..=0x5A | 0x30..=0x39 => ((vk as u8) as char).to_string(),
+            0x70..=0x87 => format!("F{}", vk - 0x6F),
+            0x09 => "Tab".into(),
+            0x0D => "Enter".into(),
+            0x1B => "Escape".into(),
+            0x20 => "Space".into(),
+            0x25 => "ArrowLeft".into(),
+            0x26 => "ArrowUp".into(),
+            0x27 => "ArrowRight".into(),
+            0x28 => "ArrowDown".into(),
+            0x21 => "PageUp".into(),
+            0x22 => "PageDown".into(),
+            0x23 => "End".into(),
+            0x24 => "Home".into(),
+            0x2D => "Insert".into(),
+            0x2E => "Delete".into(),
+            0x08 => "Backspace".into(),
             0xBC => ",".into(),
             0xBE => ".".into(),
             0xBD => "-".into(),
@@ -317,31 +325,27 @@ mod win {
             0xDC => "\\".into(),
             0xC0 => "`".into(),
             _ => return None,
-        };
-        let mut parts: Vec<String> = vec![];
-        if ctrl {
-            parts.push("ctrl".into());
-        }
-        if alt {
-            parts.push("alt".into());
-        }
-        if shift {
-            parts.push("shift".into());
-        }
-        if win {
-            parts.push("win".into());
-        }
-        parts.push(key);
+        })
+    }
+
+    /// La combinacion en el formato de Ethereon (el de `keys`): "Ctrl+Shift+T", "Ctrl+Tab",
+    /// "Ctrl+Shift+ArrowLeft", "Ctrl+1", "Ctrl+,". Modificadores en orden Ctrl, Alt, Shift, Win.
+    fn chord(vk: u32, mods: u32) -> Option<String> {
+        let names = [(1, "Ctrl"), (2, "Alt"), (4, "Shift"), (8, "Win")];
+        let mut parts: Vec<String> = names.iter().filter(|(b, _)| mods & b != 0).map(|(_, m)| m.to_string()).collect();
+        parts.push(key_name(vk)?);
         Some(parts.join("+"))
     }
 
-    /// Si la combinacion es de Ethereon, se le devuelve y no se escribe.
+    /// Si la combinacion es de Ethereon, se le devuelve y no se escribe. "…+Arrows" toma las
+    /// cuatro flechas y devuelve la que se apreto (como Etherm).
     fn key_down(hwnd: HWND, vk: u32, mods: u32) -> bool {
-        let Some(c) = chord(vk, mods & 1 != 0, mods & 2 != 0, mods & 4 != 0, mods & 8 != 0) else { return false };
+        let Some(c) = chord(vk, mods) else { return false };
+        let arrows = (0x25..=0x28).contains(&vk).then(|| c.rsplit_once('+').map(|(m, _)| format!("{m}+Arrows")).unwrap_or("Arrows".into()));
         let id = ST.with(|s| {
             let s = s.borrow();
             let p = s.panes.get(&(hwnd.0 as isize))?;
-            s.keys.contains(&c).then_some(p.id)
+            (s.keys.contains(&c) || arrows.as_ref().is_some_and(|a| s.keys.contains(a))).then_some(p.id)
         });
         match id {
             Some(id) => {
@@ -351,7 +355,6 @@ mod win {
             None => false,
         }
     }
-
     fn held(vk: u16) -> bool {
         unsafe { GetKeyState(vk as i32) < 0 }
     }
@@ -418,10 +421,10 @@ mod win {
                 let (vk, mods) = (wp.0 as u32, lp.0 as u32);
                 if !key_down(hwnd, vk, mods) && mods & 3 == 0 {
                     // Sin Ctrl ni Alt, como si se escribiera la letra.
-                    let c = chord(vk, false, false, false, false).unwrap_or_default();
-                    let c = if c == "enter" { "\r".to_string() } else if c == "space" { " ".to_string() } else { c };
+                    let c = key_name(vk).unwrap_or_default();
+                    let c = if c == "Enter" { "\r".to_string() } else if c == "Space" { " ".to_string() } else { c };
                     for ch in c.chars().filter(|_| c.chars().count() == 1) {
-                        typed(hwnd, if mods & 4 != 0 { ch.to_ascii_uppercase() } else { ch });
+                        typed(hwnd, if mods & 4 != 0 { ch } else { ch.to_ascii_lowercase() });
                     }
                 }
                 LRESULT(0)

@@ -408,6 +408,7 @@ pub fn run() {
             window::window_at,
             window::drag_hover,
             window::window_glass,
+            window::window_test_mode,
             terminal::term_open_local,
             terminal::local_shells,
             etherm::etherm_info,

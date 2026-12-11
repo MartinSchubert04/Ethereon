@@ -120,7 +120,8 @@ function moveMods(): string[] {
   const b = prefs.binds.movePane;
   return b ? b.split("+").slice(0, -1) : [];
 }
-const heldMods = (e: KeyboardEvent) => [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Win"].filter(Boolean);
+type Mods = Pick<KeyboardEvent, "ctrlKey" | "altKey" | "shiftKey" | "metaKey">;
+const heldMods = (e: Mods) => [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Win"].filter(Boolean);
 
 /** La terminal vecina de `from` hacia `side`: la que esta pegada (o la mas cercana) y, entre
  *  esas, la que contiene la altura o columna recordada; si ninguna, la de arriba o izquierda. */
@@ -212,8 +213,10 @@ function cancelMove() {
   drop.edge = null;
 }
 
-/** Se soltaron los modificadores: ahi recien se mueve. */
-function onKeyUp(e: KeyboardEvent) {
+/** Se soltaron los modificadores: ahi recien se mueve. Tambien con el mouse o la tecla
+ *  siguiente: si el movimiento empezo en un panel de Etherm y los modificadores se soltaron
+ *  antes de que el foco llegara al WebView, el soltar no se ve (Etherm no lo avisa). */
+function onKeyUp(e: Mods) {
   if (!moving) return;
   if (heldMods(e).join("+") === moveMods().join("+")) return;
   const m = moving;
@@ -266,6 +269,7 @@ function onKey(e: KeyboardEvent) {
     return;
   }
   // Mover la terminal del mosaico: tambien antes del filtro de "escribiendo".
+  if (moving && e.key !== "Escape" && !ARROW_SIDE[e.key] && !["Control", "Shift", "Alt", "Meta"].includes(e.key)) onKeyUp(e);
   if (moving && e.key === "Escape") {
     cancelMove();
     app.focusTick++;
@@ -354,6 +358,8 @@ export function installShortcuts() {
   // En captura: llega antes que xterm, que si no se queda con las teclas.
   window.addEventListener("keydown", onKey, true);
   window.addEventListener("keyup", onKeyUp, true);
+  window.addEventListener("pointermove", (e) => moving && onKeyUp(e), true);
+  window.addEventListener("pointerdown", (e) => moving && onKeyUp(e), true);
   // Si la ventana pierde el foco con los modificadores apretados, el soltar no llega aca.
   window.addEventListener("blur", cancelMove);
 }

@@ -173,13 +173,18 @@ pub fn embed_shell(shell: Option<&str>) -> Option<String> {
     shell.filter(|s| matches!(*s, "pwsh" | "powershell" | "cmd" | "wsl" | "gitbash")).map(str::to_string)
 }
 
-/// Combinaciones de teclas que Etherm no usa y le devuelve a Ethereon ("ctrl+t"). Se limpian:
-/// minusculas, sin repetir, sin vacias.
+/// Las de Etherm: sus settings, copiar, pegar, buscar y su paleta. Aunque Ethereon tenga un
+/// atajo igual, adentro de un panel de Etherm las usa Etherm.
+const ETHERM_OWN: [&str; 5] = ["Ctrl+,", "Ctrl+C", "Ctrl+V", "Ctrl+F", "Ctrl+Shift+P"];
+
+/// Combinaciones de teclas que Etherm le devuelve a Ethereon, en su formato ("Ctrl+Shift+T",
+/// "Ctrl+Tab", "Ctrl+Shift+Arrows"): Etherm las devuelve tal cual (las flechas, con la que se
+/// apreto). Sin repetir, sin vacias y sin las de Etherm.
 pub fn clean_chords(chords: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for c in chords {
-        let c = c.trim().to_lowercase();
-        if !c.is_empty() && !out.contains(&c) {
+        let c = c.trim().to_string();
+        if !c.is_empty() && !out.contains(&c) && !ETHERM_OWN.iter().any(|o| o.eq_ignore_ascii_case(&c)) {
             out.push(c);
         }
     }
@@ -549,7 +554,7 @@ mod tests {
         assert_eq!(Op::Blur.line(), "{\"op\":\"blur\"}\n");
         assert_eq!(Op::Quit.line(), "{\"op\":\"quit\"}\n");
         assert_eq!(Op::Holes { id: 1, rects: vec![] }.line(), "{\"op\":\"holes\",\"id\":1,\"rects\":[]}\n");
-        assert_eq!(Op::Keys { chords: vec!["ctrl+t".into()] }.line(), "{\"op\":\"keys\",\"chords\":[\"ctrl+t\"]}\n");
+        assert_eq!(Op::Keys { chords: vec!["Ctrl+T".into()] }.line(), "{\"op\":\"keys\",\"chords\":[\"Ctrl+T\"]}\n");
         assert_eq!(Op::Input { id: 3, text: "a\"b\n".into() }.line(), "{\"op\":\"input\",\"id\":3,\"text\":\"a\\\"b\\n\"}\n");
         // Ida y vuelta: lo que se manda se vuelve a leer igual (el host falso lo usa).
         assert_eq!(serde_json::from_str::<Op>(&l).unwrap(), open);
@@ -598,7 +603,10 @@ mod tests {
         assert_eq!(embed_shell(Some("default")), None);
         assert_eq!(embed_shell(Some("rm -rf")), None);
         assert_eq!(embed_shell(None), None);
-        assert_eq!(clean_chords(vec!["Ctrl+T".into(), " ctrl+t".into(), "".into(), "ctrl+tab".into()]), ["ctrl+t", "ctrl+tab"]);
+        assert_eq!(
+            clean_chords(vec!["Ctrl+T".into(), " Ctrl+T".into(), "".into(), "Ctrl+Tab".into(), "Ctrl+,".into(), "ctrl+c".into(), "Ctrl+Shift+Arrows".into()]),
+            ["Ctrl+T", "Ctrl+Tab", "Ctrl+Shift+Arrows"]
+        );
     }
 
     #[test]

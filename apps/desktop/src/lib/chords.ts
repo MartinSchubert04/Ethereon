@@ -1,29 +1,7 @@
-// Atajos de Ethereon como los nombra el protocolo de Etherm: "ctrl+shift+t", "ctrl+tab",
-// "ctrl+shift+left", "ctrl+1", "ctrl+,". Minusculas, modificadores en el orden ctrl, alt, shift,
-// win; flechas "left/right/up/down"; el resto por su nombre ("tab", "f5", "pageup", "space") o
-// su caracter. Etherm devuelve esas combinaciones (evento "key") y aca se vuelven teclas para
-// los atajos de siempre (lib/shortcuts.ts).
-
-const MODS = ["ctrl", "alt", "shift", "win"] as const;
-
-/** Nombre de tecla de Ethereon (comboOf) -> nombre del protocolo. */
-const TO_CHORD: Record<string, string> = {
-  ArrowLeft: "left",
-  ArrowRight: "right",
-  ArrowUp: "up",
-  ArrowDown: "down",
-};
-
-/** "Ctrl+Shift+T" -> ["ctrl+shift+t"]. "Ctrl+Shift+Arrows" (mover panel) da las cuatro flechas. */
-export function chordsOf(combo: string): string[] {
-  if (!combo) return [];
-  const parts = combo.split("+");
-  const key = parts.pop()!;
-  const mods = MODS.filter((m) => parts.some((p) => p.toLowerCase() === m));
-  const keys = key === "Arrows" ? ["left", "right", "up", "down"] : [TO_CHORD[key] ?? key.toLowerCase()];
-  return keys.map((k) => [...mods, k].join("+"));
-}
-
+// Atajos de Ethereon para Etherm. El protocolo usa el mismo formato que los atajos de Ethereon
+// ("Ctrl+Shift+T", "Ctrl+Tab", "Ctrl+1", "Ctrl+Shift+Arrows"): Etherm devuelve cada combinacion
+// tal cual (evento "key"), salvo "…+Arrows", que vuelve con la flecha apretada
+// ("Ctrl+Shift+ArrowRight"). Aca se vuelven teclas para los atajos de siempre (lib/shortcuts.ts).
 /** Teclas cuyo `code` no sale del nombre (comboOf las lee por `code`). */
 const CODES: Record<string, string> = {
   ",": "Comma",
@@ -61,8 +39,8 @@ const NAMED: Record<string, string> = {
   pause: "Pause",
 };
 
-/** La tecla que corresponde a una combinacion de Etherm (para un KeyboardEvent). Acepta los
- *  modificadores en cualquier orden y mayusculas. */
+/** La tecla que corresponde a una combinacion que devolvio Etherm (para un KeyboardEvent).
+ *  Acepta los modificadores en cualquier orden y mayusculas. */
 export function keyOfChord(chord: string): KeyboardEventInit | null {
   const parts = chord.toLowerCase().split("+");
   // "ctrl++" no existe (se llama "="), pero por las dudas: el ultimo vacio es el "+".

@@ -220,7 +220,8 @@ async function take() {
   app.view = "terminal";
   const w = getCurrentWindow();
   await w.show();
-  await w.setFocus();
+  // Una copia de prueba (ETHEREON_TEST) nunca se pone adelante.
+  if (!(await invoke<boolean>("window_test_mode").catch(() => false))) await w.setFocus();
 }
 
 // ---- sesion de antes de actualizar

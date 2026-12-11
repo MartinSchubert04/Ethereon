@@ -41,7 +41,12 @@
       me().alive = true;
     } else if (e.ev === "cwd") seenCwd(e.path);
     else if (e.ev === "focus") pickedHere();
-    else if (e.ev === "exit") shellEnded();
+    else if (e.ev === "exit") {
+      // Si no llego a arrancar (Etherm avisa "error" y despues "exit" -1), la pestaña queda
+      // con el error, para poder leerlo y reintentar.
+      if (phase === "ready") shellEnded();
+      else failed();
+    }
     else if (e.ev === "error") {
       if (phase !== "ready") ended(e.message);
       else toast(`Etherm: ${e.message}`, true);
@@ -78,6 +83,14 @@
     if (top()) ended("The shell ended.");
   }
 
+  /** La shell no arranco: se cierra el panel de Etherm, la pestaña queda con el motivo. */
+  function failed() {
+    const was = id;
+    lost();
+    if (was) close(was);
+    ended(why || "The shell could not start.");
+  }
+
   function lost() {
     id = 0;
     owner = null;
@@ -92,6 +105,7 @@
 
   /** Abre el panel: toma el que trae la pestaña (de otro panel o de otra ventana) o uno nuevo. */
   async function start() {
+    if (id) failed(); // "Reopen" antes de que Etherm avisara el final del anterior
     phase = "starting";
     why = "";
     const m = me();
@@ -176,9 +190,10 @@
     height: 100%;
     padding: 12px;
   }
+  /* Sin relleno: Etherm dibuja el suyo, su ventana va justo adentro del borde. */
   .term {
     height: 100%;
-    padding: 6px;
+    padding: 0;
     background: var(--term-bg);
     overflow: hidden;
   }

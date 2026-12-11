@@ -10,7 +10,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, errText, type EthermEvent, type EthermRect } from "./api";
-import { chordsOf } from "./chords";
 import { onOverlays, overlayRect, overlays } from "./overlay";
 import { prefs } from "./prefs.svelte";
 import { movingPane, runChord } from "./shortcuts";
@@ -231,6 +230,12 @@ function init() {
     const p = panes.get(ev.id!);
     if (!p) return;
     if (ev.ev === "key") return onKey(ev.id, ev.chord);
+    // "ready" tambien llega despues de mudarlo de ventana (`reparent`), que le borra los
+    // huecos (y puede darle otra ventana nativa): se vuelven a mandar.
+    if (ev.ev === "ready") {
+      p.sent.holes = "";
+      kick();
+    }
     p.on(ev);
   });
   // El WebView recupero el foco (se hizo clic en la interfaz): Etherm deja de mostrar el
@@ -270,20 +275,22 @@ function overlaysOpen() {
   return false;
 }
 
-/** Las combinaciones de Ethereon que funcionan tambien dentro de un panel de Etherm. El resto
- *  (copiar, pegar, buscar, Ctrl R, Ctrl ,) son de Etherm. Pasar a la terminal siguiente y moverla
- *  solo si la pestaña tiene varias: si no, Shift Tab y Ctrl Shift flechas son de la shell. */
+/** Las combinaciones de Ethereon que funcionan tambien dentro de un panel de Etherm, en el
+ *  formato de Settings ("Ctrl+Shift+T", "Ctrl+Shift+Arrows"), que es el del protocolo. El resto
+ *  (copiar, pegar, buscar, Ctrl R) son de Etherm; Ctrl , Ctrl C, Ctrl V, Ctrl F y Ctrl Shift P
+ *  nunca se piden (etherm.rs las saca). Pasar a la terminal siguiente y moverla solo si la
+ *  pestaña tiene varias: si no, Shift Tab y Ctrl Shift flechas son de la shell. */
 export function forwardedChords(): string[] {
   const b = prefs.binds;
-  const out = [b.newTab, b.newLocal, b.openEtherm, b.closeTabAnywhere, b.nextTab, b.prevTab, b.lock].flatMap(chordsOf);
-  if (!prefs.term.ctrlWToShell) out.push(...chordsOf(b.closeTab));
-  for (let i = 1; i <= 9; i++) out.push(`ctrl+${i}`);
+  const out = [b.newTab, b.newLocal, b.openEtherm, b.closeTabAnywhere, b.nextTab, b.prevTab, b.lock];
+  if (!prefs.term.ctrlWToShell) out.push(b.closeTab);
+  for (let i = 1; i <= 9; i++) out.push(`Ctrl+${i}`);
   const t = app.terms.find((x) => x.key === app.activeTerm);
   if ((t?.members?.length ?? 0) > 1) {
-    out.push(...chordsOf(b.nextPane));
-    if (t?.layout) out.push(...chordsOf(b.movePane));
+    out.push(b.nextPane);
+    if (t?.layout) out.push(b.movePane);
   }
-  return [...new Set(out)];
+  return [...new Set(out.filter(Boolean))];
 }
 
 /** Arranca Etherm antes del primer panel (si las pestañas locales son de Etherm). */
