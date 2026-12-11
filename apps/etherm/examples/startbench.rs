@@ -144,10 +144,18 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, l: LPARAM) -> BOOL {
     true.into()
 }
 
+/// `--desktop`: el escritorio aparte donde corre la terminal (0 = el del usuario).
+static DESKTOP: AtomicIsize = AtomicIsize::new(0);
+
 fn all_windows() -> Vec<isize> {
     let mut v: Vec<isize> = Vec::new();
     unsafe {
-        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut v as *mut _ as isize));
+        let d = DESKTOP.load(Ordering::Acquire);
+        if d != 0 {
+            let _ = windows::Win32::System::StationsAndDesktops::EnumDesktopWindows(Some(windows::Win32::System::StationsAndDesktops::HDESK(d as *mut _)), Some(enum_cb), LPARAM(&mut v as *mut _ as isize));
+        } else {
+            let _ = EnumWindows(Some(enum_cb), LPARAM(&mut v as *mut _ as isize));
+        }
     }
     v
 }
@@ -309,6 +317,10 @@ struct Args {
     old_shell: bool,
     /// Etherm de repuesto: la ventana ya existe oculta y la shell ya esta abierta.
     reuse: bool,
+    /// Escritorio aparte (CreateDesktop) donde se lanza la terminal: nunca se ve ni le puede sacar
+    /// el foco al usuario. Para Windows Terminal, que no respeta "minimizada sin activar" y se
+    /// activa sola. Ahi no hay hook de WinEvent: la ventana se busca cada 5 ms.
+    desktop: Option<String>,
     /// Sin lanzar nada: WM_HOTKEY al repuesto oculto (el atajo global).
     hotkey: bool,
     /// Donde anota el repuesto la traza del atajo (su ETHERM_HOTKEY_TRACE).
@@ -337,6 +349,7 @@ fn parse() -> Args {
         old_shell: false,
         reuse: false,
         hotkey: false,
+        desktop: None,
         hotkey_trace: None,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -384,6 +397,7 @@ fn parse() -> Args {
                 a.old_shell = true;
                 step = 1;
             }
+            "--desktop" => a.desktop = Some(v(i)),
             "--hotkey" => {
                 a.hotkey = true;
                 a.reuse = true;
@@ -461,6 +475,14 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
 
     // Con --reuse solo cuentan las visibles: la del repuesto existe oculta y vale cuando aparece.
     *EXCLUDE.lock().unwrap() = all_windows().into_iter().filter(|&h| !a.reuse || unsafe { IsWindowVisible(HWND(h as *mut _)) }.as_bool()).collect();
+    if a.desktop.is_some() {
+        // Las del escritorio del usuario tampoco son de la prueba (para guard_foreground).
+        let mut mine: Vec<isize> = Vec::new();
+        unsafe {
+            let _ = EnumWindows(Some(enum_cb), LPARAM(&mut mine as *mut _ as isize));
+        }
+        EXCLUDE.lock().unwrap().extend(mine);
+    }
     FOUND.store(0, Ordering::Release);
     SHOW_T.store(0, Ordering::Release);
     FORCED_MIN.store(0, Ordering::Release);
@@ -531,7 +553,14 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
         (t0, pid)
     } else {
         let mut cmd: Vec<u16> = a.cmd.encode_utf16().chain(std::iter::once(0)).collect();
-        let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, dwFlags: STARTF_USESHOWWINDOW, wShowWindow: a.show, ..Default::default() };
+        let mut desk: Vec<u16> = a.desktop.as_deref().map(|d| format!("WinSta0\\{d}")).unwrap_or_default().encode_utf16().chain(std::iter::once(0)).collect();
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: a.show,
+            lpDesktop: if a.desktop.is_some() { PWSTR(desk.as_mut_ptr()) } else { PWSTR::null() },
+            ..Default::default()
+        };
         let mut pi = PROCESS_INFORMATION::default();
         ARMED.store(1, Ordering::Release);
         let t0 = qpc();
@@ -682,6 +711,12 @@ fn stats(v: &mut [f64]) -> String {
 
 fn main() {
     let a = parse();
+    if let Some(d) = &a.desktop {
+        use windows::Win32::System::StationsAndDesktops::{CreateDesktopW, DESKTOP_CONTROL_FLAGS};
+        // Todos los permisos de escritorio (GENERIC_ALL no alcanza para enumerar ventanas en algunos casos).
+        let h = unsafe { CreateDesktopW(&windows::core::HSTRING::from(d.as_str()), None, None, DESKTOP_CONTROL_FLAGS(0), 0x01FF | 0x000F_0000, None) }.expect("CreateDesktop");
+        DESKTOP.store(h.0 as isize, Ordering::Release);
+    }
     *CLASS.lock().unwrap() = a.class.clone();
     hook_thread();
     let f = freq();
