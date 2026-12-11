@@ -185,7 +185,9 @@ only registers a one-shot timer event (~10 ms) and applies the rest once PSReadL
 keys, right after the first prompt is on screen (keys typed meanwhile are processed afterwards, with
 the new bindings). A custom prompt has to be in place before the first prompt, so that case runs
 inline (a second `oh-my-posh init`, from a cached line like the profile's). `bench/shell-settings.ps1`
-measures the four cases against a copy of the profile.
+measures the four cases against a copy of the profile. Prompt on screen, release, medians of 12 on
+the desktop while it was busy (~65 % CPU from other programs): profile copy 922 ms, with the block
+931 ms, plus PSReadLine options and recipes 969 ms, plus a custom prompt 1039 ms.
 
 ## Window and tabs
 
