@@ -11,7 +11,7 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 
 use crate::config::Palette;
-use crate::emu::{image_cell, xterm256, Emu, IMAGE_CELL};
+use crate::emu::{cell_mark, image_cell, is_mark_char, xterm256, Emu, Mark, IMAGE_CELL};
 use crate::highlight::{Highlighter, Tone};
 use crate::render::{flag, GpuCell, Renderer, BOLD, ITALIC};
 
@@ -121,6 +121,7 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
     let selection = content.selection;
     let mut prev_slot = 0u32;
     let mut text = String::new();
+    let mut marks: Vec<(usize, Mark)> = Vec::new();
 
     for item in content.display_iter {
         let row = item.point.line.0 + offset;
@@ -129,6 +130,11 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
         }
         let i = row as usize * cols + item.point.column.0;
         let cell = item.cell;
+        if cell.extra.is_some() && marks.last().is_none_or(|m| m.0 != row as usize) {
+            if let Some(m) = cell_mark(cell) {
+                marks.push((row as usize, m));
+            }
+        }
         let f = cell.flags;
         let bold = f.contains(Flags::BOLD);
         let mut fg = res.color(cell.fg, bold);
@@ -183,7 +189,7 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
             text.clear();
             text.push(cell.c);
             if let Some(z) = zw {
-                text.extend(z.iter());
+                text.extend(z.iter().filter(|c| !is_mark_char(**c)));
             }
             let style = (if bold { BOLD } else { 0 }) | (if f.contains(Flags::ITALIC) { ITALIC } else { 0 });
             g.glyph = r.glyph(&text, style, wide);
@@ -356,6 +362,7 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
         fill(out, cols, row, col0, w, pal.bg, pal.accent, r);
         put(out, cols, row, col0 + 1, m, pal.bg, pal.accent, r);
     }
+    emu.visible_marks = marks;
 }
 
 fn fill(out: &mut [GpuCell], cols: usize, row: usize, col: usize, n: usize, fg: u32, bg: u32, _r: &mut Renderer) {

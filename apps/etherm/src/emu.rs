@@ -9,6 +9,12 @@
 //!   esas celdas y dibuja el pedazo de imagen que les toca (10x20 pixeles por celda, la escala
 //!   de Windows Terminal, para que los splash de athanor midan lo mismo).
 //! - **OSC 7 y OSC 9;9** (directorio actual): se leen para abrir ventanas nuevas en la misma carpeta.
+//! - **OSC 133** (marcas de la shell, como Windows Terminal, VS Code, WezTerm y Ghostty): `A` empieza
+//!   el prompt, `B` lo termina, `C` arranca el comando y `D;codigo` lo termina. La marca vive en la
+//!   grilla, igual que las imagenes: un caracter de ancho cero (plano 16, privado) en la primera
+//!   celda que se escribe despues de `A`. Asi se desplaza, pasa al historial, se acomoda al cambiar
+//!   el ancho y se borra con `Clear-Host` sin seguimiento aparte. `D` le pone el resultado (bien o
+//!   mal) a la marca del prompt anterior.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Color, Handler, NamedColor, Processor, Rgb, StdSyncHandler};
 use alacritty_terminal::grid::Dimensions;
@@ -155,6 +162,60 @@ struct Scan {
     osc: Vec<u8>,
 }
 
+/// Marcas de prompt (OSC 133) como caracteres de ancho cero. Van al final del plano 16: las celdas
+/// de imagen tambien usan ese plano, pero como caracter de la celda, y el copiado ya lo saca entero.
+const MARK_BASE: u32 = 0x10FFF0;
+/// La que `A` deja en la plantilla del cursor hasta que se escribe la primera celda del prompt.
+const MARK_FRESH: char = '\u{10FFF3}';
+
+/// Una marca de prompt y como termino su comando.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// Sin resultado: el prompt actual, un comando que sigue corriendo o uno que no se corrio.
+    Prompt,
+    Ok,
+    Err,
+}
+
+impl Mark {
+    fn char(self) -> char {
+        char::from_u32(MARK_BASE + self as u32).unwrap_or(MARK_FRESH)
+    }
+}
+
+/// Si el caracter es una marca de prompt (para sacarlas del texto que se dibuja).
+pub fn is_mark_char(c: char) -> bool {
+    (MARK_BASE..=MARK_FRESH as u32).contains(&(c as u32))
+}
+
+/// La marca de prompt de la celda, si tiene.
+pub fn cell_mark(cell: &Cell) -> Option<Mark> {
+    cell.extra.as_ref()?;
+    cell.zerowidth()?.iter().find_map(|&c| match (c as u32).wrapping_sub(MARK_BASE) {
+        0 => Some(Mark::Prompt),
+        1 => Some(Mark::Ok),
+        2 => Some(Mark::Err),
+        _ => None,
+    })
+}
+
+fn has_fresh(cell: &Cell) -> bool {
+    cell.extra.is_some() && cell.zerowidth().is_some_and(|z| z.contains(&MARK_FRESH))
+}
+
+/// Cambia la marca de la celda (None la saca) y deja el resto de lo que tenia (otros caracteres de
+/// ancho cero, color de subrayado, enlace).
+fn set_cell_mark(cell: &mut Cell, mark: Option<char>) {
+    let zw: Vec<char> = cell.zerowidth().unwrap_or(&[]).iter().copied().filter(|c| !is_mark_char(*c)).collect();
+    let (ul, link) = (cell.underline_color(), cell.hyperlink());
+    cell.extra = None;
+    cell.set_underline_color(ul);
+    cell.set_hyperlink(link);
+    for c in zw.into_iter().chain(mark) {
+        cell.push_zerowidth(c);
+    }
+}
+
 pub struct Emu {
     pub term: Term<Listener>,
     parser: Processor<StdSyncHandler>,
@@ -162,6 +223,15 @@ pub struct Emu {
     pub images: Images,
     /// Carpeta actual de la shell (OSC 7 u OSC 9;9), para abrir otra ventana ahi.
     pub cwd: Option<String>,
+    /// Llego OSC 133;A y la marca espera en la plantilla del cursor (ver `settle`).
+    marking: bool,
+    /// Cuantas veces se llamo `feed` (para saber si la lista de marcas sigue valiendo).
+    feeds: u64,
+    /// Todas las marcas (linea de la grilla, marca), de arriba hacia abajo, y para que estado de la
+    /// grilla se calcularon (`feeds`, columnas, filas, historial).
+    marks: ((u64, usize, usize, usize), Vec<(i32, Mark)>),
+    /// Las marcas de las filas que se ven en el ultimo cuadro (fila, marca); las anota view.rs.
+    pub visible_marks: Vec<(usize, Mark)>,
 }
 
 /// Tamano de la grilla para `Term::new` y `resize`.
@@ -193,7 +263,58 @@ impl Emu {
             scan: Scan { st: St::Ground, held: Vec::new(), six: Vec::new(), osc: Vec::new() },
             images: Images { map: HashMap::new(), next: 0, bytes: 0 },
             cwd: None,
+            marking: false,
+            feeds: 0,
+            marks: ((u64::MAX, 0, 0, 0), Vec::new()),
+            visible_marks: Vec::new(),
         }
+    }
+
+    /// Las marcas de prompt de toda la grilla (historial incluido), de arriba hacia abajo: (linea,
+    /// marca), con las lineas como las de `Term` (negativas en el historial). Se recorre la grilla
+    /// solo si cambio desde la ultima vez.
+    pub fn marks(&mut self) -> &[(i32, Mark)] {
+        let g = self.term.grid();
+        let key = (self.feeds, g.columns(), g.screen_lines(), g.history_size());
+        if self.marks.0 != key {
+            let mut list = Vec::new();
+            let cols = g.columns();
+            for l in g.topmost_line().0..=g.bottommost_line().0 {
+                let row = &g[Line(l)];
+                if let Some(m) = (0..cols).find_map(|c| cell_mark(&row[Column(c)])) {
+                    list.push((l, m));
+                }
+            }
+            self.marks = (key, list);
+        }
+        &self.marks.1
+    }
+
+    /// La salida del comando del prompt de la linea `line`: desde la linea que sigue al comando
+    /// (que puede ocupar varias lineas partidas) hasta antes del prompt siguiente (o del cursor),
+    /// sin las lineas vacias del final.
+    pub fn output_of(&mut self, line: i32) -> Option<(i32, i32)> {
+        let next = self.marks().iter().map(|m| m.0).find(|&l| l > line);
+        let term = &self.term;
+        let g = term.grid();
+        let last = term.last_column();
+        let mut start = line;
+        while start < g.bottommost_line().0 && g[Line(start)][last].flags.contains(Flags::WRAPLINE) {
+            start += 1;
+        }
+        start += 1;
+        let mut end = match next {
+            Some(n) => n - 1,
+            None => g.cursor.point.line.0,
+        };
+        let empty = |l: i32| (0..term.columns()).all(|c| {
+            let cell = &g[Line(l)][Column(c)];
+            (cell.c == ' ' || cell.c == '\0') && cell.extra.is_none()
+        });
+        while end >= start && empty(end) {
+            end -= 1;
+        }
+        (end >= start).then_some((start, end))
     }
 
     /// Termina una actualizacion sincronizada (DECSET 2026) que vencio sin su cierre.
@@ -208,7 +329,8 @@ impl Emu {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        let Emu { term, parser, scan, images, cwd } = self;
+        let Emu { term, parser, scan, images, cwd, marking, feeds, .. } = self;
+        *feeds += 1;
         let n = bytes.len();
         let mut start = 0usize; // comienzo de lo que todavia no se le paso al parser
         let mut i = 0usize;
@@ -353,7 +475,7 @@ impl Emu {
                             if rest[off] == 0x07 {
                                 parser.advance(term, &bytes[start..i]);
                                 start = i;
-                                osc(cwd, &scan.osc);
+                                osc(term, cwd, marking, &scan.osc);
                                 scan.st = St::Ground;
                             } else {
                                 scan.st = St::OscEsc;
@@ -367,7 +489,7 @@ impl Emu {
                     }
                     parser.advance(term, &bytes[start..i]);
                     start = i;
-                    osc(cwd, &scan.osc);
+                    osc(term, cwd, marking, &scan.osc);
                     scan.st = St::Ground;
                 }
             }
@@ -375,13 +497,90 @@ impl Emu {
         if matches!(scan.st, St::Ground | St::Osc | St::OscEsc) && start < n {
             parser.advance(term, &bytes[start..n]);
         }
+        // La marca de un prompt queda en la primera celda que se escribio desde OSC 133;A.
+        if *marking {
+            settle(term, marking, false);
+        }
     }
 }
 
-/// OSC 7 (`file://host/C:/ruta`) y OSC 9;9 (`"C:\ruta"`): la carpeta actual de la shell.
-fn osc(cwd: &mut Option<String>, body: &[u8]) {
+/// Ubica la marca que dejo OSC 133;A: la primera celda escrita con ella en la plantilla queda como
+/// marca del prompt y las demas (el resto del prompt) se limpian. Si todavia no se escribio nada,
+/// sigue esperando salvo con `force` (llego otra marca: un prompt vacio no lleva marca).
+fn settle(term: &mut Term<Listener>, marking: &mut bool, force: bool) {
+    let g = term.grid_mut();
+    let cur = g.cursor.point.line.0;
+    let (top, cols) = (g.topmost_line().0.max(cur - 20), g.columns());
+    let mut first = true;
+    for l in top..=cur {
+        for c in 0..cols {
+            let cell = &mut g[Line(l)][Column(c)];
+            if has_fresh(cell) {
+                set_cell_mark(cell, first.then_some(Mark::Prompt.char()));
+                first = false;
+            }
+        }
+    }
+    if first && !force {
+        return;
+    }
+    set_cell_mark(&mut g.cursor.template, None);
+    // Un ESC 7 en medio del prompt tambien guardo la plantilla con la marca.
+    if has_fresh(&g.saved_cursor.template) {
+        set_cell_mark(&mut g.saved_cursor.template, None);
+    }
+    *marking = false;
+}
+
+/// OSC 133;D con codigo: el resultado va en la marca del prompt anterior (la ultima de la grilla).
+/// Si esa ya tiene resultado (por ejemplo, `Clear-Host` borro el prompt de este comando), nada.
+fn finish(term: &mut Term<Listener>, ok: bool) {
+    let g = term.grid_mut();
+    let cols = g.columns();
+    let mut l = g.cursor.point.line.0;
+    while l >= g.topmost_line().0 {
+        for c in 0..cols {
+            let cell = &mut g[Line(l)][Column(c)];
+            if let Some(m) = cell_mark(cell) {
+                if m == Mark::Prompt {
+                    set_cell_mark(cell, Some(if ok { Mark::Ok } else { Mark::Err }.char()));
+                }
+                return;
+            }
+        }
+        l -= 1;
+    }
+}
+
+/// OSC 133: marcas de la shell (ver el comentario de arriba). Otros campos (`133;A;cl=m`,
+/// `133;D;0;aid=...`) se ignoran.
+fn osc133(term: &mut Term<Listener>, marking: &mut bool, rest: &str) {
+    let mut parts = rest.split(';');
+    let kind = parts.next().unwrap_or("");
+    if *marking {
+        settle(term, marking, true);
+    }
+    match kind {
+        "A" => {
+            set_cell_mark(&mut term.grid_mut().cursor.template, Some(MARK_FRESH));
+            *marking = true;
+        }
+        "D" => {
+            if let Some(code) = parts.next().and_then(|c| c.trim().parse::<i64>().ok()) {
+                finish(term, code == 0);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// OSC 7 (`file://host/C:/ruta`) y OSC 9;9 (`"C:\ruta"`): la carpeta actual de la shell. OSC 133:
+/// marcas de prompt.
+fn osc(term: &mut Term<Listener>, cwd: &mut Option<String>, marking: &mut bool, body: &[u8]) {
     let s = String::from_utf8_lossy(body);
-    if let Some(url) = s.strip_prefix("7;") {
+    if let Some(rest) = s.strip_prefix("133;") {
+        osc133(term, marking, rest);
+    } else if let Some(url) = s.strip_prefix("7;") {
         let path = url.strip_prefix("file://").unwrap_or(url);
         let path = path.find('/').map(|i| &path[i..]).unwrap_or(path);
         let mut p = percent_decode(path);
@@ -529,6 +728,68 @@ mod tests {
         let (mut e, _rx) = emu();
         e.feed(b"a\x1bP$qm\x1b\\b");
         assert_eq!(text(&e, 0), "ab");
+    }
+
+    fn mark_at(e: &Emu, line: i32, col: usize) -> Option<Mark> {
+        cell_mark(&e.term.grid()[Line(line)][Column(col)])
+    }
+
+    /// Las marcas de las celdas de las lineas 0..n (para ver que haya una sola por prompt).
+    fn all_marks(e: &Emu, n: i32) -> Vec<(i32, usize, Mark)> {
+        let mut v = vec![];
+        for l in 0..n {
+            for c in 0..e.term.columns() {
+                if let Some(m) = mark_at(e, l, c) {
+                    v.push((l, c, m));
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn prompt_marks_osc133() {
+        let (mut e, _rx) = emu();
+        // Como oh-my-posh: D (sin codigo en el primero), A, el prompt con colores, B y un prompt a
+        // la derecha guardando el cursor.
+        e.feed(b"\x1b]133;D\x07\x1b]133;A\x07\x1b[33m@ \x1b[0mMartin \x1b[31m> \x1b[0m\x1b]133;B\x07\x1b7\x1b[1;70Hright\x1b8");
+        assert_eq!(all_marks(&e, 3), vec![(0, 0, Mark::Prompt)]);
+        assert_eq!(text(&e, 0).split_whitespace().next(), Some("@"));
+        assert!(!has_fresh(&e.term.grid().cursor.template));
+        // El comando falla: la marca del prompt queda en rojo y el nuevo prompt lleva la suya.
+        e.feed(b"dir nada\r\nerror\r\n\x1b]133;D;1\x07\x1b]133;A\x07@ Martin > \x1b]133;B\x07");
+        assert_eq!(all_marks(&e, 4), vec![(0, 0, Mark::Err), (2, 0, Mark::Prompt)]);
+        // Bien, con la A partida en dos lecturas y otros campos despues del codigo.
+        e.feed(b"echo hola\r\nhola\r\nhola\r\n\r\n\x1b]133;D;0;aid=7\x07\x1b]133;A\x07");
+        e.feed(b"@ Martin > ");
+        assert_eq!(all_marks(&e, 8), vec![(0, 0, Mark::Err), (2, 0, Mark::Ok), (6, 0, Mark::Prompt)]);
+        assert_eq!(e.marks(), &[(0, Mark::Err), (2, Mark::Ok), (6, Mark::Prompt)]);
+        // La salida de cada comando: sin la linea del comando ni las vacias del final.
+        assert_eq!(e.output_of(0), Some((1, 1)));
+        assert_eq!(e.output_of(2), Some((3, 4)));
+        assert_eq!(e.output_of(6), None);
+        // La marca no cambia el texto (el renderer y el copiado la sacan).
+        assert_eq!(text(&e, 2), "@ Martin > echo hola");
+    }
+
+    #[test]
+    fn prompt_marks_move_with_the_grid() {
+        let (mut e, _rx) = emu();
+        e.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n");
+        for i in 0..30 {
+            e.feed(format!("line {i}\r\n").as_bytes());
+        }
+        e.feed(b"\x1b]133;D;0\x07");
+        // El prompt paso al historial (24 filas) y su marca con el.
+        let marks = e.marks().to_vec();
+        assert_eq!(marks, vec![(-8, Mark::Ok)]);
+        // Clear-Host (pantalla e historial) las borra.
+        e.feed(b"\x1b[2J\x1b[3J\x1b[H");
+        assert!(e.marks().is_empty());
+        // Un prompt vacio (A y B sin nada entre medio) no deja marca colgada en la plantilla.
+        e.feed(b"\x1b]133;A\x07\x1b]133;B\x07texto");
+        assert!(e.marks().is_empty());
+        assert!(!has_fresh(&e.term.grid().cursor.template));
     }
 
     #[test]

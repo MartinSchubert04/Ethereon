@@ -31,6 +31,19 @@ pub struct Palette {
     pub light: bool,
 }
 
+impl Palette {
+    /// Las marcas de prompt (OSC 133) junto al margen y en la barra de desplazamiento: sin
+    /// resultado en el gris de los textos secundarios, bien en el verde y mal en el rojo de la
+    /// paleta (como las de VS Code y Windows Terminal).
+    pub fn mark(&self, m: crate::emu::Mark) -> u32 {
+        match m {
+            crate::emu::Mark::Prompt => self.dim,
+            crate::emu::Mark::Ok => self.ansi[2],
+            crate::emu::Mark::Err => self.ansi[1],
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct Style {
     pub palette: Palette,

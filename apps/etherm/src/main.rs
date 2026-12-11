@@ -20,6 +20,7 @@ mod emu;
 mod glyphs;
 mod highlight;
 mod input;
+mod marks;
 mod os;
 mod pty;
 mod render;
@@ -282,8 +283,9 @@ impl App {
         let tabs: Vec<chrome::Tab> = self.tabs.iter().map(|t| chrome::Tab { label: &t.label, alive: t.exited.is_none() }).collect();
         self.chrome.build(&mut self.renderer, &colors, g, &tabs, self.active, maximized, &mut self.quads);
 
-        // Barra de desplazamiento, adentro del panel.
+        // Barra de desplazamiento, adentro del panel; antes, las marcas de prompt (marks.rs).
         let show_bar = offset > 0 || self.tab().scrollbar_until.is_some_and(|t| t > now);
+        self.mark_quads(show_bar, history);
         if show_bar && history > 0 {
             let top0 = self.grid[1] as f32;
             let h = (self.rows as u32 * m.cell_h) as f32;
@@ -806,6 +808,9 @@ impl App {
                     self.set_font();
                     true
                 }
+                // Prompt anterior / siguiente (marcas OSC 133, ver marks.rs); sin marcas va a la shell.
+                (input::VK_UP, false) => self.jump_prompt(true),
+                (input::VK_DOWN, false) => self.jump_prompt(false),
                 (input::VK_UP, true) => self.scroll(Scroll::Delta(1)),
                 (input::VK_DOWN, true) => self.scroll(Scroll::Delta(-1)),
                 (input::VK_HOME, true) => self.scroll(Scroll::Top),
@@ -936,6 +941,8 @@ impl App {
             return;
         }
         match (button, down) {
+            // Clic en la marca de un prompt (en el margen): selecciona la salida de ese comando.
+            (0, true) if self.mark_click(x, y) => {}
             (0, true) => {
                 unsafe {
                     SetCapture(self.hwnd);
