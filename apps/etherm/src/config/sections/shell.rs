@@ -1,6 +1,6 @@
 //! Lo que lee la shell: `[prompt]` (oh-my-posh), `[psreadline]` y sus subtablas.
 //!
-//! Dueño: paquete D (docs/ETHERM-SETTINGS-PLAN.md §8.2). Todas llevan `apply SHELL`: al cambiar se
+//! Todas llevan `apply SHELL`: al cambiar se
 //! regenera `shell/etherm.ps1` (y `etherm.omp.json`) y las pestañas de PowerShell lo vuelven a leer
 //! con la tecla de recarga (`crate::shell`). Casi todas son `Auto`: `"auto"` es "lo que ponga tu
 //! perfil" (no se escribe nada para esa opcion), asi sin ninguna puesta la sesion es la de siempre.

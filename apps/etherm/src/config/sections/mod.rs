@@ -1,5 +1,5 @@
-//! Las tablas de `etherm.toml`, un archivo por paquete de trabajo (cada uno es dueño del suyo, ver
-//! docs/ETHERM-SETTINGS-PLAN.md §8.2): agregar una opcion es una entrada en el `settings!` de su
+//! Las tablas de `etherm.toml`, un archivo por area (ver
+//! docs/etherm-settings.md): agregar una opcion es una entrada en el `settings!` de su
 //! archivo, sin tocar nada compartido. Una tabla nueva tambien necesita su campo en `Config`
 //! (config/mod.rs).
 

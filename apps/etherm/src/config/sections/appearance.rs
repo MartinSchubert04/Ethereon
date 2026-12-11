@@ -1,7 +1,7 @@
 //! Apariencia: preset y esquema, fuente, cursor, ventana, pestañas y barra de titulo
 //! (`[appearance]`, `[font]`, `[cursor]`, `[window]`, `[tabs]`, `[titlebar]`).
 //!
-//! Dueño: paquete B (docs/ETHERM-SETTINGS-PLAN.md §8.2). Los valores por defecto son el aspecto de
+//! Los valores por defecto son el aspecto de
 //! etherm-v0.3.0, pixel por pixel; todo lo nuevo viene apagado.
 //!
 //! Donde se lee cada cosa:

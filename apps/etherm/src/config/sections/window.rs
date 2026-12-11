@@ -1,8 +1,6 @@
 //! Lo de la aplicacion y sus ventanas que no es apariencia: `[keys]`, `[hotkey]`, `[startup]`,
 //! `[profiles]` y `[profile.<nombre>]` (la tabla `[window]`, tamaño y panel, esta en appearance.rs).
 //!
-//! Dueño: paquete A2 (docs/ETHERM-SETTINGS-PLAN.md §8.2).
-//!
 //! - `[keys]`: solo los atajos que cambian (`"ctrl+shift+t" = "new_tab"`, `{ send = "..." }`,
 //!   `"none"` lo saca); los interpreta keys.rs.
 //! - `[hotkey]`: el atajo global del repuesto (hotkey.rs; el archivo viejo `hotkey` se sigue leyendo

@@ -24,7 +24,7 @@ a single small process remains in the tray that keeps serving the agent.
 | 4 | Full interface with terminal | Svelte 5: Termius-style hosts by group, keychain, rules with "test a command", approvals, agents, audit with verification and export, settings. xterm.js terminal over PTY. Four themes (Default, Warp, Poolsuite FM, Haze) with 25 palettes. Custom title bar with Termius-style tabs, keyboard shortcuts, and the window comes back with the same position, size and maximized state. Import `~/.ssh/config`, key files and Bitwarden; export OpenSSH (Termius), Bitwarden, CSV, JSON and encrypted backup | `svelte-check` clean. Screenshots of each view and of the four themes driving the WebView through DevTools. Terminal tested through the bastion | Done |
 | 5 | Publishing | GitHub repo, CI (`desktop.yml`: tests, types and build), Release by tag with signed installer and automatic updates (`updater.rs`) | The first push runs the full CI | Done. The `TAURI_SIGNING_PRIVATE_KEY` secret is loaded and releases publish `latest.json` |
 | 6 | Serial console | `serial.rs`: second transport (console cable for switches, APs, routers). `Host::transport` (SSH or Serial, old vaults are read as SSH) with port, baud rate, 8N1, prompt pattern, timeout and login and `enable` credentials. Prompt-based `exec` (no exit code: reads up to the prompt, discards the echo, answers `--More--`), one port per host shared between the terminal and the agent, closed on lock. Same rules, approvals, masking and audit; base read-only list for network gear (`show`, `display`, `get`...), replaceable by the host's or group's. Form with SSH / Serial selector and port list; raw terminal | `serial` tests on a fake in-memory port (prompt, pagers, login, `enable`, timeout, truncation) and an end-to-end one in `broker` (login + `enable` + masked command, read-only, no port in `list_hosts`). **Not tested with real hardware**: see "Pending" | Code done; still needs testing with a cable |
-| 7 | Etherm, native terminal | `apps/etherm`: Win32 window + ConPTY + `alacritty_terminal` + a refterm-style Direct3D 11 renderer (glyph atlas, one pixel shader). PowerShell, Git Bash, WSL, cmd. The user's athanor style with live reload, Sixel, output highlighting, links, search, zoom, performance panel. See [apps/etherm/README.md](../apps/etherm/README.md) | Unit tests (`cargo test -p etherm`). Screenshots of the splash, PSReadLine colors, highlighting, selection, links, Unicode/emoji/Nerd icons, Git Bash, WSL with `less`. 16.5 MB `type`: 10.2 s vs 11.5 s in Windows Terminal, 93 vs 129 MB | Phase 3 done (tag `etherm-v0.3.0`, in `main`): global hotkey in the spare (100x), OSC 133 marks, underline color, tab drag; waiting for the user's test |
+| 7 | Etherm, native terminal | `apps/etherm`: Win32 window + ConPTY + `alacritty_terminal` + a refterm-style Direct3D 11 renderer (glyph atlas, one pixel shader). PowerShell, Git Bash, WSL, cmd. The user's athanor style with live reload, Sixel, output highlighting, links, search, zoom, performance panel. See [apps/etherm/README.md](../apps/etherm/README.md) | Unit tests (`cargo test -p etherm`). Screenshots of the splash, PSReadLine colors, highlighting, selection, links, Unicode/emoji/Nerd icons, Git Bash, WSL with `less`. 16.5 MB `type`: 10.2 s vs 11.5 s in Windows Terminal, 93 vs 129 MB | Phase 4 done (tag `etherm-v0.4.0`): everything configurable from inside Etherm (`etherm.toml`, settings drawer, command palette, prompt and PSReadLine); waiting for the user's test |
 
 ### Pending
 
@@ -73,11 +73,31 @@ Phase 3 (December 2026, measured on the desktop: i5-12600KF, local session, 143 
 - Fixed: `splash.ps1` took `[Math]::Min(1, $x)` as integers (every day lasted 12 h), and `splash.rs`
   copied it; test runs and the spare's minute refresh no longer advance the engraving playlist.
 
+Phase 4 (December 2026): everything configurable from inside Etherm, with the change visible in the
+tab. Design in [etherm-settings.md](etherm-settings.md), what each setting does in the README.
+
+- `~/.config/etherm/etherm.toml` (TOML, only what differs from the defaults, comments kept, live
+  reload). With no file Etherm is pixel-identical to `etherm-v0.3.0` and starts as fast (config 0.09 ms,
+  on a thread).
+- Settings drawer over the live tab (Ctrl+,): search, undo / redo, revert all, auto-save, Compare (F2),
+  a Sample screen, keys, profiles, scheme import (Windows Terminal, iTerm2, base16, Ghostty,
+  Alacritty). Command palette (Ctrl+Shift+P) that previews schemes and fonts while arrowing.
+- Appearance: fonts and their OpenType features, cursor, minimum contrast, margins, scrollbar,
+  opacity / Acrylic / Mica, tab extras; per profile except the window's own settings.
+- Output: highlight groups and user regex rules, a network profile, hints (Ctrl+Shift+Space), smart
+  selection, paste warnings, links rules, bell, command durations by the prompt, triggers that never
+  run anything.
+- Shell: PSReadLine page (starts from the profile's own values: palette colors, inline / list
+  predictions, the Ctrl+F toggle), prompt editor on a copy of the athanor oh-my-posh theme, applied
+  live to idle tabs. The profile gets one marked block through "Connect to my profile" (diff, backup).
+- Global hotkey can also drop the window down from the top (dropdown mode).
+
 | Next | Notes |
 |---|---|
 | Test | Use it as the main PowerShell for a day: typing feel, tabs, search, zoom, `theme`, `etherm wsl` with vim / htop, the hotkey with `etherm --resident`. Decide whether to keep the spare at logon (~310 MB) |
-| The other machine | The work notebook's profile and `splash.ps1` have the phase 2 changes, not phase 3's (Math fix, `shell_integration`, the Etherm cache fix for oh-my-posh's session id) |
+| The other machine | The work notebook's profile and `splash.ps1` have the phase 2 changes, not phase 3's (Math fix, `shell_integration`, the Etherm cache fix for oh-my-posh's session id). Phase 4: press "Connect to my profile" in Etherm's settings there |
 | Startup leftovers | The spare's memory (~310 MB, not trimmed); fewer WARP frames before the switch (the prompt arrives 18 ms later with WARP); oh-my-posh cost per prompt; EcoQoS still on `oh-my-posh.exe` |
+| Settings leftovers | No slide animation for the dropdown; no folder picker for start folders; prompt segment edits are not in undo; a custom prompt costs ~100 ms at startup (a second `oh-my-posh init`); background image and custom shaders not built |
 | Later | SSH hosts from the vault (through Ethereon, never a credential to Etherm), tab context menu, splits, default terminal (`ITerminalHandoff`), IME position, UI Automation, splash image stripes when narrowing (reflow) |
 | Releases | Ethereon's installer (`v*`, `desktop.yml`) ships `etherm.exe` next to `ethereon.exe`; `etherm-v*` tags (`etherm.yml`) publish `Etherm-X.Y.Z-setup.exe` (NSIS, `apps/etherm/installer`) and a portable zip, never marked as the repo's latest release (Ethereon's updater reads `releases/latest`). Both installers replace a running Etherm's files by renaming them aside and restart the resident one when autostart points to their folder. Still to check with the first real tags: the runner's NSIS and the bundled `etherm.exe` |
 

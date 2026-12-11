@@ -1,4 +1,4 @@
-//! Presets: de donde salen las opciones que quedan en `auto` (docs/ETHERM-SETTINGS-PLAN.md §3.3).
+//! Presets: de donde salen las opciones que quedan en `auto` (docs/etherm-settings.md §3.3).
 //!
 //! `preset = "auto"` es exactamente el `config::load()` de etherm-v0.3.0, que depende del tema de
 //! athanor del usuario (`~/.config/athanor/theme`, el que `theme` aplica a Windows Terminal y WezTerm):

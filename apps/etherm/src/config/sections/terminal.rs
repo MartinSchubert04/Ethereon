@@ -3,7 +3,7 @@
 //! `[[links.rule]]`), `[hints]` (con `[[hints.pattern]]`), `[search]`, `[bell]`, `[commands]` y
 //! `[[triggers.rule]]`.
 //!
-//! Dueño: paquete C (docs/ETHERM-SETTINGS-PLAN.md §8.2). Los valores por defecto son el
+//! Los valores por defecto son el
 //! comportamiento de etherm-v0.3.0; lo nuevo viene apagado.
 //!
 //! Las listas (reglas, patrones, disparadores) son un tipo propio que implementa `Field`: el
