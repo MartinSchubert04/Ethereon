@@ -47,6 +47,8 @@ struct Canvas {
     w: usize,
     h: usize,
     masks: Vec<[u16; SS]>,
+    /// Los bordes de arriba y abajo de los rectangulos, a cuartos de pixel (ver `stroke`).
+    quarter_y: bool,
 }
 
 /// Indices de los puntos de muestreo (centrados: (i + 0,5) / SS) que caen en [a, b) dentro del
@@ -59,10 +61,12 @@ fn span(p: f32, a: f32, b: f32) -> std::ops::Range<usize> {
 
 impl Canvas {
     fn new(w: u32, h: u32) -> Self {
-        Self { w: w as usize, h: h as usize, masks: vec![[0; SS]; (w * h) as usize] }
+        Self { w: w as usize, h: h as usize, masks: vec![[0; SS]; (w * h) as usize], quarter_y: false }
     }
 
     fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        let q = |v: f32| (v * 4.0 + 0.5).floor() / 4.0;
+        let (y0, y1) = if self.quarter_y { (q(y0), q(y1)) } else { (y0, y1) };
         let (x0, x1) = (x0.max(0.0), x1.min(self.w as f32));
         let (y0, y1) = (y0.max(0.0), y1.min(self.h as f32));
         if x0 >= x1 || y0 >= y1 {
@@ -182,6 +186,11 @@ fn stroke(cv: &mut Canvas, d: &str, w: f32, h: f32, lw: f32) {
             _ => {}
         }
     }
+    // Una linea sola es un rectangulo y Skia la pinta con su cobertura exacta; un camino con
+    // esquinas o varios tramos va por el rasterizador de caminos, que muestrea 4 lineas por pixel:
+    // los bordes de arriba y abajo quedan a cuartos de pixel (en una esquina de 1,25 px, la franja
+    // de arriba desaparece y la de abajo pesa 1/4, como en la captura).
+    cv.quarter_y = !(subpaths.len() == 1 && subpaths[0].len() == 2);
     for sp in subpaths {
         let n = sp.len();
         for i in 1..n {
@@ -450,10 +459,11 @@ mod tests {
         assert_eq!((at(&v, 10, 4, 3), at(&v, 10, 5, 3), at(&v, 10, 6, 3), at(&v, 10, 7, 3)), (32, 255, 32, 0));
         let v = draw('\u{2500}', 10, 23, 1.25).unwrap();
         assert_eq!((at(&v, 10, 0, 10), at(&v, 10, 0, 11), at(&v, 10, 9, 12), at(&v, 10, 9, 13)), (32, 255, 32, 0));
-        // Esquina: el brazo de abajo y el de la derecha, sin nada arriba ni a la izquierda.
+        // Esquina: el brazo de abajo y el de la derecha, sin nada arriba ni a la izquierda; el
+        // brazo horizontal a cuartos de pixel: va de 11 a 12,25.
         let v = draw('\u{250C}', 10, 23, 1.25).unwrap();
         assert_eq!((at(&v, 10, 5, 22), at(&v, 10, 9, 11), at(&v, 10, 5, 5), at(&v, 10, 1, 11)), (255, 255, 0, 0));
-        assert_eq!(at(&v, 10, 5, 11), 255);
+        assert_eq!((at(&v, 10, 5, 11), at(&v, 10, 9, 10), at(&v, 10, 9, 12)), (255, 0, 64));
     }
 
     #[test]

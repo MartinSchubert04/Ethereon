@@ -253,8 +253,8 @@ impl App {
             cursor: pal.cursor,
             scroll_color: pal.dim,
             flash,
-            text: 0,
             scroll: [0.0; 4],
+            ..Default::default()
         };
 
         // Barra de titulo, pestañas y panel.

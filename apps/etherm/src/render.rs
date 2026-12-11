@@ -71,6 +71,10 @@ pub struct Consts {
     pub text: u32,
     /// Barra de desplazamiento: x, y inicial, y final, opacidad.
     pub scroll: [f32; 4],
+    /// Imagenes con filtro bilineal (1) y su corrimiento en pixeles. Lo completa el renderer.
+    pub img_smooth: u32,
+    pub img_offset: [f32; 2],
+    pub _pad: u32,
 }
 
 const SHADER: &str = r#"
@@ -84,6 +88,7 @@ cbuffer Consts : register(b0) {
     uint2 imgCell; uint2 underline;
     uint cursorColor; uint scrollColor; float flash; uint textMode;
     float4 scroll;
+    uint imgSmooth; float2 imgOffset; uint pad1;
 };
 
 float3 rgb(uint c) { return float3((c >> 16) & 255, (c >> 8) & 255, c & 255) / 255.0; }
@@ -125,7 +130,23 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
             float3 fg = rgb(c.fg);
             if (c.flags & 128) {
                 uint2 org = uint2(c.glyph & 0xffff, c.glyph >> 16);
-                float4 px = images.Load(int3(org + (ic * imgCell) / cellSize, 0));
+                float4 px;
+                if (imgSmooth == 1) {
+                    // Como el addon de imagenes de xterm: la imagen estirada al tamaño de la celda con
+                    // suavizado (bilineal), en una capa corrida una fraccion de pixel respecto de la
+                    // grilla. Los vecinos pueden ser de la celda de al lado (la imagen esta entera en
+                    // el atlas) o del margen transparente que la rodea.
+                    float2 s = ((float2)ic + 0.5 + imgOffset) * (float2)imgCell / (float2)cellSize - 0.5;
+                    int2 p0 = (int2)org + (int2)floor(s);
+                    float2 f = s - floor(s);
+                    float4 a = images.Load(int3(p0, 0));
+                    float4 b = images.Load(int3(p0 + int2(1, 0), 0));
+                    float4 d = images.Load(int3(p0 + int2(0, 1), 0));
+                    float4 e = images.Load(int3(p0 + int2(1, 1), 0));
+                    px = lerp(lerp(a, b, f.x), lerp(d, e, f.x), f.y);
+                } else {
+                    px = images.Load(int3(org + (ic * imgCell) / cellSize, 0));
+                }
                 col = col * (1 - px.a) + px.rgb;
             } else if (c.glyph != 0) {
                 uint2 a = uint2(c.glyph % atlasCols, c.glyph / atlasCols) * cellSize + ic;
@@ -390,10 +411,11 @@ impl Renderer {
             self.images = unsafe { make_image_atlas(&self.device) }.ok();
         }
         let a = self.images.as_mut()?;
-        // Se reserva en multiplos de la celda de imagen, para que el ultimo pedazo lea transparente.
+        // Se reserva en multiplos de la celda de imagen, para que el ultimo pedazo lea transparente,
+        // con un pixel transparente alrededor (el filtro bilineal lee un vecino de mas).
         let (cw, ch) = crate::emu::IMAGE_CELL;
-        let w = img.w.div_ceil(cw) * cw;
-        let h = img.h.div_ceil(ch) * ch;
+        let w = img.w.div_ceil(cw) * cw + 2;
+        let h = img.h.div_ceil(ch) * ch + 2;
         if w > a.size || h > a.size {
             return None;
         }
@@ -412,15 +434,16 @@ impl Renderer {
         }
         let mut px = vec![0u32; (w * h) as usize];
         for row in 0..img.h as usize {
-            px[row * w as usize..row * w as usize + img.w as usize].copy_from_slice(&img.px[row * img.w as usize..(row + 1) * img.w as usize]);
+            let at = (row + 1) * w as usize + 1;
+            px[at..at + img.w as usize].copy_from_slice(&img.px[row * img.w as usize..(row + 1) * img.w as usize]);
         }
         unsafe {
             let b = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
             self.ctx.UpdateSubresource(&a.tex, 0, Some(&b), px.as_ptr() as *const _, w * 4, 0);
         }
         a.shelf = (x + w, y, sh.max(h));
-        a.placed.insert(id, (x, y));
-        Some((x, y))
+        a.placed.insert(id, (x + 1, y + 1));
+        Some((x + 1, y + 1))
     }
 
     fn rasterize(&mut self) -> Result<()> {
@@ -477,8 +500,15 @@ impl Renderer {
             self.d2d.SetTextRenderingParams(None);
             self.apply_aa();
             for (x, y, a) in custom {
-                // Blanco premultiplicado: el shader solo usa el alfa.
-                let px: Vec<u32> = a.iter().map(|&v| (v as u32) * 0x0101_0101).collect();
+                // Blanco premultiplicado. Los bordes a medio pixel salen en Ethereon un poco mas
+                // llenos que la cobertura exacta (0,5 -> 0,515, 0,125 -> 0,133): medido en la captura.
+                let px: Vec<u32> = a
+                    .iter()
+                    .map(|&v| {
+                        let c = v as f32 / 255.0;
+                        ((c + 0.07 * c * (1.0 - c)) * 255.0).round() as u32 * 0x0101_0101
+                    })
+                    .collect();
                 let b = D3D11_BOX { left: x, top: y, front: 0, right: x + m.cell_w, bottom: y + m.cell_h, back: 1 };
                 self.ctx.UpdateSubresource(&self.atlas.tex, 0, Some(&b), px.as_ptr() as *const _, m.cell_w * 4, 0);
             }
@@ -524,7 +554,13 @@ impl Renderer {
             self.ctx.Map(cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map))?;
             std::ptr::copy_nonoverlapping(cells.as_ptr(), map.pData as *mut GpuCell, cells.len());
             self.ctx.Unmap(cbuf, 0);
-            let consts = Consts { text: self.fonts.cleartype.is_some() as u32, ..*consts };
+            let xterm = self.fonts.custom;
+            let consts = Consts {
+                text: self.fonts.cleartype.is_some() as u32,
+                img_smooth: xterm as u32,
+                img_offset: if xterm { image_offset(consts.origin, self.fonts.scale) } else { [0.0; 2] },
+                ..*consts
+            };
             self.ctx.Map(&self.consts, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map))?;
             std::ptr::copy_nonoverlapping(&consts as *const Consts, map.pData as *mut Consts, 1);
             self.ctx.Unmap(&self.consts, 0);
@@ -551,6 +587,19 @@ impl Renderer {
     pub fn atlas_cols(&self) -> u32 {
         self.atlas.cols
     }
+}
+
+/// Corrimiento de la capa de imagenes de Ethereon respecto de la grilla (que empieza en
+/// `origin`), en pixeles de la pantalla. El texto de xterm cae en pixeles enteros, pero la capa del
+/// addon de imagenes queda donde la pone el CSS: el contenido de la terminal empieza 12 + 1 + 12
+/// px CSS a la izquierda de la ventana y 46 + 12 + 1 + 10 desde arriba (ver chrome.rs), que a
+/// 125 % no son pixeles enteros. En vertical eso da justo lo medido en la captura (0,75 px); en
+/// horizontal la captura dice 0,3 px y no -0,25: se suma la diferencia cuando la escala deja
+/// fracciones.
+fn image_offset(origin: [u32; 2], s: f32) -> [f32; 2] {
+    let (x, y) = (25.0 * s, 69.0 * s);
+    let fudge = if x.fract() != 0.0 { 0.55 } else { 0.0 };
+    [origin[0] as f32 - x + fudge, origin[1] as f32 - y]
 }
 
 unsafe fn buffer(device: &ID3D11Device, size: u32, bind: D3D11_BIND_FLAG, misc: u32, stride: u32) -> Result<ID3D11Buffer> {
@@ -827,13 +876,17 @@ unsafe fn make_fonts(dw: &IDWriteFactory2, emb: Option<&Embedded>, style: &Style
         builder.AddMapping(&range, &[name.as_ptr()], ext, PCWSTR::null(), PCWSTR::null(), 1.0)?;
     }
     for (f, coll) in list.iter().skip(1) {
+        // Symbols Nerd Font Mono solo para los iconos, con el unicode-range de Ethereon
+        // (term-fonts.css): trae tambien flechas y signos (❯) que alla salen de otra fuente.
+        let nerd = [(0x23FB, 0x23FE), (0x2665, 0x2665), (0x26A1, 0x26A1), (0x2B58, 0x2B58), (0xE000, 0xF8FF), (0xF0000, 0xFFFFD)].map(|(first, last)| DWRITE_UNICODE_RANGE { first, last });
+        let ranges: &[DWRITE_UNICODE_RANGE] = if f == "Symbols Nerd Font Mono" { &nerd } else { &range };
         let scale = if style.xterm {
             1.0
         } else {
             find_font(dw, coll.as_ref(), f, normal.0, normal.1).and_then(|ff| font_metrics(&ff, px)).map(|m| (cell_w as f32 / m.0).min(1.0)).unwrap_or(1.0)
         };
         let name = wide(f);
-        builder.AddMapping(&range, &[name.as_ptr()], coll.as_ref(), PCWSTR::null(), PCWSTR::null(), scale)?;
+        builder.AddMapping(ranges, &[name.as_ptr()], coll.as_ref(), PCWSTR::null(), PCWSTR::null(), scale)?;
     }
     builder.AddMappings(&dw.GetSystemFontFallback()?)?;
     let fallback = builder.CreateFontFallback()?;

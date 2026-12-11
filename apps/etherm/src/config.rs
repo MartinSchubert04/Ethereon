@@ -104,8 +104,11 @@ fn neovim() -> Style {
             ],
             light: false,
         },
-        // termFont() de Ethereon: la del tema, los iconos y los respaldos del tema.
-        fonts: vec!["JetBrains Mono".into(), "Symbols Nerd Font Mono".into(), "Cascadia Mono".into(), "Consolas".into()],
+        // termFont() de Ethereon: la del tema, los iconos y los respaldos del tema. Su "Cascadia
+        // Mono" es el subconjunto latin de @fontsource (tapa la instalada y nunca se llega a usar):
+        // sin ella, lo que no esta en JetBrains Mono cae en Consolas y despues en el respaldo de
+        // Windows, como alla.
+        fonts: vec!["JetBrains Mono".into(), "Symbols Nerd Font Mono".into(), "Consolas".into()],
         // --term-font-size: 14px (14 px CSS = 10.5 pt).
         size_pt: 10.5,
         aliased: false,
