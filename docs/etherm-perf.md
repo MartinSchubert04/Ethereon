@@ -1,6 +1,6 @@
 # Etherm startup speed
 
-Goal (workstream C of `docs/ETHERM-PLAN.md`): Etherm should open and show everything 100x faster
+Goal (phase 2): Etherm should open and show everything 100x faster
 than PowerShell. "Everything" means the window is up, the athanor splash is drawn (engraving,
 sigil, clock, sheet, bars, card) and the prompt is ready to take a keystroke. This document has the
 method, the numbers, what was tried, the floors of this machine, and the verdict.

@@ -24,7 +24,7 @@ a single small process remains in the tray that keeps serving the agent.
 | 4 | Full interface with terminal | Svelte 5: Termius-style hosts by group, keychain, rules with "test a command", approvals, agents, audit with verification and export, settings. xterm.js terminal over PTY. Four themes (Default, Warp, Poolsuite FM, Haze) with 25 palettes. Custom title bar with Termius-style tabs, keyboard shortcuts, and the window comes back with the same position, size and maximized state. Import `~/.ssh/config`, key files and Bitwarden; export OpenSSH (Termius), Bitwarden, CSV, JSON and encrypted backup | `svelte-check` clean. Screenshots of each view and of the four themes driving the WebView through DevTools. Terminal tested through the bastion | Done |
 | 5 | Publishing | GitHub repo, CI (`desktop.yml`: tests, types and build), Release by tag with signed installer and automatic updates (`updater.rs`) | The first push runs the full CI | Done. The `TAURI_SIGNING_PRIVATE_KEY` secret is loaded and releases publish `latest.json` |
 | 6 | Serial console | `serial.rs`: second transport (console cable for switches, APs, routers). `Host::transport` (SSH or Serial, old vaults are read as SSH) with port, baud rate, 8N1, prompt pattern, timeout and login and `enable` credentials. Prompt-based `exec` (no exit code: reads up to the prompt, discards the echo, answers `--More--`), one port per host shared between the terminal and the agent, closed on lock. Same rules, approvals, masking and audit; base read-only list for network gear (`show`, `display`, `get`...), replaceable by the host's or group's. Form with SSH / Serial selector and port list; raw terminal | `serial` tests on a fake in-memory port (prompt, pagers, login, `enable`, timeout, truncation) and an end-to-end one in `broker` (login + `enable` + masked command, read-only, no port in `list_hosts`). **Not tested with real hardware**: see "Pending" | Code done; still needs testing with a cable |
-| 7 | Etherm, native terminal | `apps/etherm`: Win32 window + ConPTY + `alacritty_terminal` + a refterm-style Direct3D 11 renderer (glyph atlas, one pixel shader). PowerShell, Git Bash, WSL, cmd. The user's athanor style with live reload, Sixel, output highlighting, links, search, zoom, performance panel. See [apps/etherm/README.md](../apps/etherm/README.md) | Unit tests (`cargo test -p etherm`). Screenshots of the splash, PSReadLine colors, highlighting, selection, links, Unicode/emoji/Nerd icons, Git Bash, WSL with `less`. 16.5 MB `type`: 10.2 s vs 11.5 s in Windows Terminal, 93 vs 129 MB | Phase 1 done; waiting for the user's test to decide on phase 2 |
+| 7 | Etherm, native terminal | `apps/etherm`: Win32 window + ConPTY + `alacritty_terminal` + a refterm-style Direct3D 11 renderer (glyph atlas, one pixel shader). PowerShell, Git Bash, WSL, cmd. The user's athanor style with live reload, Sixel, output highlighting, links, search, zoom, performance panel. See [apps/etherm/README.md](../apps/etherm/README.md) | Unit tests (`cargo test -p etherm`). Screenshots of the splash, PSReadLine colors, highlighting, selection, links, Unicode/emoji/Nerd icons, Git Bash, WSL with `less`. 16.5 MB `type`: 10.2 s vs 11.5 s in Windows Terminal, 93 vs 129 MB | Phase 2 done on the `etherm` branch (look of the reference screenshot, tabs, startup); waiting for the user's test |
 
 ### Pending
 
@@ -36,24 +36,33 @@ Ordered by how much they contribute versus how much they cost.
 | Serial console: have the terminal warn if the automatic login failed | 6 | On connect, `test_host` attempts the login and `enable` (`serial::ready`) and the console opens anyway even if there's no prompt (device off, booting); today the reason only ends up in "Show logs" |
 | Serial console: commands that ask for confirmation (`reload`, `write erase`) | 6 | They hit the timeout. If needed, a list of answers to prompts (`[confirm]` → Enter) configurable per host |
 
-### Parked: Etherm, a native terminal
+### Etherm, a native terminal (branch `etherm`, not merged)
 
 The idea: a terminal of my own called Etherm that opens like PowerShell does today, runs PowerShell and
 bash (Git Bash, WSL, cmd too), and is highly optimized like refterm (Casey Muratori's "How fast should an
-unoptimized terminal run?"). At minimum it looks like my current PowerShell (athanor: Srcery palette,
-PxPlus IBM VGA 8x16, oh-my-posh, the Sixel splash) and adds what good custom terminals have: output
-highlighting, links, search.
+unoptimized terminal run?"), and adds what good custom terminals have: output highlighting, links, search.
 
-Phase 1 is built and pushed on the `etherm` branch (`apps/etherm`, see its README): Win32 window, ConPTY,
-`alacritty_terminal`, a Direct3D 11 renderer with a glyph atlas and one pixel shader, the athanor style with
-live reload, Sixel, highlighting, Ctrl click links, search, zoom, a performance panel. 16.5 MB `type`:
-10.2 s vs 11.5 s in Windows Terminal, 93 vs 129 MB; 0.3 ms per frame. Not merged and not versioned.
+Phase 1 (Win32 window, ConPTY, `alacritty_terminal`, Direct3D 11 renderer with a glyph atlas and one pixel
+shader, Sixel, highlighting, links, search, zoom, performance panel; 16.5 MB `type`: 10.2 s vs 11.5 s in
+Windows Terminal) and phase 2 are on the `etherm` branch, rebased on `main`. Phase 2 (December 2026):
+
+- Looks like the user's PowerShell inside Ethereon (Neovim theme): Ethereon's title bar with tabs and the
+  bordered panel (`chrome.rs`), one shell per tab (`session.rs`), `#0c0c0c` with JetBrains Mono 14 px
+  embedded, xterm-like cell metrics and box/block glyphs (`glyphs.rs`).
+- The athanor splash is drawn by Etherm itself (`splash.rs`, `sysinfo.rs`), byte for byte what
+  `splash.ps1` prints, before the shell exists; pwsh starts below it.
+- Startup: 113 ms to splash on screen vs 1962 ms for Windows Terminal + pwsh (17x), prompt 1275 vs 2219 ms;
+  with a spare waiting (`etherm --resident`) 34 ms and 102 ms (58x, 22x). 100x is not reachable by a new
+  process on this machine: `CreateProcess` alone takes 33 ms. Full method and proof in
+  [etherm-perf.md](etherm-perf.md).
 
 | Next | Notes |
 |---|---|
-| Phase 1 test | Use it as the main PowerShell for a day: typing feel, search, zoom, Ctrl Shift N, `theme`, `etherm wsl` with vim / htop. Decide whether to continue |
-| Phase 2 | Tabs and splits, SSH hosts from the vault (through Ethereon, never a credential to Etherm), OSC 133 prompt marks, default terminal (`ITerminalHandoff`), IME position, UI Automation |
-| Before merging | Rebase `etherm` on `main`; its own version and release, separate from Ethereon's |
+| Test | Use it as the main PowerShell for a day: typing feel, tabs, search, zoom, `theme`, `etherm wsl` with vim / htop. Decide whether to continue |
+| 100x | Only possible with a global hotkey handled inside the already-running spare (~10 ms estimated). Needs `etherm --resident` started at logon (~310 MB) |
+| Startup leftovers | Splash glyph rasterization off the critical path (12-16 ms), a GDI first frame before Direct3D, oh-my-posh cost per prompt, EcoQoS still on `oh-my-posh.exe` |
+| Phase 3 | SSH hosts from the vault (through Ethereon, never a credential to Etherm), tab drag and context menu, splits, OSC 133 prompt marks, default terminal (`ITerminalHandoff`), IME position, UI Automation |
+| Before merging | Its own version and release, separate from Ethereon's (tags `v*` build Ethereon) |
 
 ### Stage 3, how to approach it
 
@@ -70,6 +79,12 @@ live reload, Sixel, highlighting, Ctrl click links, search, zoom, a performance 
 
 | Decision | Discarded alternative | Reason |
 |---|---|---|
+| Etherm draws the athanor splash natively and feeds it to the emulator before spawning the shell; the profile skips its own splash under `TERM_PROGRAM=Etherm` | Letting `splash.ps1` draw it | The script runs after .NET, oh-my-posh and the profile: ~2 s. Natively it costs ~3 ms and is in the first frame. ConPTY's `INHERIT_CURSOR` puts the shell below it |
+| Etherm copies Ethereon's Neovim theme (the user's reference), athanor's PxPlus style stays behind `ETHERM_STYLE=athanor` | Athanor's PxPlus look | The screenshot the user asked to match is Ethereon with the Neovim theme |
+| Fonts embedded in the exe (JetBrains Mono, Symbols Nerd Font Mono) and box/block glyphs drawn in software like xterm's customGlyphs | Installed fonts | The look doesn't depend on what's installed; the pixel clock, sigil and bars are seamless |
+| Startup work in parallel (shell thread first, Direct3D and atlases on a thread), shaders compiled in `build.rs`, EcoQoS off for the shell | Sequential init | 248 → 113 ms to the first frame; the background pwsh ran ~3x slower under EcoQoS |
+| Optional spare (`etherm --resident`): a hidden, ready Etherm with pwsh at its prompt takes over the next launch | An instant prompt drawn from a cache | The cached prompt shows stale time and git status; the spare shows the real one in ~100 ms. Opt-in because it costs ~310 MB |
+| Exit with `TerminateProcess` | Normal process exit | A DLL sometimes hung on unload and left unkillable processes that locked `etherm.exe` |
 | Etherm: `alacritty_terminal` for the emulation | Writing a VT parser and grid | The renderer is the part worth owning; a complete, tested xterm emulation is months of work |
 | Etherm: Direct3D 11 + DirectWrite, one full-screen pixel shader over a cell buffer (refterm) | wgpu, or Direct2D drawing text runs | No per-glyph geometry, no breaks per color: the frame cost does not depend on the content (0.3 ms) |
 | Etherm: Sixel stored as private-use cells (plane 16) carrying the image id in the foreground color | A separate image list anchored to lines | The image scrolls, goes to history and is erased with the text without tracking anything. Plane 15 is taken by Nerd Font's Material icons |

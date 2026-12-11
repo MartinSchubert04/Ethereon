@@ -19,6 +19,8 @@ etherm powershell       Windows PowerShell 5.1
 etherm -- prog args     any other program
 etherm --cwd C:\dir     start in that folder (combines with any of the above)
 etherm --hud            start with the performance panel on
+etherm --resident       keep a hidden, ready Etherm so the next `etherm` opens in ~35 ms (~310 MB)
+etherm --resident=off   close it
 ```
 
 The shell gets `TERM_PROGRAM=Etherm` and `COLORTERM=truecolor`. The PowerShell profile and athanor's
@@ -155,7 +157,18 @@ keystroke echo is drawn immediately.
 z-order, and errors go to stderr instead of a dialog, so it never takes focus or covers anything. Capture
 it with `PrintWindow(hwnd, PW_RENDERFULLCONTENT)`, which works for covered windows.
 
-## Numbers (December 2026, release, 164x46, `cmd /c type` of a 16.5 MB file from pwsh -NoProfile)
+## Startup (December 2026, release, medians from `CreateProcess`)
+
+| | First frame | Splash on screen | Prompt ready |
+|---|---|---|---|
+| Windows Terminal + pwsh (lower bounds) | 610 ms | 1962 ms | 2219 ms |
+| Etherm | 113 ms | 113 ms | 1275 ms |
+| Etherm with `--resident` waiting | 34 ms | 34 ms | 102 ms |
+
+Method, floors and why 100x can't be reached by a new process: [docs/etherm-perf.md](../../docs/etherm-perf.md).
+`ETHERM_STARTUP_TRACE=file` writes a timestamp per startup phase.
+
+## Throughput (December 2026, release, 164x46, `cmd /c type` of a 16.5 MB file from pwsh -NoProfile)
 
 | | Time | Memory (working set) |
 |---|---|---|
