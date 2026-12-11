@@ -15,6 +15,7 @@
 //! archivo chico; nada de `toml_edit`, fuentes ni la interfaz de settings.
 
 pub mod file;
+pub mod import;
 pub mod presets;
 pub mod schema;
 pub mod schemes;
@@ -105,6 +106,7 @@ pub struct Config {
     pub hotkey: window::Hotkey,
     pub startup: window::Startup,
     pub profiles: window::Profiles,
+    pub profile_defs: window::ProfileDefs,
     pub prompt: shell::Prompt,
     pub psreadline: shell::PsReadLine,
 }
@@ -183,6 +185,17 @@ pub fn load_with(env: &presets::Env, prev: Option<&Config>) -> Loaded {
         }
         None => Config::default(),
     };
+    let mut l = resolve_with(env, cfg);
+    issues.append(&mut l.issues);
+    l.issues = issues;
+    l
+}
+
+/// El estilo y los archivos de los que depende una config que ya se tiene (el borrador de la
+/// interfaz de settings): lo mismo que `load_with` sin leer `etherm.toml`.
+pub fn resolve_with(env: &presets::Env, cfg: Config) -> Loaded {
+    let path = env.config.as_ref().map(|d| d.join(file::FILE));
+    let mut issues = Vec::new();
     let r = presets::resolve(&cfg, env);
     for p in r.problems {
         issues.push(Issue { line: 0, col: 0, message: p, error: false });
@@ -220,11 +233,40 @@ pub fn diff(a: &Config, b: &Config) -> (Apply, Vec<&'static str>) {
     (apply, keys)
 }
 
-/// La config de una pestaña con el perfil `profile` (`[profile.<nombre>]` pisa cualquier opcion,
-/// plan §3.1). Lo completa el paquete A2 (perfiles); por ahora no hay perfiles y es la misma.
-#[allow(dead_code)]
-pub fn effective(cfg: &Config, _profile: &str) -> Config {
-    cfg.clone()
+/// La config de una pestaña con el perfil `profile`: las tablas de opciones que tiene
+/// `[profile.<id>]` (`[profile.lab.appearance] scheme = "..."`) pisan las de `cfg` (plan §3.1). Lo
+/// demas del perfil (`command`, `cwd`, `env`...) no son opciones y se ignora aca (ver pty.rs).
+pub fn effective(cfg: &Config, profile: &str) -> Config {
+    let mut out = cfg.clone();
+    if let Some(p) = cfg.profile_defs.profile.get(profile) {
+        apply_overrides(&mut out, "", p);
+    }
+    out
+}
+
+/// El perfil pisa alguna opcion (si no, sus pestañas usan el estilo de la ventana tal cual).
+pub fn has_overrides(cfg: &Config, profile: &str) -> bool {
+    let Some(p) = cfg.profile_defs.profile.get(profile) else { return false };
+    let mut c = cfg.clone();
+    apply_overrides(&mut c, "", p);
+    c != *cfg
+}
+
+fn apply_overrides(cfg: &mut Config, prefix: &str, v: &Value) {
+    for (k, val) in v.entries() {
+        let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+        // En la raiz del perfil solo cuentan las tablas (sus campos propios no son opciones).
+        match file::lookup(&key) {
+            Some(s) if !prefix.is_empty() => {
+                let _ = (s.set)(cfg, val);
+            }
+            _ => {
+                if matches!(val, Value::Table(_)) && key != "profile" {
+                    apply_overrides(cfg, &key, val);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -270,5 +312,18 @@ mod tests {
         assert_eq!(keys, ["window.cols"]);
         assert!(apply.has(Apply::RESTART));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `[profile.lab.appearance] scheme` pisa el esquema solo para ese perfil; sus campos propios
+    /// (`command`) no son opciones.
+    #[test]
+    fn profile_overrides() {
+        let (cfg, issues) = file::parse("[profile.lab]\ncommand = \"ssh lab\"\n[profile.lab.appearance]\nscheme = \"dark-plus\"\n[profile.lab.font]\nsize = 14\n");
+        assert!(issues.is_empty(), "{issues:?}");
+        let e = effective(&cfg, "lab");
+        assert_eq!(e.appearance.scheme, Auto::Set("dark-plus".into()));
+        assert_eq!(e.font.size, Auto::Set(14.0));
+        assert!(has_overrides(&cfg, "lab") && !has_overrides(&cfg, "pwsh"));
+        assert!(effective(&cfg, "pwsh") == cfg);
     }
 }

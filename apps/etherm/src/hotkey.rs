@@ -7,10 +7,12 @@
 //! 100x, ver docs/etherm-perf.md). Despues lanza el repuesto siguiente, que se queda con el atajo:
 //! mientras ese arranca, el atajo lo sigue teniendo la ventana que se mostro, y si se aprieta abre
 //! un `etherm` comun (que usa el repuesto nuevo apenas este listo). Cada vez que se aprieta se abre
-//! una ventana nueva, como abrir una terminal.
+//! una ventana nueva, como abrir una terminal. Con `[hotkey] mode = "toggle"` el repuesto se vuelve
+//! una ventana desplegable (main.rs, `dropdown_*`): la misma baja y se esconde con cada pulsacion.
 //!
-//! Cual: `ETHERM_HOTKEY` o la primera linea de `~/.config/etherm/hotkey` (`Ctrl+Alt+T`,
-//! `Win+Alt+Enter`, `Ctrl+Shift+F9`...; `off` lo apaga). Ethereon usa Ctrl+Shift+Alt+T: no choca,
+//! Cual: `ETHERM_HOTKEY`, `[hotkey] combo` en etherm.toml (Settings -> Startup & hotkey) o la
+//! primera linea del archivo viejo `~/.config/etherm/hotkey` (`Ctrl+Alt+T`, `Win+Alt+Enter`,
+//! `Ctrl+Shift+F9`...; `off` lo apaga). Ethereon usa Ctrl+Shift+Alt+T: no choca,
 //! Windows distingue los modificadores exactos. En modo prueba (`ETHERM_TEST=1`) solo
 //! `ETHERM_HOTKEY`: el repuesto de prueba no le saca el atajo al de verdad.
 //!
@@ -90,15 +92,20 @@ fn key(p: &str) -> Option<u32> {
     })
 }
 
-/// El atajo configurado (ver arriba). En modo prueba solo la variable.
-pub fn configured(test: bool) -> Result<Option<Combo>, String> {
+/// El atajo configurado: `ETHERM_HOTKEY`, despues `[hotkey] combo` de etherm.toml (si no es el de
+/// siempre), despues el archivo viejo `hotkey` de la carpeta de la config (de antes de settings) y si
+/// no, Ctrl+Alt+T. En modo prueba solo la variable.
+pub fn configured(test: bool, combo: &str) -> Result<Option<Combo>, String> {
     if let Ok(v) = std::env::var("ETHERM_HOTKEY") {
         return parse(&v);
     }
     if test {
         return Ok(None);
     }
-    let file = std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join(r".config\etherm\hotkey"));
+    if combo != DEFAULT {
+        return parse(combo);
+    }
+    let file = crate::config::config_dir().map(|d| d.join("hotkey"));
     if let Some(text) = file.and_then(|f| std::fs::read_to_string(f).ok()) {
         if let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')) {
             return parse(line);

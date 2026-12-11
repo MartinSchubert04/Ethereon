@@ -26,7 +26,7 @@
 use super::Config;
 
 /// Un valor del TOML, sin tipo de Rust (lo que guarda el registro y lo que escribe el archivo).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Value {
     Bool(bool),
     Int(i64),
@@ -35,6 +35,22 @@ pub enum Value {
     List(Vec<Value>),
     /// Tabla, en el orden del archivo (o el que le dio quien la armo).
     Table(Vec<(String, Value)>),
+}
+
+/// Dos tablas son iguales con las mismas claves y valores, en cualquier orden (como en TOML: el
+/// archivo que escribe settings puede leerse con otro orden).
+impl PartialEq for Value {
+    fn eq(&self, o: &Value) -> bool {
+        match (self, o) {
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::List(a), Value::List(b)) => a == b,
+            (Value::Table(a), Value::Table(b)) => a.len() == b.len() && a.iter().all(|(k, v)| b.iter().any(|(k2, v2)| k == k2 && v == v2)),
+            _ => false,
+        }
+    }
 }
 
 impl Value {
@@ -62,6 +78,46 @@ impl Value {
         match self {
             Value::Table(t) => t.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
+        }
+    }
+
+    /// Las entradas, si es una tabla (si no, ninguna).
+    pub fn entries(&self) -> &[(String, Value)] {
+        match self {
+            Value::Table(t) => t,
+            _ => &[],
+        }
+    }
+
+    /// Pone (o cambia en su lugar) una entrada de una tabla; si no era tabla, pasa a serlo.
+    pub fn set_entry(&mut self, key: &str, v: Value) {
+        if !matches!(self, Value::Table(_)) {
+            *self = Value::Table(Vec::new());
+        }
+        if let Value::Table(t) = self {
+            match t.iter_mut().find(|(k, _)| k == key) {
+                Some(e) => e.1 = v,
+                None => t.push((key.to_string(), v)),
+            }
+        }
+    }
+
+    pub fn remove_entry(&mut self, key: &str) {
+        if let Value::Table(t) = self {
+            t.retain(|(k, _)| k != key);
+        }
+    }
+
+    /// Una linea para mostrar (la interfaz): texto sin comillas, listas separadas por coma.
+    pub fn summary(&self) -> String {
+        match self {
+            Value::Str(s) => s.clone(),
+            Value::List(l) => l.iter().map(Value::summary).collect::<Vec<_>>().join(", "),
+            Value::Float(f) => {
+                let s = format!("{f:.2}");
+                s.trim_end_matches('0').trim_end_matches('.').to_string()
+            }
+            v => v.to_toml(),
         }
     }
 
@@ -105,6 +161,10 @@ impl Value {
                 let mut tab = toml_edit::Table::new();
                 for (k, v) in t {
                     tab.insert(k, v.to_item());
+                }
+                // Una tabla que solo tiene tablas (`[profile]` con `[profile.lab]`) no se escribe sola.
+                if !t.is_empty() && t.iter().all(|(_, v)| matches!(v, Value::Table(_))) {
+                    tab.set_implicit(true);
                 }
                 toml_edit::Item::Table(tab)
             }
@@ -320,10 +380,57 @@ pub enum Kind {
     Path,
     /// Una combinacion de teclas (`Ctrl+Alt+T`).
     Combo,
-    /// Lista de tablas (`[[highlight.rule]]`); el editor lo pone quien la usa.
+    /// Lista de tablas (`[[highlight.rule]]`): la interfaz muestra un editor de lista con los campos
+    /// que encuentra en los elementos (texto, numero o si/no).
     List,
+    /// Lista de tablas con sus campos declarados (el editor de lista los muestra con su control y
+    /// "+ Add" arma un elemento con los valores por defecto). Ver `ItemField`.
+    Items(&'static [ItemField]),
     /// Mapa de claves libres (`[keys]`, `[profile.*]`).
     Map,
+}
+
+/// Un campo de los elementos de una lista (`Kind::Items`): `[[highlight.rule]]` con `regex`, `fg`...
+///
+/// ```ignore
+/// rule: Value = Value::List(vec![]), Kind::Items(&[
+///     ItemField { key: "regex", label: "Regex", kind: Kind::Regex, default: "''" },
+///     ItemField { key: "fg", label: "Color", kind: Kind::Color, default: "\"ansi:11\"" },
+/// ]), apply HIGHLIGHT, "Rules", "...";
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ItemField {
+    /// La clave adentro del elemento.
+    pub key: &'static str,
+    pub label: &'static str,
+    /// El control (no `List`, `Items` ni `Map`).
+    pub kind: Kind,
+    /// El valor de un elemento nuevo, como se escribe en TOML (`"''"`, `"true"`, `"3"`).
+    pub default: &'static str,
+}
+
+impl ItemField {
+    /// `default` ya como valor.
+    pub fn default_value(&self) -> Value {
+        let text = format!("x = {}", self.default);
+        match toml::from_str::<toml::Table>(&text).ok().and_then(|t| t.get("x").cloned()) {
+            Some(v) => from_toml(&v),
+            None => Value::Str(String::new()),
+        }
+    }
+}
+
+/// Un valor de `toml` (el parser sin posiciones) a `Value`.
+pub fn from_toml(v: &toml::Value) -> Value {
+    match v {
+        toml::Value::String(s) => Value::Str(s.clone()),
+        toml::Value::Integer(i) => Value::Int(*i),
+        toml::Value::Float(f) => Value::Float(*f),
+        toml::Value::Boolean(b) => Value::Bool(*b),
+        toml::Value::Datetime(d) => Value::Str(d.to_string()),
+        toml::Value::Array(a) => Value::List(a.iter().map(from_toml).collect()),
+        toml::Value::Table(t) => Value::Table(t.iter().map(|(k, v)| (k.clone(), from_toml(v))).collect()),
+    }
 }
 
 /// Lo que hay que rehacer cuando cambia una opcion. `App::apply` junta los de todas las que
@@ -475,7 +582,7 @@ impl Setting {
 macro_rules! settings {
     ($(
         $(#[$sm:meta])*
-        pub struct $S:ident in $cfg:ident $(as $tbl:literal)?, section $sec:ident { $($body:tt)* }
+        pub struct $S:ident in $cfg:ident $(as $tbl:tt)?, section $sec:ident { $($body:tt)* }
     )*) => {
         $( $crate::config::schema::settings!(@struct [$(#[$sm])*] $S $cfg [$($tbl)?] $sec { $($body)* }); )*
 

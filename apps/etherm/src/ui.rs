@@ -44,7 +44,12 @@ pub struct Quad {
     pub uv: [f32; 2],
     /// ARGB con que se tiñe el pedazo del atlas.
     pub tint: u32,
-    pub _pad: u32,
+    /// Con alfa: el relleno va de `fill` (izquierda) a este color (derecha), como los deslizadores
+    /// de color de settings.
+    pub fill2: u32,
+    /// Recorte vertical (y0, y1) en pixeles de la ventana; (0, 0) = sin recorte. Lo que se desplaza
+    /// adentro de settings no se dibuja encima del buscador ni del pie.
+    pub clip: [f32; 2],
 }
 
 /// Iconos de la barra: los de lucide que usa Ethereon, con sus mismos trazos (caja de 24, linea
@@ -58,6 +63,30 @@ pub enum Icon {
     Square,
     Copy,
     Terminal,
+    Search,
+    ChevronDown,
+    ChevronRight,
+    Check,
+    /// Volver al valor por defecto (lucide rotate-ccw).
+    Reset,
+    Undo,
+    Redo,
+    Folder,
+    File,
+    Keyboard,
+    Settings,
+}
+
+/// Con que fuente va un texto de la interfaz.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Face {
+    /// JetBrains Mono negrita (la barra, los titulos).
+    #[default]
+    Bold,
+    /// JetBrains Mono normal (el texto de settings).
+    Regular,
+    /// Una familia instalada, normal (el selector de fuentes muestra cada una en la suya).
+    Family(String),
 }
 
 /// Un texto o icono ya ubicado en el atlas de la interfaz. `lead`: pixeles vacios a la izquierda
@@ -76,7 +105,7 @@ pub struct Sprite {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum UiKey {
     /// Texto, tamaño en centesimos de pixel.
-    Text(String, u32),
+    Text(String, u32, Face),
     Icon(Icon, u32),
 }
 
@@ -101,13 +130,15 @@ pub(crate) struct Ui {
     srv: ID3D11ShaderResourceView,
     target: ID2D1Bitmap1,
     size: u32,
+    /// Lado del atlas cuando no hay nada abierto (`grow` lo agranda mientras settings lo necesita).
+    base: u32,
     /// Estante actual: x, y, alto.
     shelf: (u32, u32, u32),
     map: HashMap<UiKey, Sprite>,
     pending: Vec<(Sprite, UiDraw)>,
     full: bool,
     collection: Option<IDWriteFontCollection>,
-    formats: HashMap<u32, IDWriteTextFormat>,
+    formats: HashMap<(u32, Face), IDWriteTextFormat>,
     factory: ID2D1Factory,
     stroke: ID2D1StrokeStyle,
 }
@@ -137,32 +168,7 @@ impl Ui {
         let consts = buffer(device, 16, D3D11_BIND_CONSTANT_BUFFER, 0, 0)?;
 
         let size = 1024u32;
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: size,
-            Height: size,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let mut tex = None;
-        device.CreateTexture2D(&desc, None, Some(&mut tex))?;
-        let tex: ID3D11Texture2D = tex.unwrap();
-        let mut srv = None;
-        device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
-        let surface: IDXGISurface = tex.cast()?;
-        let props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            colorContext: ManuallyDrop::new(None),
-        };
-        let target = d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+        let (tex, srv, target) = atlas(device, d2d, size)?;
         let factory = d2d.GetFactory()?;
         let sp = D2D1_STROKE_STYLE_PROPERTIES {
             startCap: D2D1_CAP_STYLE_ROUND,
@@ -181,9 +187,10 @@ impl Ui {
             consts,
             quads: None,
             _tex: tex,
-            srv: srv.unwrap(),
+            srv,
             target,
             size,
+            base: size,
             shelf: (0, 0, 0),
             map: HashMap::new(),
             pending: Vec::new(),
@@ -211,18 +218,51 @@ impl Ui {
     }
 }
 
+/// La textura del atlas de la interfaz, de `size` de lado, y Direct2D dibujando en ella.
+unsafe fn atlas(device: &ID3D11Device, d2d: &ID2D1DeviceContext, size: u32) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView, ID2D1Bitmap1)> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size,
+        Height: size,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+    let tex: ID3D11Texture2D = tex.unwrap();
+    let mut srv = None;
+    device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+    let surface: IDXGISurface = tex.cast()?;
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        colorContext: ManuallyDrop::new(None),
+    };
+    let target = d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+    Ok((tex, srv.unwrap(), target))
+}
+
 impl Renderer {
-    fn ui_format(&mut self, px: f32) -> Result<IDWriteTextFormat> {
-        let key = (px * 100.0).round() as u32;
+    fn ui_format(&mut self, px: f32, face: &Face) -> Result<IDWriteTextFormat> {
+        let key = ((px * 100.0).round() as u32, face.clone());
         if let Some(f) = self.ui.formats.get(&key) {
             return Ok(f.clone());
         }
         let f = unsafe {
-            let (family, coll): (&str, Option<IDWriteFontCollection>) = match &self.ui.collection {
-                Some(c) => (UI_FAMILY, Some(c.clone())),
-                None => ("Cascadia Mono", None),
+            let (family, coll): (&str, Option<IDWriteFontCollection>) = match (&self.ui.collection, face) {
+                (_, Face::Family(name)) => (name.as_str(), None),
+                (Some(c), _) => (UI_FAMILY, Some(c.clone())),
+                (None, _) => ("Cascadia Mono", None),
             };
-            let f = self.dwrite.CreateTextFormat(&HSTRING::from(family), coll.as_ref(), DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, &HSTRING::from("en-us"))?;
+            let weight = if *face == Face::Bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            let f = self.dwrite.CreateTextFormat(&HSTRING::from(family), coll.as_ref(), weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, &HSTRING::from("en-us"))?;
             f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             f
         };
@@ -233,11 +273,16 @@ impl Renderer {
     /// Texto de la barra (en la fuente de la interfaz, `px` pixeles). Ancho y alto: los de la
     /// linea, como la mide el navegador.
     pub fn ui_text(&mut self, text: &str, px: f32) -> Option<Sprite> {
-        let key = UiKey::Text(text.to_string(), (px * 100.0).round() as u32);
+        self.ui_text_face(text, px, &Face::Bold)
+    }
+
+    /// Texto en otra fuente (ver `Face`).
+    pub fn ui_text_face(&mut self, text: &str, px: f32, face: &Face) -> Option<Sprite> {
+        let key = UiKey::Text(text.to_string(), (px * 100.0).round() as u32, face.clone());
         if let Some(s) = self.ui.map.get(&key) {
             return Some(*s);
         }
-        let fmt = self.ui_format(px).ok()?;
+        let fmt = self.ui_format(px, face).ok()?;
         let w16: Vec<u16> = text.encode_utf16().collect();
         let layout = unsafe { self.dwrite.CreateTextLayout(&w16, &fmt, 4096.0, 1024.0) }.ok()?;
         let mut m = DWRITE_TEXT_METRICS::default();
@@ -276,6 +321,27 @@ impl Renderer {
         self.ui.pending.clear();
         self.ui.shelf = (0, 0, 0);
         self.ui.full = false;
+    }
+
+    /// Settings necesita mas lugar en el atlas (textos en dos pesos, nombres de fuentes): mientras
+    /// esta abierto el atlas tiene 2048 de lado (16 MB) y al cerrarse vuelve a 1024. Los textos se
+    /// dibujan de nuevo cuando se usan.
+    pub fn ui_grow(&mut self, big: bool) {
+        let want = if big { self.ui.base * 2 } else { self.ui.base };
+        if want == self.ui.size {
+            return;
+        }
+        if let Ok((tex, srv, target)) = unsafe { atlas(&self.device, &self.d2d, want) } {
+            self.ui._tex = tex;
+            self.ui.srv = srv;
+            self.ui.target = target;
+            self.ui.size = want;
+            self.ui_clear();
+            // Las fuentes de las familias que se mostraron no hacen falta mas.
+            if !big {
+                self.ui.formats.retain(|k, _| !matches!(k.1, Face::Family(_)));
+            }
+        }
     }
 
     pub(crate) fn ui_rasterize(&mut self) -> Result<()> {
@@ -373,6 +439,78 @@ impl Renderer {
                 path(&[(7.0, 11.0), (9.0, 9.0), (7.0, 7.0)]);
                 line((11.0, 13.0), (15.0, 13.0));
                 rrect(3.0, 3.0, 18.0, 18.0);
+            }
+            Icon::Search => {
+                let e = D2D1_ELLIPSE { point: p(11.0, 11.0), radiusX: 8.0, radiusY: 8.0 };
+                self.d2d.DrawEllipse(&e, &self.brush, 2.0, &self.ui.stroke);
+                line((21.0, 21.0), (16.65, 16.65));
+            }
+            Icon::ChevronDown => path(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]),
+            Icon::ChevronRight => path(&[(9.0, 18.0), (15.0, 12.0), (9.0, 6.0)]),
+            Icon::Check => path(&[(20.0, 6.0), (9.0, 17.0), (4.0, 12.0)]),
+            Icon::Reset | Icon::Undo | Icon::Redo => {
+                // Un arco de casi toda la vuelta con su flecha (rotate-ccw); Undo / Redo: medio arco.
+                let flip = icon == Icon::Redo;
+                let fx = |x: f32| if flip { 24.0 - x } else { x };
+                if let Ok(g) = self.ui.factory.CreatePathGeometry() {
+                    if let Ok(sink) = g.Open() {
+                        if icon == Icon::Reset {
+                            sink.BeginFigure(p(3.0, 12.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                            let arc = D2D1_ARC_SEGMENT { point: p(12.0, 3.0), size: D2D_SIZE_F { width: 9.0, height: 9.0 }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: D2D1_ARC_SIZE_LARGE };
+                            sink.AddArc(&arc);
+                        } else {
+                            sink.BeginFigure(p(fx(4.0), 13.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                            let arc = D2D1_ARC_SEGMENT { point: p(fx(20.0), 13.0), size: D2D_SIZE_F { width: 8.0, height: 8.0 }, rotationAngle: 0.0, sweepDirection: if flip { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_CLOCKWISE }, arcSize: D2D1_ARC_SIZE_SMALL };
+                            sink.AddArc(&arc);
+                        }
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sink.Close();
+                        self.d2d.DrawGeometry(&g, &self.brush, 2.0, &self.ui.stroke);
+                    }
+                }
+                if icon == Icon::Reset {
+                    path(&[(3.0, 3.0), (3.0, 8.0), (8.0, 8.0)]);
+                } else {
+                    path(&[(fx(4.0), 7.0), (fx(4.0), 13.0), (fx(10.0), 13.0)]);
+                }
+            }
+            Icon::Folder => {
+                if let Ok(g) = self.ui.factory.CreatePathGeometry() {
+                    if let Ok(sink) = g.Open() {
+                        sink.BeginFigure(p(4.0, 20.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                        for q in [(20.0, 20.0), (22.0, 18.0), (22.0, 8.0), (20.0, 6.0), (12.1, 6.0), (10.0, 3.0), (4.0, 3.0), (2.0, 5.0), (2.0, 18.0)] {
+                            sink.AddLine(p(q.0, q.1));
+                        }
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        let _ = sink.Close();
+                        self.d2d.DrawGeometry(&g, &self.brush, 2.0, &self.ui.stroke);
+                    }
+                }
+            }
+            Icon::File => {
+                path(&[(14.0, 2.0), (6.0, 2.0), (4.0, 4.0), (4.0, 20.0), (6.0, 22.0), (18.0, 22.0), (20.0, 20.0), (20.0, 8.0), (14.0, 2.0)]);
+                path(&[(14.0, 2.0), (14.0, 8.0), (20.0, 8.0)]);
+                line((8.0, 13.0), (16.0, 13.0));
+                line((8.0, 17.0), (14.0, 17.0));
+            }
+            Icon::Keyboard => {
+                rrect(2.0, 5.0, 20.0, 14.0);
+                for x in [6.0, 10.0, 14.0, 18.0] {
+                    line((x, 9.0), (x + 0.01, 9.0));
+                }
+                line((8.0, 15.0), (16.0, 15.0));
+            }
+            Icon::Settings => {
+                // Deslizadores (lucide sliders-horizontal): mas claro a este tamaño que el engranaje.
+                line((21.0, 5.0), (14.0, 5.0));
+                line((10.0, 5.0), (3.0, 5.0));
+                line((21.0, 12.0), (12.0, 12.0));
+                line((8.0, 12.0), (3.0, 12.0));
+                line((21.0, 19.0), (16.0, 19.0));
+                line((12.0, 19.0), (3.0, 19.0));
+                line((14.0, 3.0), (14.0, 7.0));
+                line((8.0, 10.0), (8.0, 14.0));
+                line((16.0, 17.0), (16.0, 21.0));
             }
         }
     }
