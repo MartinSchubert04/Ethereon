@@ -1,6 +1,6 @@
 [package]
 name = "etherm"
-version = "0.2.0"
+version = "0.3.0"
 description = "Etherm: terminal nativa (Win32 + Direct3D 11) para PowerShell, bash, WSL y cmd"
 edition = "2021"
 

@@ -24,7 +24,7 @@ a single small process remains in the tray that keeps serving the agent.
 | 4 | Full interface with terminal | Svelte 5: Termius-style hosts by group, keychain, rules with "test a command", approvals, agents, audit with verification and export, settings. xterm.js terminal over PTY. Four themes (Default, Warp, Poolsuite FM, Haze) with 25 palettes. Custom title bar with Termius-style tabs, keyboard shortcuts, and the window comes back with the same position, size and maximized state. Import `~/.ssh/config`, key files and Bitwarden; export OpenSSH (Termius), Bitwarden, CSV, JSON and encrypted backup | `svelte-check` clean. Screenshots of each view and of the four themes driving the WebView through DevTools. Terminal tested through the bastion | Done |
 | 5 | Publishing | GitHub repo, CI (`desktop.yml`: tests, types and build), Release by tag with signed installer and automatic updates (`updater.rs`) | The first push runs the full CI | Done. The `TAURI_SIGNING_PRIVATE_KEY` secret is loaded and releases publish `latest.json` |
 | 6 | Serial console | `serial.rs`: second transport (console cable for switches, APs, routers). `Host::transport` (SSH or Serial, old vaults are read as SSH) with port, baud rate, 8N1, prompt pattern, timeout and login and `enable` credentials. Prompt-based `exec` (no exit code: reads up to the prompt, discards the echo, answers `--More--`), one port per host shared between the terminal and the agent, closed on lock. Same rules, approvals, masking and audit; base read-only list for network gear (`show`, `display`, `get`...), replaceable by the host's or group's. Form with SSH / Serial selector and port list; raw terminal | `serial` tests on a fake in-memory port (prompt, pagers, login, `enable`, timeout, truncation) and an end-to-end one in `broker` (login + `enable` + masked command, read-only, no port in `list_hosts`). **Not tested with real hardware**: see "Pending" | Code done; still needs testing with a cable |
-| 7 | Etherm, native terminal | `apps/etherm`: Win32 window + ConPTY + `alacritty_terminal` + a refterm-style Direct3D 11 renderer (glyph atlas, one pixel shader). PowerShell, Git Bash, WSL, cmd. The user's athanor style with live reload, Sixel, output highlighting, links, search, zoom, performance panel. See [apps/etherm/README.md](../apps/etherm/README.md) | Unit tests (`cargo test -p etherm`). Screenshots of the splash, PSReadLine colors, highlighting, selection, links, Unicode/emoji/Nerd icons, Git Bash, WSL with `less`. 16.5 MB `type`: 10.2 s vs 11.5 s in Windows Terminal, 93 vs 129 MB | Phase 2 done on the `etherm` branch (look of the reference screenshot, tabs, startup); waiting for the user's test |
+| 7 | Etherm, native terminal | `apps/etherm`: Win32 window + ConPTY + `alacritty_terminal` + a refterm-style Direct3D 11 renderer (glyph atlas, one pixel shader). PowerShell, Git Bash, WSL, cmd. The user's athanor style with live reload, Sixel, output highlighting, links, search, zoom, performance panel. See [apps/etherm/README.md](../apps/etherm/README.md) | Unit tests (`cargo test -p etherm`). Screenshots of the splash, PSReadLine colors, highlighting, selection, links, Unicode/emoji/Nerd icons, Git Bash, WSL with `less`. 16.5 MB `type`: 10.2 s vs 11.5 s in Windows Terminal, 93 vs 129 MB | Phase 3 done (tag `etherm-v0.3.0`, in `main`): global hotkey in the spare (100x), OSC 133 marks, underline color, tab drag; waiting for the user's test |
 
 ### Pending
 
@@ -36,7 +36,7 @@ Ordered by how much they contribute versus how much they cost.
 | Serial console: have the terminal warn if the automatic login failed | 6 | On connect, `test_host` attempts the login and `enable` (`serial::ready`) and the console opens anyway even if there's no prompt (device off, booting); today the reason only ends up in "Show logs" |
 | Serial console: commands that ask for confirmation (`reload`, `write erase`) | 6 | They hit the timeout. If needed, a list of answers to prompts (`[confirm]` → Enter) configurable per host |
 
-### Etherm, a native terminal (branch `etherm`, not merged)
+### Etherm, a native terminal
 
 The idea: a terminal of my own called Etherm that opens like PowerShell does today, runs PowerShell and
 bash (Git Bash, WSL, cmd too), and is highly optimized like refterm (Casey Muratori's "How fast should an
@@ -44,7 +44,7 @@ unoptimized terminal run?"), and adds what good custom terminals have: output hi
 
 Phase 1 (Win32 window, ConPTY, `alacritty_terminal`, Direct3D 11 renderer with a glyph atlas and one pixel
 shader, Sixel, highlighting, links, search, zoom, performance panel; 16.5 MB `type`: 10.2 s vs 11.5 s in
-Windows Terminal) and phase 2 are on the `etherm` branch, rebased on `main`. Phase 2 (December 2026):
+Windows Terminal) and phase 2 were built on the `etherm` branch; phase 3 merged it into `main`. Phase 2 (December 2026):
 
 - Looks like the user's PowerShell inside Ethereon (Neovim theme): Ethereon's title bar with tabs and the
   bordered panel (`chrome.rs`), one shell per tab (`session.rs`), `#0c0c0c` with JetBrains Mono 14 px
@@ -56,13 +56,30 @@ Windows Terminal) and phase 2 are on the `etherm` branch, rebased on `main`. Pha
   process on this machine: `CreateProcess` alone takes 33 ms. Full method and proof in
   [etherm-perf.md](etherm-perf.md).
 
+Phase 3 (December 2026, measured on the desktop: i5-12600KF, local session, 143 Hz, AC):
+
+- Global hotkey (Ctrl+Alt+T, `~/.config/etherm/hotkey` or `ETHERM_HOTKEY`) answered by the spare
+  (`hotkey.rs`): it re-presents the window it already built, no process is created. Against Windows
+  Terminal + pwsh (438 / 1231 / 1456 ms): window 3.4 ms, splash 3.6 ms (342x), prompt on screen 3.6 ms
+  (399x), prompt plus a typed key 13.9 ms (105x; p90 84x, most of it is pwsh's own echo). Without the
+  hotkey a new process still can't pass ~19x for the first frame (23 ms to `main`). Second-machine
+  section in [etherm-perf.md](etherm-perf.md).
+- Normal start: WARP (software Direct3D) for the first frames while the GPU device is created (the
+  NVIDIA device takes ~190 ms): first frame 203 → 58 ms.
+- `etherm --autostart=on|off` registers the spare at logon (HKCU Run). Not enabled.
+- Shell-integration marks (OSC 133, from oh-my-posh's `shell_integration`): a gray/green/red line
+  by each prompt and on the scrollbar, Ctrl+Up/Down jump between prompts, a click selects the output.
+- Underline color (SGR 58/59), tabs reordered by dragging.
+- Fixed: `splash.ps1` took `[Math]::Min(1, $x)` as integers (every day lasted 12 h), and `splash.rs`
+  copied it; test runs and the spare's minute refresh no longer advance the engraving playlist.
+
 | Next | Notes |
 |---|---|
-| Test | Use it as the main PowerShell for a day: typing feel, tabs, search, zoom, `theme`, `etherm wsl` with vim / htop. Decide whether to continue |
-| 100x | Only possible with a global hotkey handled inside the already-running spare (~10 ms estimated). Needs `etherm --resident` started at logon (~310 MB) |
-| Startup leftovers | Splash glyph rasterization off the critical path (12-16 ms), a GDI first frame before Direct3D, oh-my-posh cost per prompt, EcoQoS still on `oh-my-posh.exe` |
-| Phase 3 | SSH hosts from the vault (through Ethereon, never a credential to Etherm), tab drag and context menu, splits, OSC 133 prompt marks, default terminal (`ITerminalHandoff`), IME position, UI Automation |
-| Before merging | Its own version and release, separate from Ethereon's (tags `v*` build Ethereon) |
+| Test | Use it as the main PowerShell for a day: typing feel, tabs, search, zoom, `theme`, `etherm wsl` with vim / htop, the hotkey with `etherm --resident`. Decide whether to keep the spare at logon (~310 MB) |
+| The other machine | The work notebook's profile and `splash.ps1` have the phase 2 changes, not phase 3's (Math fix, `shell_integration`, the Etherm cache fix for oh-my-posh's session id) |
+| Startup leftovers | The spare's memory (~310 MB, not trimmed); fewer WARP frames before the switch (the prompt arrives 18 ms later with WARP); oh-my-posh cost per prompt; EcoQoS still on `oh-my-posh.exe` |
+| Later | SSH hosts from the vault (through Ethereon, never a credential to Etherm), tab context menu, splits, default terminal (`ITerminalHandoff`), IME position, UI Automation, splash image stripes when narrowing (reflow) |
+| Releases | Its own version and tags (`etherm-v*`), separate from Ethereon's (`v*` builds Ethereon) |
 
 ### Stage 3, how to approach it
 
@@ -84,6 +101,9 @@ Windows Terminal) and phase 2 are on the `etherm` branch, rebased on `main`. Pha
 | Fonts embedded in the exe (JetBrains Mono, Symbols Nerd Font Mono) and box/block glyphs drawn in software like xterm's customGlyphs | Installed fonts | The look doesn't depend on what's installed; the pixel clock, sigil and bars are seamless |
 | Startup work in parallel (shell thread first, Direct3D and atlases on a thread), shaders compiled in `build.rs`, EcoQoS off for the shell | Sequential init | 248 → 113 ms to the first frame; the background pwsh ran ~3x slower under EcoQoS |
 | Optional spare (`etherm --resident`): a hidden, ready Etherm with pwsh at its prompt takes over the next launch | An instant prompt drawn from a cache | The cached prompt shows stale time and git status; the spare shows the real one in ~100 ms. Opt-in because it costs ~310 MB |
+| Etherm: global hotkey registered by the spare, which re-presents its pre-built window | Opening a new process faster | Creating any process costs 23 ms here (33 ms on the notebook): 100x needs no process on the hot path |
+| Etherm: first frames with WARP, then the GPU device | Waiting for the hardware device | Creating the NVIDIA device takes ~190 ms; WARP ~44 ms, with no blank frame at the switch |
+| Etherm: prompt marks from oh-my-posh's `shell_integration` | Emitting OSC 133 from the profile | The theme already knows where the prompt starts and ends; the profile stays as it was |
 | Exit with `TerminateProcess` | Normal process exit | A DLL sometimes hung on unload and left unkillable processes that locked `etherm.exe` |
 | Etherm: `alacritty_terminal` for the emulation | Writing a VT parser and grid | The renderer is the part worth owning; a complete, tested xterm emulation is months of work |
 | Etherm: Direct3D 11 + DirectWrite, one full-screen pixel shader over a cell buffer (refterm) | wgpu, or Direct2D drawing text runs | No per-glyph geometry, no breaks per color: the frame cost does not depend on the content (0.3 ms) |

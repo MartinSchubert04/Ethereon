@@ -5,7 +5,7 @@ in a ConPTY, `alacritty_terminal` for the emulation and a Direct3D 11 renderer o
 [refterm](https://github.com/cmuratori/refterm). It looks like Ethereon's terminal (its Neovim theme, see
 "Style") and adds output highlighting, links, search, Sixel images and a performance panel.
 
-Status: **phase 1, a prototype to try out** (see "Phase 1 test" below and stage 7 in
+Status: **phase 3, to try out** (see "Test" below and stage 7 in
 [docs/PLAN.md](../../docs/PLAN.md)).
 
 ## Usage
@@ -230,7 +230,7 @@ when that is ready.
 Both are capped by ConPTY (see the terminal-perf notes): the renderer is not the bottleneck for local
 shells. Etherm draws at the monitor's refresh rate (180 fps here) at 0.3 ms per frame.
 
-## Phase 1 test
+## Test
 
 What to try before deciding whether to continue:
 
@@ -239,9 +239,10 @@ What to try before deciding whether to continue:
 3. The splash, the prompt, `theme umber` and back (Etherm should reload by itself).
 4. Selection, copy/paste, right click, Ctrl click on a link, Ctrl Shift F search, zoom.
 5. `etherm bash`, `etherm wsl` with `vim` / `htop` (mouse, alternate screen, resizing).
-6. Anything that looks different from Windows Terminal.
+6. `etherm --resident`, then Ctrl+Alt+T from anywhere (a new window each time); Ctrl+Up / Ctrl+Down between prompts.
+7. Anything that looks different from Windows Terminal.
 
-Known gaps (phase 2): splits, the agent's terminals from Ethereon (SSH hosts from the vault),
+Known gaps: splits, the agent's terminals from Ethereon (SSH hosts from the vault),
 IME composition window position, accessibility (UI Automation), the splash image breaks into stripes
 when narrowing the window (text reflow), SGR 21 (double underline in xterm; `alacritty_terminal` ignores
 it), the shell-integration marks need the shell to send OSC 133 (oh-my-posh does; plain cmd and bash
