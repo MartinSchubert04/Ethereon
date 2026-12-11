@@ -257,6 +257,8 @@ impl Renderer {
         }
         let f = unsafe {
             let (family, coll): (&str, Option<IDWriteFontCollection>) = match (&self.ui.collection, face) {
+                // Las que vienen dentro de Etherm estan en su coleccion, no en la del sistema.
+                (Some(c), Face::Family(name)) if crate::settings::fontpick::EMBEDDED.contains(&name.as_str()) => (name.as_str(), Some(c.clone())),
                 (_, Face::Family(name)) => (name.as_str(), None),
                 (Some(c), _) => (UI_FAMILY, Some(c.clone())),
                 (None, _) => ("Cascadia Mono", None),
@@ -455,9 +457,13 @@ impl Renderer {
                 if let Ok(g) = self.ui.factory.CreatePathGeometry() {
                     if let Ok(sink) = g.Open() {
                         if icon == Icon::Reset {
+                            // M3 12 a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74 L3 8
                             sink.BeginFigure(p(3.0, 12.0), D2D1_FIGURE_BEGIN_HOLLOW);
-                            let arc = D2D1_ARC_SEGMENT { point: p(12.0, 3.0), size: D2D_SIZE_F { width: 9.0, height: 9.0 }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: D2D1_ARC_SIZE_LARGE };
+                            let arc = D2D1_ARC_SEGMENT { point: p(12.0, 3.0), size: D2D_SIZE_F { width: 9.0, height: 9.0 }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, arcSize: D2D1_ARC_SIZE_LARGE };
                             sink.AddArc(&arc);
+                            let arc = D2D1_ARC_SEGMENT { point: p(5.26, 5.74), size: D2D_SIZE_F { width: 9.75, height: 9.75 }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, arcSize: D2D1_ARC_SIZE_SMALL };
+                            sink.AddArc(&arc);
+                            sink.AddLine(p(3.0, 8.0));
                         } else {
                             sink.BeginFigure(p(fx(4.0), 13.0), D2D1_FIGURE_BEGIN_HOLLOW);
                             let arc = D2D1_ARC_SEGMENT { point: p(fx(20.0), 13.0), size: D2D_SIZE_F { width: 8.0, height: 8.0 }, rotationAngle: 0.0, sweepDirection: if flip { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_CLOCKWISE }, arcSize: D2D1_ARC_SIZE_SMALL };

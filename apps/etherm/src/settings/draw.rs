@@ -21,8 +21,8 @@ use crate::render::Renderer;
 use crate::ui::{Face, Icon, Quad, Sprite};
 
 /// Ancho del cajon y de su columna de secciones, en px CSS.
-pub const WIDTH: f32 = 520.0;
-pub const RAIL: f32 = 136.0;
+pub const WIDTH: f32 = 540.0;
+pub const RAIL: f32 = 156.0;
 const HEAD: f32 = 46.0;
 const SEARCH_H: f32 = 30.0;
 const FOOT_H: f32 = 40.0;
@@ -279,9 +279,10 @@ pub fn scheme_name(id: &str) -> String {
 /// El valor que muestra una fila, como texto, y si es el automatico (se muestra apagado).
 fn shown(kind: Kind, target: &Target, cfg: &Config, base: &Style) -> (String, bool) {
     let v = target.get(cfg);
+    let listed = matches!(kind, Kind::Choice(c) if c.iter().any(|(k, _)| *k == "auto"));
     let auto = match &v {
         None => true,
-        Some(Value::Str(s)) => s == "auto",
+        Some(Value::Str(s)) => s == "auto" && !listed,
         _ => false,
     };
     if !auto {
@@ -295,7 +296,7 @@ fn shown(kind: Kind, target: &Target, cfg: &Config, base: &Style) -> (String, bo
         );
     }
     let inherited = matches!(target, Target::Path(..));
-    let eff = super::effective(target.setting().key, base);
+    let eff = super::effective(&target.window_key(), base);
     let text = match (inherited, eff) {
         (true, _) => "Same as the window".to_string(),
         (false, Some(e)) => format!("Auto · {}", super::show_value(kind, &e)),
@@ -408,9 +409,11 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
         let cl = "Compare";
         let cw = measure(r, cl, FS_SM, &Face::Regular, s) + 16.0;
         let on = d.hover == Some(Hit::Compare);
-        let rr = p.framed(x - 8.0 - cw, hy - 12.0, cw, 24.0, if on { th.c.hover } else { 0 }, OPAQUE | th.c.line, RADIUS_SM);
+        let held = d.comparing;
+        let fill = if held { OPAQUE | th.c.panel2 } else if on { th.c.hover } else { 0 };
+        let rr = p.framed(x - 8.0 - cw, hy - 12.0, cw, 24.0, fill, OPAQUE | if held { th.c.accent } else { th.c.line }, RADIUS_SM);
         hits.push((Hit::Compare, rr));
-        p.text(r, cl, FS_SM, &Face::Regular, x - cw, hy, OPAQUE | if on { th.c.text } else { th.c.text3 });
+        p.text(r, cl, FS_SM, &Face::Regular, x - cw, hy, OPAQUE | if held { th.c.accent } else if on { th.c.text } else { th.c.text3 });
         p.framed(x, hy - 12.0, total, 24.0, OPAQUE | th.c.bar, OPAQUE | th.c.line, RADIUS_SM);
         x += 2.0;
         for (k, l) in labels.iter().enumerate() {
@@ -437,9 +440,12 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
         let f = if focused { Some(&d.search) } else { None };
         // El campo sin su marco (ya esta dibujado): texto y cursor.
         draw_inline(&mut p, r, &th, fx, sy, room, SEARCH_H, f, &d.search.text);
-    } else {
-        p.text(r, "Search settings", FS, &Face::Regular, fx, sy + SEARCH_H / 2.0, OPAQUE | th.c.text3);
-        p.text_right(r, "Ctrl+F", FS_SM, &Face::Regular, sx + sw - 10.0, sy + SEARCH_H / 2.0, OPAQUE | th.c.text3);
+    }
+    if d.search.text.is_empty() {
+        p.text(r, "Search settings", FS, &Face::Regular, fx + 2.0, sy + SEARCH_H / 2.0, OPAQUE | th.c.text3);
+        if !focused {
+            p.text_right(r, "Ctrl+F", FS_SM, &Face::Regular, sx + sw - 10.0, sy + SEARCH_H / 2.0, OPAQUE | th.c.text3);
+        }
     }
     if !d.search.text.is_empty() {
         let bx = sx + sw - 26.0;
@@ -581,6 +587,12 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
                 let editing = d.edit.as_ref().filter(|(k, _, _)| *k == i).map(|(_, f, _)| f);
                 let (text, auto) = shown(*kind, target, cx.cfg, cx.base);
                 let bad = d.note.as_ref().is_some_and(|(id, _)| *id == row.id());
+                // Botones segmentados si entran sin cortar la etiqueta; si no, una lista.
+                let seg_fits = |r: &mut Renderer| {
+                    let room = ctl_r - lx - measure(r, &row.label, FS, &Face::Regular, s) - 16.0;
+                    let need: f32 = super::choices(Some(target.setting()), *kind).iter().map(|(_, l)| measure(r, l, FS_SM, &Face::Regular, s) + 14.0).sum::<f32>() + 4.0;
+                    need <= room
+                };
                 match kind {
                     Kind::Bool => {
                         let on = target.get(cx.cfg) == Some(Value::Bool(true));
@@ -593,7 +605,7 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
                         }
                         cl = x;
                     }
-                    Kind::Choice(c) if c.len() + target.setting().has_auto() as usize <= 3 && matches!(target, Target::Setting(_)) => {
+                    Kind::Choice(c) if c.len() + target.setting().has_auto() as usize <= 3 && matches!(target, Target::Setting(_)) && seg_fits(r) => {
                         let items = super::choices(Some(target.setting()), *kind);
                         let cur = target.get(cx.cfg);
                         let ws: Vec<f32> = items.iter().map(|(_, l)| measure(r, l, FS_SM, &Face::Regular, s) + 14.0).collect();
@@ -656,7 +668,7 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
                         let tw = 100.0;
                         let x = ctl_r - vw - 10.0 - tw;
                         cl = x;
-                        let cur = target.get(cx.cfg).and_then(|v| num(&v)).or_else(|| super::effective(target.setting().key, cx.base).and_then(|v| num(&v))).unwrap_or(lo);
+                        let cur = target.get(cx.cfg).and_then(|v| num(&v)).or_else(|| super::effective(&target.window_key(), cx.base).and_then(|v| num(&v))).unwrap_or(lo);
                         let f = ((cur - lo) / (hi - lo).max(1e-9)).clamp(0.0, 1.0) as f32;
                         let rr = p.rect(x, cy - 9.0, tw, 18.0, 0, 0.0);
                         p.rect(x, cy - 2.0, tw, 4.0, OPAQUE | th.c.line_strong, 2.0);
@@ -706,10 +718,22 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
                         let ww = (rx - lx - 150.0).clamp(150.0, 220.0);
                         let x = ctl_r - ww;
                         cl = x;
-                        let shown_text = if matches!(target, Target::Path(..)) && target.get(cx.cfg).is_none() { String::new() } else { text.clone() };
-                        let ph = match kind {
-                            Kind::Regex => "regular expression",
-                            Kind::FontList | Kind::Features => "comma separated",
+                        // Sin escribir: lo que usa en su lugar, apagado.
+                        let unset = auto || (matches!(target, Target::Path(..)) && target.get(cx.cfg).is_none());
+                        let shown_text = if unset { String::new() } else { text.clone() };
+                        // Vacio en un perfil: lo que usa en su lugar.
+                        let prof = target.profile_id().and_then(|id| crate::pty::profiles(cx.cfg).into_iter().find(|p| p.id == id));
+                        let ph_own;
+                        let ph = match (kind, target.window_key().as_str(), &prof) {
+                            _ if auto && !matches!(target, Target::Path(..)) => &text,
+                            (Kind::Regex, ..) => "regular expression",
+                            (Kind::FontList | Kind::Features, ..) => "comma separated",
+                            (_, "name", Some(p)) => {
+                                ph_own = p.name.clone();
+                                &ph_own
+                            }
+                            (_, "command", Some(p)) if p.builtin => "the built-in one",
+                            (_, "cwd", Some(_)) => "like the window",
                             _ if matches!(target, Target::Path(..)) => "empty",
                             _ => "",
                         };
@@ -862,11 +886,12 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
     let n = cx.edits.map(|e| e.changed_since_start()).unwrap_or(0);
     let pending = cx.edits.is_some_and(|e| e.save_due.is_some());
     let status = match (n, pending) {
+        _ if d.comparing => "Showing how it was before".to_string(),
         (0, _) => "No changes".to_string(),
         (n, true) => format!("{n} changed · saving"),
         (n, false) => format!("{n} changed · saved"),
     };
-    p.text(r, &status, FS_SM, &Face::Regular, x0 + PAD, fcy, OPAQUE | th.c.text3);
+    p.text(r, &status, FS_SM, &Face::Regular, x0 + PAD, fcy, OPAQUE | if d.comparing { th.c.accent } else { th.c.text3 });
     let mut x = x0 + w - PAD;
     let (can_undo, can_redo) = cx.edits.map(|e| (e.can_undo(), e.can_redo())).unwrap_or((false, false));
     for (k, f) in FOOT.iter().enumerate().rev() {

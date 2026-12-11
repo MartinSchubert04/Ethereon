@@ -748,7 +748,7 @@ label/help/TOML path/roundtrip for every entry automatically; `--print-config` a
 A new table: a `pub struct X in x [as "a.b"], section S { }` block in your file plus one field line in
 `Config` (`config/mod.rs`). Lists and maps (`[[highlight.rule]]`, `[keys]`, `[profile.<name>]`) are one
 setting holding a `Value` (`Kind::List` / `Kind::Map`): a key that matches a setting takes the whole
-subtree. Root-level keys use `as ""` (key = field name). Settings carried by `Style` (palette, fonts,
+subtree. Root-level keys use `as ""` (key = field name; fixed in A2, see §8.7). Settings carried by `Style` (palette, fonts,
 size, cell metrics) go through `presets::resolve`; everything else is read from `Config` directly.
 
 **Apply.** On reload `App::apply` computes `diff(old, new)` and does each step once: a `Style` change
@@ -779,6 +779,44 @@ D `shell/*`, `sections/shell.rs`.
 
 **Testing.** `ETHERM_CONFIG_DIR=<temp dir>` for every test window (never the user's folder).
 `etherm --print-config --defaults <dir>\etherm.toml` gives the all-defaults file for G2.
+
+### 8.7 A2 handoff
+
+A2 is on `etherm-set-a2` (commits `Etherm settings A2: ...`). G1 holds: with no `etherm.toml` the
+captures (debug and release, 120 DPI) are identical to A1's, and stay identical after opening the
+palette, previewing a font and pressing Esc. Startup is within noise (config ~3 ms on a debug build
+like A1, first present unchanged). The drawer, the palette and their atlas growth cost nothing until
+opened.
+
+**What exists**
+
+| Where | What |
+|---|---|
+| `settings/mod.rs` | `Edits` (committed / saved / start, undo and redo coalesced per row within 1.5 s, 500 ms debounced save through `file::Doc`, per key: tables are diffed key by key), `Drawer` and its keyboard / mouse handling, list and color popups, key recorder, importers, C10 compare |
+| `settings/rows.rs` | Rows from the registry (`sections::all()`): generic editors for every `Kind`, special pages for `[keys]` and `[profile.*]`, `Target::Path` for values inside a `Value` (lists, maps, profile fields), search (`word_hit`: substring or initials) |
+| `settings/draw.rs` | The drawer (540 px: header, search, rail, rows, footer), popups |
+| `settings/sample.rs` | Sample terminal output (`bytes(cols)`); `prompt_lines` is where D's `shell::sample_lines` goes |
+| `settings/fontpick.rs` | Monospace families on a thread (replace with B's `render::monospace_families()`) |
+| `palette.rs` | Ctrl+Shift+P: actions, profiles, schemes / fonts (previewed, Esc reverts), choices, toggles, setting jumps |
+| `keys.rs` | `[keys]` read and validated (`Keymap::new` → `problems`), `send = "..."` bindings, `Action::{Settings, Palette, NewTabProfile, Unbound}` |
+| `pty.rs` | `profiles(cfg)`, `for_profile(cfg, id)`: built-ins plus `[profile.<id>]` (`name command cwd env hidden` and any section as override) |
+| `config/import.rs` | Scheme importers (WT, iTerm2, base16, Ghostty, Alacritty), WT profiles (C9) |
+| `config/sections/window.rs` | `[keys]`, `[hotkey] combo mode toggle_height autostart`, `[startup] splash start_dir gpu`, `[profiles] default`, `[profile.*]` |
+| `main.rs` | `WM_TEST` (test mode only), dropdown (S7), `style_for(profile)`, `apply_hotkey`, `ui_overlays` |
+
+**Settings from other packages** need nothing: every registry entry gets a row in its section, with
+the control its `Kind` asks for (`Kind::Items` / `List` / `Map` get list editors with add and remove).
+Root keys with `as ""` work now (the macro takes the table as `tt`; before it produced `.key`).
+`--print-config` writes an empty `Kind::Items` list as a comment, so a `[[table.key]]` added by hand
+later still parses.
+
+**Hooks left for others** (one line each, in `main.rs`): `wheel_lines()` (C), `blink_ms()` (B; both
+`SetTimer(TIMER_BLINK)` calls use it), `sample::prompt_lines` (D). Key → search goes through
+`Action::Find` and `search_key` as before.
+
+**Known gaps**: highlighting is per window, not per profile; the dropdown appears without a slide;
+the palette fades in (no scale); no file dialog in test mode; `Kind::Path` has no folder picker; the
+profile hook button is D's.
 
 ## 9. Sources
 

@@ -23,7 +23,7 @@ choice! {
 
 choice! {
     pub enum Splash {
-        Auto = "auto" "athanor splash (PowerShell)",
+        Auto = "auto" "Auto",
         Off = "off" "Off",
     }
 }
@@ -50,8 +50,8 @@ settings! {
             "Global hotkey", "Shows Etherm from anywhere while it waits in the background (Start with Windows, or etherm --resident). off turns it off.";
         mode: HotkeyMode = HotkeyMode::NewWindow, Kind::Choice(HotkeyMode::CHOICES), apply HOTKEY,
             "Hotkey opens", "New window: every press opens one. Dropdown: one window slides down from the top of the screen and hides on the next press or when it loses focus.";
-        toggle_height: f32 = 0.45, Kind::Float { min: 0.2, max: 1.0, step: 0.05, unit: "of the screen" }, apply HOTKEY,
-            "Dropdown height", "Height of the dropdown window, as a fraction of the screen.";
+        toggle_height: f32 = 0.45, Kind::Float { min: 0.2, max: 1.0, step: 0.05, unit: "" }, apply HOTKEY,
+            "Dropdown height", "Height of the dropdown window, as a fraction of the screen (0.45 = 45 %).";
         autostart: bool = false, Kind::Bool, apply HOTKEY,
             "Start with Windows", "Keeps a hidden Etherm ready from logon (about 300 MB), so the hotkey shows a window in a few milliseconds.";
     }

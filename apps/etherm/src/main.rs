@@ -1626,6 +1626,9 @@ impl App {
         }
         let Some((start, committed)) = self.edits.as_ref().map(|e| (e.start.clone(), e.committed.clone())) else { return };
         self.comparing = on;
+        if let Some(d) = self.drawer.as_mut() {
+            d.comparing = on;
+        }
         self.show_cfg(if on { start } else { committed });
         self.render();
     }
@@ -1777,6 +1780,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_TAKE_HOTKEY => with_app(|a| a.take_hotkey()),
         WM_SETTINGS_WAKE => with_app(|a| {
             a.palette_fonts();
+            a.settings_fonts();
             a.render();
         }),
         WM_TEST if test_mode() => with_app(|a| a.on_test(wp.0, lp.0)),

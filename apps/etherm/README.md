@@ -32,13 +32,19 @@ prompt, and the next hidden Etherm starts building in the background. After a pr
 that was shown keeps the hotkey until the new hidden one is ready and takes it over; a press in
 between opens a normal `etherm`. So every press opens a new window, like `wt -w new`.
 
-To change it, write the combination on the first line of `%USERPROFILE%\.config\etherm\hotkey`
-(lines starting with `#` are ignored), or set `ETHERM_HOTKEY`, then restart the resident one
-(`etherm --resident=off`, `etherm --resident`). Examples: `Ctrl+Alt+T`, ``Win+` ``, `Ctrl+Shift+F12`,
+To change it, use Settings → Startup & hotkey (press Enter on "Global hotkey" and type the
+combination; `[hotkey] combo` in `etherm.toml`), or set `ETHERM_HOTKEY`. The resident Etherm
+re-registers it right away. The old `~/.config/etherm/hotkey` file is still read when `combo` is not
+set. Examples: `Ctrl+Alt+T`, ``Win+` ``, `Ctrl+Shift+F12`,
 `F13`. `off` turns it off. Modifiers: Ctrl, Alt, Shift, Win. Keys: letters, digits, F1–F24, `` ` ``,
 Space, Enter, Tab, Esc and the other named keys in `src/hotkey.rs`. A key without a modifier is only
 accepted for F keys. If another program already holds the combination, the resident Etherm keeps
-retrying and shows one message saying which file to change.
+retrying and shows one message pointing to Settings.
+
+**Dropdown** (`[hotkey] mode = "toggle"`, "Hotkey opens: Dropdown"): the hotkey shows the resident
+window at the top of the monitor under the mouse, as wide as the work area and `toggle_height` of its
+height (0.45 by default), and hides it again; it also hides when it loses focus. "Start with Windows"
+(`autostart`) writes the same HKCU Run value as `--autostart=on`.
 
 The shell gets `TERM_PROGRAM=Etherm` and `COLORTERM=truecolor`. The PowerShell profile and athanor's
 splash check for `Etherm` to pick the athanor theme and show the engraving with Sixel.
@@ -66,6 +72,46 @@ splash check for `Etherm` to pick the athanor theme and show the engraving with 
 | Ctrl Shift H | Output highlighting on or off |
 | Ctrl Shift F12 | Performance panel (fps, ms per frame, MB/s in, glyphs, grid, cell size) |
 | Ctrl click | Open the link under the mouse (it is underlined on hover) |
+| Ctrl , | Settings (also in the ≡ menu) |
+| Ctrl Shift P | Command palette |
+| F2 (held), or holding Compare | With Settings open: show the tab as it was when Settings opened |
+
+Every action can be rebound, unbound or given more shortcuts in Settings → Keys (or `[keys]` in
+`etherm.toml`: `"ctrl+shift+t" = "new_tab"`, `"ctrl+w" = "unbound"`, `"shift+enter" = { send =
+"\u001b\r" }`). Conflicts and unknown names are listed on that page. The ≡ menu shows each item's
+current shortcut and one "New tab" entry per profile.
+
+## Settings
+
+Ctrl+, opens Settings as a drawer on the right of the window, over the live tab, so each change shows
+in the tab while you make it. Everything is saved to `etherm.toml` half a second after the last change
+(only the keys that differ from the default, keeping comments and anything else in the file);
+there is no Save button.
+
+- **Keyboard**: Up / Down move between rows, Left / Right change a choice, a number or a toggle,
+  Enter opens a list or edits a field, Delete or Backspace resets a row, Ctrl+Up / Ctrl+Down change
+  section, Tab cycles search → rows → sections → footer, Ctrl+F searches (words match labels, keys, help and choices; `fs` matches "Font
+  size"), Ctrl+Z / Ctrl+Y undo and redo, Esc closes a popup, then the search, then the drawer.
+- **Lists** (schemes, fonts): arrows preview in the tab, Enter keeps, Esc goes back. Type to filter
+  when the list is long. Colors open a picker with the scheme's colors, a hex field and H/S/L sliders.
+- **Changed rows** have an accent bar and a reset button; each section shows "N changed" and "Reset
+  section"; the footer has Undo, Redo, "Revert all" (back to how it was when Settings opened), and
+  opens `etherm.toml` or its folder.
+- **This tab / Sample**: Sample replaces the grid with sample output (ls, git diff, logs, the 256
+  colors, text styles, box drawing, icons) to judge a scheme or a font.
+- **Compare**: hold F2 or the Compare button to see the tab as it was before.
+- **Import a color scheme**: the button after "Color scheme", or drop the file on the window: Windows
+  Terminal JSON, iTerm2 `.itermcolors`, base16 YAML, Ghostty and Alacritty. It lands in
+  `~/.config/etherm/schemes/` and becomes the scheme. "Import from Windows Terminal" (Profiles) reads
+  its `settings.json` (without changing it) and adds its profiles and schemes.
+- **Profiles**: the built-in shells (PowerShell, Windows PowerShell, Git Bash, WSL, cmd) plus your
+  own (`[profile.<id>]`: name, command line, start folder, hidden). A profile can override any
+  setting for its tabs (color scheme, font, size): `[profile.lab.appearance] scheme = "..."`. The
+  default profile opens with `etherm` and "+ New tab"; `etherm <id>` opens another.
+
+**Command palette** (Ctrl+Shift+P): type to find any action (with its shortcut), "New tab: <profile>",
+"Color scheme: <name>" and "Font: <name>" (previewed while selected, Enter keeps, Esc goes back), the
+values of any choice or toggle, and "Settings: <row>" to jump to a row.
 | Double / triple click | Select a word / a line; Shift click extends |
 
 ## Style
@@ -155,7 +201,12 @@ caption (drag, double click maximizes), the edges for resizing and the maximize 
 frame Windows pushes off screen.
 
 `ETHERM_TEST=1` (automatic tests): the window opens without activating and at the bottom of the z-order;
-mouse leave tracking is off there, so hover can be tested with posted `WM_MOUSEMOVE` messages.
+mouse leave tracking is off there, so hover can be tested with posted `WM_MOUSEMOVE` messages. Ctrl
+shortcuts can't be posted (Etherm reads `GetKeyState`), so test mode also takes `WM_APP+20`: wparam 1
+opens Settings (lparam = section index + 1), 2 the palette, 3 a key (lparam = vk | mods << 16; 1
+Shift, 2 Ctrl, 4 Alt), 4 closes both, 5 toggles Sample, 6 compares (lparam 1 / 0).
+`ETHERM_TEST_OPEN=settings`, `settings:<n>` or `palette` opens one at startup. In test mode the file
+dialogs and autostart are skipped.
 
 ## How it works
 

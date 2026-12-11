@@ -158,6 +158,8 @@ pub enum Recording {
 }
 
 pub struct Drawer {
+    /// Mostrando lo de antes ("hold to compare").
+    pub comparing: bool,
     pub section: Section,
     pub search: TextField,
     pub zone: Zone,
@@ -228,6 +230,7 @@ impl Drawer {
             x0: f32::MAX,
             follow: false,
             anim: crate::os_animations(),
+            comparing: false,
         }
     }
 
@@ -280,7 +283,9 @@ pub fn show_value(kind: Kind, v: &Value) -> String {
 /// Las opciones de un control de eleccion: con `auto` primero si la opcion lo acepta.
 pub fn choices(s: Option<&Setting>, kind: Kind) -> Vec<(Value, String)> {
     let mut out = Vec::new();
-    if s.is_some_and(|s| s.has_auto()) {
+    // `auto` primero, salvo que la eleccion ya lo tenga con su nombre.
+    let listed = matches!(kind, Kind::Choice(c) if c.iter().any(|(v, _)| *v == "auto"));
+    if s.is_some_and(|s| s.has_auto()) && !listed {
         out.push((Value::Str("auto".into()), "Auto".into()));
     }
     if let Kind::Choice(c) = kind {
@@ -503,11 +508,11 @@ impl App {
 
     pub(crate) fn settings_open(&mut self, section: Option<Section>) {
         self.palette_close(false);
-        let cfg = self.cfg.clone();
         let ed = self.edits();
         ed.start = ed.committed.clone();
-        let _ = cfg;
         if self.drawer.is_none() {
+            // Las fuentes del sistema se buscan ya, en otro hilo: la lista de Font sale completa.
+            let _ = fontpick::families(self.hwnd, crate::WM_SETTINGS_WAKE);
             let first = rows::visible_sections().first().copied().unwrap_or(Section::Appearance);
             self.drawer = Some(Box::new(Drawer::new(section.unwrap_or(first))));
             self.renderer.ui_grow(true);
@@ -906,7 +911,7 @@ impl App {
         let cur = match self.row_value(target) {
             Some(Value::Int(n)) => n as f64,
             Some(Value::Float(f)) => f,
-            _ => effective(target.setting().key, &self.base).and_then(|v| match v {
+            _ => effective(&target.window_key(), &self.base).and_then(|v| match v {
                 Value::Int(n) => Some(n as f64),
                 Value::Float(f) => Some(f),
                 _ => None,
@@ -1047,7 +1052,7 @@ impl App {
         let (text, before) = match &r.kind {
             RowKind::Edit { target, .. } => {
                 let v = self.row_value(target);
-                let shown = v.clone().or_else(|| effective(target.setting().key, &self.base));
+                let shown = v.clone().or_else(|| effective(&target.window_key(), &self.base));
                 (shown.map(|v| if v == Value::Str("auto".into()) { String::new() } else { edit_text(&v) }).unwrap_or_default(), v)
             }
             RowKind::Send(c) => {
@@ -1299,6 +1304,23 @@ impl App {
         let d = self.drawer.as_mut().unwrap();
         d.popup = Some(Popup::List { row, sel, scroll: sel.saturating_sub(4), items, filter: TextField::default(), preview: matches!(kind, Kind::Scheme | Kind::Font), before });
         self.render();
+    }
+
+    /// Llegaron las fuentes del sistema: la lista de fuentes abierta las suma (con su filtro y la
+    /// misma opcion elegida).
+    pub(crate) fn settings_fonts(&mut self) {
+        let Some(row) = self.drawer.as_ref().and_then(|d| match &d.popup {
+            Some(Popup::List { row, .. }) if matches!(d.rows.get(*row).map(|r| &r.kind), Some(RowKind::Edit { kind: Kind::Font, .. })) => Some(*row),
+            _ => None,
+        }) else {
+            return;
+        };
+        let fresh = self.list_items(row);
+        if let Some(Popup::List { items, sel, .. }) = self.drawer.as_mut().and_then(|d| d.popup.as_mut()) {
+            let cur = items.get(*sel).map(|i| i.value.clone());
+            *items = fresh;
+            *sel = cur.and_then(|v| items.iter().position(|i| i.value == v)).unwrap_or(0);
+        }
     }
 
     /// Las opciones que deja ver el filtro de la lista.

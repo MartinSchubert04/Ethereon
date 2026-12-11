@@ -159,6 +159,12 @@ pub fn print_config(cfg: &Config, defaults: bool) -> String {
                 wrap(&format!("One of: {}.", list.join("; ")), &mut out);
             }
             let v = if defaults { (s.default)() } else { (s.get)(cfg) };
+            // Una lista de tablas vacia no se escribe `rule = []`: quien agregue despues un
+            // `[[tabla.rule]]` a mano tendria la clave dos veces (TOML no lo deja).
+            if matches!(s.kind, Kind::Items(_)) && v == Value::List(Vec::new()) {
+                out.push_str(&format!("# Add [[{}]] tables here.\n", s.key));
+                continue;
+            }
             out.push_str(&format!("{} = {}\n", split(s.key).1, v.to_toml()));
         }
     }
@@ -349,6 +355,17 @@ mod tests {
         let (back, issues) = parse(&print_config(&c, false));
         assert!(issues.is_empty(), "{issues:?}");
         assert!(back == c);
+    }
+
+    #[test]
+    fn empty_table_lists_leave_room() {
+        // Despues de la referencia se puede agregar un `[[tabla.clave]]` a mano.
+        let text = print_config(&Config::default(), true);
+        for s in sections::all().filter(|s| matches!(s.kind, Kind::Items(_))) {
+            assert!(!text.contains(&format!("\n{} = []", split(s.key).1)), "{}", s.key);
+            let more = format!("{text}\n[[{}]]\n", s.key);
+            assert!(more.parse::<toml_edit::DocumentMut>().is_ok(), "{}", s.key);
+        }
     }
 
     #[test]

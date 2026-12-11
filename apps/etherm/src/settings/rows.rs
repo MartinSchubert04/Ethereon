@@ -40,6 +40,29 @@ impl std::fmt::Debug for Target {
 }
 
 impl Target {
+    /// En un campo de un perfil (`profile.<id>.font.size`), la clave de la ventana que hereda
+    /// (`font.size`); en las demas, la propia.
+    pub fn window_key(&self) -> String {
+        match self {
+            Target::Path(s, segs) if s.key == "profile" && segs.len() > 1 => segs[1..].iter().map(|g| match g {
+                Seg::Key(k) => k.clone(),
+                Seg::Index(i) => i.to_string(),
+            }).collect::<Vec<_>>().join("."),
+            t => t.setting().key.to_string(),
+        }
+    }
+
+    /// El perfil de un campo de perfil.
+    pub fn profile_id(&self) -> Option<&str> {
+        match self {
+            Target::Path(s, segs) if s.key == "profile" => match segs.first()? {
+                Seg::Key(k) => Some(k),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn setting(&self) -> &'static Setting {
         match self {
             Target::Setting(s) | Target::Path(s, _) => s,
@@ -248,9 +271,9 @@ pub fn visible_sections() -> Vec<Section> {
     Section::ALL.iter().copied().filter(|s| settings_of(*s).next().is_some()).collect()
 }
 
-/// Lo que la busqueda compara de una opcion: etiqueta, clave, ayuda, opciones y la seccion.
+/// Lo que la busqueda compara de una opcion: etiqueta, clave, ayuda y opciones.
 fn haystack(s: &Setting) -> String {
-    let mut h = format!("{} {} {} {}", s.label, s.key, s.section.title(), s.help);
+    let mut h = format!("{} {} {}", s.label, s.key, s.help);
     if let Kind::Choice(c) = s.kind {
         for (v, l) in c {
             h += &format!(" {v} {l}");
@@ -306,10 +329,21 @@ pub fn fuzzy(q: &str, text: &str) -> Option<(i32, Vec<usize>)> {
     Some((score, pos))
 }
 
+/// Una palabra de la busqueda esta en `text`: tal cual (sin mayusculas) o como iniciales de sus
+/// palabras (`fs` -> "Font size").
+pub fn word_hit(w: &str, text: &str) -> bool {
+    let (w, t) = (w.to_lowercase(), text.to_lowercase());
+    if t.contains(&w) {
+        return true;
+    }
+    let initials: String = t.split(|c: char| !c.is_alphanumeric()).filter_map(|p| p.chars().next()).collect();
+    w.len() >= 2 && initials.contains(&w)
+}
+
 /// La busqueda de settings: las palabras de la consulta, cada una tiene que estar.
 pub fn matches(q: &str, s: &Setting) -> bool {
-    let h = haystack(s).to_lowercase();
-    q.split_whitespace().all(|w| fuzzy(w, &h).is_some() && (w.len() < 3 || h.contains(&w.to_lowercase()) || fuzzy(w, s.label).is_some() || fuzzy(w, s.key).is_some()))
+    let h = haystack(s);
+    q.split_whitespace().all(|w| word_hit(w, &h))
 }
 
 /// Las filas de una opcion. `open`: los elementos desplegados (por id de su fila).
@@ -344,7 +378,7 @@ fn rows_of(s: &'static Setting, cfg: &Config, keymap: &keys::Keymap, open: &Hash
                     let fields: [(&str, Kind, Target, &str); 7] = [
                         ("Name", Kind::Text, f(&["name"]), "In the menu and the command palette."),
                         ("Command line", Kind::Text, f(&["command"]), "What runs in the tab, like ssh lab or wsl -d Ubuntu --cd ~. Empty: the built-in one."),
-                        ("Start folder", Kind::Path, f(&["cwd"]), "~ and %VARIABLES% work. A tab opened from another starts in that tab's folder."),
+                        ("Start folder", Kind::Path, f(&["cwd"]), "~ and %VARIABLES% work. Empty: like the window (the folder of the tab it was opened from)."),
                         ("Color scheme", Kind::Scheme, f(&["appearance", "scheme"]), "Only for this profile's tabs."),
                         ("Font", Kind::Font, f(&["font", "family"]), "Only for this profile's tabs."),
                         ("Font size", Kind::Float { min: 5.0, max: 72.0, step: 0.5, unit: "pt" }, f(&["font", "size"]), "Only for this profile's tabs."),
@@ -356,7 +390,7 @@ fn rows_of(s: &'static Setting, cfg: &Config, keymap: &keys::Keymap, open: &Hash
                 }
             }
             out.push(Row::new(RowKind::Button(Btn::AddProfile), "Add a profile", "", 0));
-            out.push(Row::new(RowKind::Button(Btn::ImportWt), "Import profiles and schemes from Windows Terminal", "Reads Windows Terminal's settings.json (it is not changed).", 0));
+            out.push(Row::new(RowKind::Button(Btn::ImportWt), "Import from Windows Terminal", "Its profiles and color schemes. Reads Windows Terminal's settings.json (it is not changed).", 0));
         }
         (_, Kind::List | Kind::Items(_) | Kind::Map) => {
             out.push(Row::new(RowKind::Note, s.label, s.help, 0));
@@ -456,7 +490,7 @@ pub fn build(section: Section, query: &str, cfg: &Config, keymap: &keys::Keymap,
     for sec in Section::ALL {
         let found: Vec<&'static Setting> = settings_of(sec).filter(|s| matches(q, s)).collect();
         // Las acciones de la pagina Keys tambien se buscan por su nombre.
-        let keys_hit: Vec<Action> = if sec == Section::Keys { keys::actions().filter(|a| q.split_whitespace().all(|w| fuzzy(w, &a.label()).is_some_and(|(sc, _)| sc > 0 || w.len() < 3))).collect() } else { Vec::new() };
+        let keys_hit: Vec<Action> = if sec == Section::Keys { keys::actions().filter(|a| q.split_whitespace().all(|w| word_hit(w, &format!("{} {}", a.label(), a.id())))).collect() } else { Vec::new() };
         if found.is_empty() && keys_hit.is_empty() {
             continue;
         }
@@ -513,6 +547,13 @@ mod tests {
         assert_eq!(get_path(&l, &[Seg::Index(0), Seg::Key("a".into())]), Some(&Value::Int(2)));
         set_path(&mut l, &[Seg::Index(0)], None);
         assert_eq!(l, Value::List(vec![Value::Table(Vec::new())]));
+    }
+
+    #[test]
+    fn words() {
+        assert!(word_hit("Size", "Font size"));
+        assert!(word_hit("fs", "Font size"));
+        assert!(!word_hit("hot", "Scroll to the bottom"));
     }
 
     #[test]
