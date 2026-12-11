@@ -718,3 +718,9 @@ Windows Terminal 1.24/1.25 release posts (devblogs.microsoft.com/commandline), G
 `SamplePSReadLineProfile.ps1`, WezTerm `hyperlink_rules` / Quick Select docs, Kitty hints kitten docs,
 Alacritty `[hints]`, iTerm2 triggers / smart selection / badges docs, oh-my-posh `print` and
 `transient_prompt` docs.
+
+## User decisions (2026-12-11)
+
+1. Profile hook: an explicit button in Etherm's settings ("Connect to my profile") that shows the diff, saves a backup and adds the marked block. On the desktop the coordinator leaves it installed once package D is done; on the work notebook the user presses it.
+2. Saving: automatic (debounced), with Ctrl+Z and "Revert all"; list previews (schemes, fonts, palette) are kept only on Enter.
+3. Settings open as the drawer over the live tab (Ctrl+, and the menu).
