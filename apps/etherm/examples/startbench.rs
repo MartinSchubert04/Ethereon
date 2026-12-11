@@ -363,6 +363,9 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
     let _ = std::fs::remove_file(&trace);
     std::env::set_var("ETHERM_STARTUP_TRACE", &trace);
     std::env::set_var("BENCH_MARKS", &trace);
+    // El entorno del arnes trae NO_COLOR y TERM: la shell no los tendria abierta a mano (y oh-my-posh cambia con ellos).
+    std::env::remove_var("NO_COLOR");
+    std::env::remove_var("TERM");
     for (k, v) in &a.env {
         std::env::set_var(k, v);
     }

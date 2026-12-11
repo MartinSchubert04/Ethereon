@@ -106,7 +106,9 @@ pub fn spawn(
     if shell.name == "bash" {
         cmd.env("TERM", "xterm-256color");
     }
+    crate::trace::mark("conpty-created");
     let child = pair.slave.spawn_command(cmd).map_err(|e| format!("Could not start {}: {e}", shell.program.display()))?;
+    crate::trace::mark("shell-process");
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
@@ -120,6 +122,7 @@ pub fn spawn(
         .name("pty-read".into())
         .spawn(move || {
             let mut buf = vec![0u8; 1 << 16];
+            let mut first = true;
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
@@ -128,7 +131,14 @@ pub fn spawn(
                         if let Some(t) = trace.as_mut() {
                             let _ = t.write_all(&buf[..n]);
                         }
-                        emu.lock().unwrap().feed(&buf[..n]);
+                        if first {
+                            first = false;
+                            crate::trace::mark("first-byte");
+                        }
+                        let mut e = emu.lock().unwrap();
+                        e.feed(&buf[..n]);
+                        crate::trace::fed(&e.term);
+                        drop(e);
                         output();
                     }
                 }
