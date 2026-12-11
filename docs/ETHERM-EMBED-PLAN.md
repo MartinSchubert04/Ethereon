@@ -117,3 +117,99 @@ background color so nothing flashes.
 - Code comments in Spanish, docs in English, UI text in English (DESIGN.md). Themes only via variables.
 - Commit often on your branch (message prefix `Etherm embed:`), do not push tags, do not bump versions,
   do not merge into main.
+
+## T status (Ethereon side, branch `embed-t`)
+
+**What works.** Local shell tabs can be Etherm panes (`engine: "etherm"` on the tab, kept in the
+saved session; a restored session drops the pane id and opens a fresh pane at the saved cwd).
+Settings → Etherm has only "Local terminals open in: Ethereon / Etherm" (`prefs.term.localEngine`;
+empty = Etherm when installed) plus the path, or "Not installed". New tab's first row "Etherm",
+Ctrl Shift E and the global hotkey's "Open the folder in: Etherm" open an Etherm **tab**. No path
+opens a separate Etherm window any more: the tray item, the Open button, "Keep Etherm ready"
+(autostart), the tab menu's "Open in Etherm" window, QuickOpen's Ctrl Enter and `etherm_open` /
+`etherm_set_ready` are gone. A local xterm tab's menu has "Open in an Etherm tab".
+
+- Panes work in plain tabs, tiles (TilePane, `bare`) and workspaces. The tab strip, Ctrl T, rename,
+  folder-name titles from `cwd`, tab switching (hidden with `visible`) and moving panes inside a
+  tile (same `id`, no restart) all work.
+- `exit` closes the tile, member or tab, like closing a local tab by hand (a locked tab stays and
+  shows "The shell ended."). If the start fails (`error`, then `exit -1`), the tab stays with the
+  error and a Reopen button.
+- If the host dies, panes show "Etherm stopped." and Reopen starts a new host.
+- **Windows:** a dragged-out tab (new window or another window) keeps its shells.
+  `etherm_pane_handoff` sends `reparent` (hidden, parked) to the target window before the source
+  window can close; the target's EthermPane then sends `reparent` with the real rect.
+  - A window destroyed with panes inside sends `close` for them.
+  - A window whose page reloads closes the panes it held (`etherm_window_reset`), except panes being
+    handed to it.
+  - Holes are resent after every `ready`.
+- **Airspace:** `use:overlay` / `addOverlay` on QuickOpen, the tab menu, the drag ghost, the tile
+  drop hints, Confirm, Drawer, HostKeyPrompt, Select lists, tooltips, toasts, the floating sidebar,
+  the file panel's context menu and the dev debug panel. Rects include the box-shadow extent and are
+  sent as `holes` whenever they change. Scrims are not holes, so Etherm panes are not dimmed behind
+  dialogs.
+- **Focus:**
+  - Etherm's `focus` event makes that pane the active tile/member/tab and closes open menus and
+    New tab.
+  - Ethereon sends `focus` only while its window is the active one, on activation, tab change or
+    focus handed back from the UI. It never sends `focus` to steal focus from another app.
+  - The webview's window `focus` event sends `blur`.
+- **Keys:** `keys` lists the shortcuts that keep working inside a pane, in Settings' own format:
+  - New tab, New local, New Etherm tab, Close tab anywhere, Next / Previous tab, Lock and
+    Ctrl 1–9;
+  - Close tab, unless Ctrl W goes to the shell;
+  - Next pane and Move pane (`…+Arrows`), only when the active tab has several panes.
+  Ctrl , / C / V / F and Ctrl Shift P are never sent (`etherm.rs` filters them). A `key` event is
+  replayed as a synthetic keydown on the pane, so the usual handlers run. Etherm doesn't report
+  modifier releases, so after a move-pane chord the webview takes focus to see them, and the move
+  also commits on the next pointer move or non-arrow key.
+- **Startup:** with Etherm as the local engine, the host starts when the main window loads (before
+  unlock), so the first pane costs ~15 ms instead of ~200 ms.
+
+**Implementation notes for the integrator.**
+- **One host per Ethereon process.** It is started with `--embed <main or calling window HWND>`
+  (decimal), and every `open` carries `parent`.
+- **Ids.** Pane ids come from Rust (an `AtomicU64`), so they are unique across windows. Rust keeps
+  id → window label, routes events with `emit_to(label, "etherm-embed")`, and drops pane commands
+  from a window that doesn't own the pane.
+- **Host death.** When the host dies, Rust emits a synthetic `{ev:"gone", last}`: panes with
+  `id <= last` are dead.
+- **Shells.** Ethereon's local shell ids pass through (`pwsh`, `powershell`, `cmd`, `wsl`,
+  `gitbash`). "default" sends `null`.
+- **Rects** are the box inside the card border, with no padding (Etherm draws its own).
+- **Debug-only switches.** `ETHEREON_ETHERM=<exe>` overrides the Etherm path, and
+  `ETHEREON_TEST=1` stops the debug Ethereon's windows from ever activating or coming to the front
+  (`window_test_mode`).
+
+**How it was tested.**
+- `cargo test` at the root is green (new `etherm.rs` tests: JSON Lines ops, event parsing and
+  routing, EOF, chords, window ownership, reload orphans). `npm run check` shows 0 errors and 0
+  warnings.
+- The debug copy of Ethereon was driven over CDP with `ETHEREON_TEST=1` and `ETHERM_TEST=1`. The
+  user's foreground window never changed.
+- **Against the fake host**
+  (`cargo build -p ethereon --example fake_etherm`, then `ETHEREON_ETHERM=<target>\debug\examples\fake_etherm.exe`):
+  - open, cwd → title, holes (QuickOpen and its shadow), tab switching, Ctrl Tab and Ctrl T from
+    inside the pane;
+  - exit, crash → "Etherm stopped." → Reopen;
+  - tiles, keyboard pane move with the commit fallback, click to focus;
+  - a tab to a new window and back, closing a window with panes, page reload.
+- **Against E's real `etherm.exe --embed`** (debug build, `ETHERM_CONFIG_DIR` in a scratch folder):
+  - tiles with two live pwsh panes, cwd titles, holes, Ctrl T and Ctrl Shift Arrows forwarded
+    (through E's `WM_APP+20` test key);
+  - a tab moved to a new window and back with sessions and scrollback intact;
+  - closing a window with panes (the orphans' shells end), `exit 3` closing the tab.
+
+**Gaps.**
+- The `focus` op and Windows restoring focus were not verified on screen: the test window is never
+  active, so Ethereon never sends `focus`. Click-to-focus was verified (posted click → `focus` event
+  → the pane becomes active).
+- The card's rounded corners are square under the pane (the child window is a rectangle).
+- Etherm's background is its own theme's, not Ethereon's `--term-bg`.
+- No dimming of Etherm panes behind scrims.
+- A move-pane chord whose modifiers are released before the webview takes focus commits on the next
+  mouse move or key, not on release.
+- The highlight toggle and other xterm-only tab menu items are hidden for Etherm tabs. Find (Ctrl F),
+  copy/paste and zoom are Etherm's own inside the pane.
+- Not tested: workspaces with Etherm members (the code path is the same EthermPane), restoring a
+  session after an update with Etherm tabs, multiple monitors with different DPI.
