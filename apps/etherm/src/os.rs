@@ -100,3 +100,20 @@ pub fn error(msg: &str) {
         MessageBoxW(None, &HSTRING::from(msg), &HSTRING::from("Etherm"), MB_OK | MB_ICONERROR);
     }
 }
+
+/// Texto a la salida estandar (`etherm --print-config`). Etherm es una app de ventana: si la salida
+/// no esta redirigida (`> etherm.toml`), se engancha a la consola de quien la lanzo.
+pub fn print(text: &str) {
+    use std::io::Write;
+    use windows::Win32::System::Console::{AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE};
+    let redirected = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
+    if !redirected && unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok() {
+        if let Ok(mut con) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+            let _ = con.write_all(text.replace('\n', "\r\n").as_bytes());
+            return;
+        }
+    }
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}

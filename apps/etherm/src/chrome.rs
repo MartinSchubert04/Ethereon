@@ -12,8 +12,9 @@
 //! Cada cuadro se arma de nuevo (son unas decenas de rectangulos) y se guardan las zonas para
 //! saber que hay bajo el mouse.
 
-use crate::config::Palette;
-use crate::render::{Icon, Quad, Renderer, Sprite};
+use crate::config::{Config, Palette};
+use crate::render::Renderer;
+use crate::ui::{Icon, Quad, Sprite};
 
 /// Alto de la barra (con su borde de abajo), en pixeles CSS.
 const BAR: f32 = 46.0;
@@ -207,8 +208,10 @@ impl Chrome {
         self.hits.iter().find(|(h, _)| *h == Hit::Tab(i)).map(|(_, r)| *r)
     }
 
-    /// Arma la barra y el panel en `out`.
-    pub fn build(&mut self, r: &mut Renderer, c: &Colors, g: Geom, tabs: &[Tab], active: usize, maximized: bool, out: &mut Vec<Quad>) {
+    /// Arma la barra y el panel en `out`. `cfg`: las opciones de la barra y las pestañas (`[tabs]`,
+    /// `[titlebar]`, `[window]`; las agrega el paquete B).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(&mut self, r: &mut Renderer, c: &Colors, g: Geom, tabs: &[Tab], active: usize, maximized: bool, _cfg: &Config, out: &mut Vec<Quad>) {
         for attempt in 0..2 {
             out.clear();
             self.hits.clear();

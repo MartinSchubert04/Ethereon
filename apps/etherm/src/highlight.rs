@@ -40,6 +40,20 @@ pub struct Highlighter {
 
 const CACHE: usize = 1024;
 
+/// El resaltado de una pestaña con la shell `shell` (el nombre de `pty::Shell`). Hoy solo depende
+/// de la shell; la config (`[highlight]`) la agrega el paquete C.
+pub fn for_shell(shell: &str, _cfg: &crate::config::Config) -> Highlighter {
+    Highlighter::new(profile(shell))
+}
+
+/// Perfil de cada shell: bash y WSL son Linux; PowerShell, cmd y el resto, Windows.
+pub fn profile(shell: &str) -> Profile {
+    match shell {
+        "bash" | "wsl" => Profile::Linux,
+        _ => Profile::Windows,
+    }
+}
+
 /// Perfil: Windows (PowerShell, cmd) o Linux (bash, WSL).
 #[derive(Clone, Copy, PartialEq)]
 pub enum Profile {

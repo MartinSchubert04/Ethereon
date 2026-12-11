@@ -15,6 +15,9 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# etherm.toml: `toml` lee (rapido, con posiciones), `toml_edit` escribe sin tocar los comentarios.
+toml = "1.1"
+toml_edit = "0.25"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
@@ -30,6 +33,7 @@ windows = { version = "0.61", features = [
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
   "Win32_System_Com",
+  "Win32_System_Console",
   "Win32_System_DataExchange",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",

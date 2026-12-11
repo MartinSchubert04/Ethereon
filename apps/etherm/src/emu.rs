@@ -675,7 +675,7 @@ mod tests {
 
     fn emu() -> (Emu, std::sync::mpsc::Receiver<Vec<u8>>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let shared = Arc::new(Shared::new(crate::config::load().palette));
+        let shared = Arc::new(Shared::new(crate::config::load().1.palette));
         (Emu::new(80, 24, Listener { tx, shared }), rx)
     }
 

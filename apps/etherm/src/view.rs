@@ -1,18 +1,20 @@
 //! Arma el cuadro: de la grilla de la emulacion al arreglo de celdas que sube el renderer
-//! (colores ya resueltos, glifo del atlas, marcas), mas lo que Etherm dibuja encima: seleccion,
-//! cursor, enlace bajo el mouse, resaltado, coincidencias de la busqueda y los paneles.
+//! (colores ya resueltos, glifo del atlas, marcas), con la seleccion y el cursor. Lo que Etherm
+//! pinta encima (resaltado, busqueda, enlace bajo el mouse, paneles) esta en overlay.rs.
 
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Direction, Line, Point};
+use alacritty_terminal::index::Point;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::term::search::{RegexIter, RegexSearch};
+use alacritty_terminal::term::search::RegexSearch;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 
 use crate::config::Palette;
 use crate::emu::{cell_mark, image_cell, is_mark_char, xterm256, Emu, Mark, IMAGE_CELL};
-use crate::highlight::{Highlighter, Tone};
+use crate::highlight::Highlighter;
+use crate::links::Link;
+use crate::overlay;
 use crate::render::{flag, GpuCell, Renderer, BOLD, ITALIC};
 
 pub struct Search {
@@ -23,15 +25,6 @@ pub struct Search {
     pub found: bool,
 }
 
-/// Enlace bajo el mouse: fila visible, columnas [desde, hasta] y destino.
-#[derive(Clone, PartialEq)]
-pub struct Link {
-    pub row: usize,
-    pub from: usize,
-    pub to: usize,
-    pub url: String,
-}
-
 pub struct ViewState {
     pub focused: bool,
     pub cursor_on: bool,
@@ -40,9 +33,11 @@ pub struct ViewState {
     pub highlighter: Option<Highlighter>,
     pub hud: Option<String>,
     pub message: Option<String>,
+    /// Un problema de la config (`etherm.toml:3:7: ...`), abajo a la izquierda.
+    pub notice: Option<String>,
 }
 
-fn mix(a: u32, b: u32, t: f32) -> u32 {
+pub(crate) fn mix(a: u32, b: u32, t: f32) -> u32 {
     let ch = |s: u32| {
         let x = ((a >> s) & 255) as f32;
         let y = ((b >> s) & 255) as f32;
@@ -51,7 +46,7 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     ch(16) | ch(8) | ch(0)
 }
 
-fn luma(c: u32) -> f32 {
+pub(crate) fn luma(c: u32) -> f32 {
     (((c >> 16) & 255) as f32 * 0.299 + ((c >> 8) & 255) as f32 * 0.587 + (c & 255) as f32 * 0.114) / 255.0
 }
 
@@ -217,93 +212,21 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
         out[i] = g;
     }
 
-    // Resaltado: solo lo que llego sin color propio, y no en la pantalla alternativa.
+    // Encima de las celdas (overlay.rs): resaltado (no en la pantalla alternativa), coincidencias
+    // de la busqueda, enlace bajo el mouse y pistas.
+    let mut f = overlay::Frame { out: &mut out[..], cols, rows, plain: &plain, chars: &chars, spacer: &spacer };
     if let Some(h) = &v.highlighter {
         if !content.mode.contains(TermMode::ALT_SCREEN) {
-            let o = if luma(pal.bg) < 0.5 { 8 } else { 0 };
-            let tone = |t: Tone| match t {
-                Tone::Red => pal.ansi[1 + o],
-                Tone::Green => pal.ansi[2 + o],
-                Tone::Yellow => pal.ansi[3 + o],
-                Tone::Blue => pal.ansi[4 + o],
-                Tone::Magenta => pal.ansi[5 + o],
-                Tone::Cyan => pal.ansi[6 + o],
-                Tone::Dim => pal.ansi[8],
-            };
-            let mut line = String::new();
-            let mut starts: Vec<usize> = Vec::with_capacity(cols + 1);
-            let mut spans = Vec::new();
-            for row in 0..rows {
-                let base = row * cols;
-                // Sin texto sin color propio no hay nada que resaltar (los espacios no cuentan: el
-                // splash es todo color y sin esto pasaba las reglas por sus 44 lineas).
-                if !(0..cols).any(|c| plain[base + c] && chars[base + c] != ' ') {
-                    continue;
-                }
-                line.clear();
-                starts.clear();
-                for c in 0..cols {
-                    starts.push(line.len());
-                    if !spacer[base + c] {
-                        line.push(chars[base + c]);
-                    }
-                }
-                starts.push(line.len());
-                h.spans(&line, &mut spans);
-                for &(s, e, t) in &spans {
-                    let color = tone(t);
-                    for c in 0..cols {
-                        if starts[c] >= s && starts[c] < e && plain[base + c] {
-                            out[base + c].fg = color;
-                        }
-                    }
-                }
-            }
+            overlay::highlight(&mut f, h, pal);
         }
     }
-
-    // Coincidencias de la busqueda que se ven.
     if let Some(s) = v.search.as_mut() {
-        if let Some(re) = s.regex.as_mut() {
-            let start = Point::new(Line(-offset), Column(0));
-            let end = Point::new(Line(rows as i32 - 1 - offset), Column(cols - 1));
-            let hit = mix(pal.bg, pal.accent, 0.35);
-            let current = s.current;
-            for m in RegexIter::new(start, end, Direction::Right, term, re).take(2000) {
-                let (a, b) = (*m.start(), *m.end());
-                let is_current = current.is_some_and(|(cs, ce)| cs == a && ce == b);
-                let mut p = a;
-                loop {
-                    let row = p.line.0 + offset;
-                    if row >= 0 && (row as usize) < rows {
-                        let i = row as usize * cols + p.column.0;
-                        if is_current {
-                            out[i].bg = pal.accent;
-                            out[i].fg = pal.bg;
-                        } else {
-                            out[i].bg = hit;
-                        }
-                    }
-                    if p == b {
-                        break;
-                    }
-                    p = if p.column.0 + 1 >= cols { Point::new(p.line + 1, Column(0)) } else { Point::new(p.line, p.column + 1) };
-                    if p.line.0 > b.line.0 {
-                        break;
-                    }
-                }
-            }
-        }
+        overlay::search(&mut f, term, offset, s, pal);
     }
-
-    // Enlace bajo el mouse: subrayado.
     if let Some(l) = &v.link {
-        if l.row < rows {
-            for c in l.from..=l.to.min(cols - 1) {
-                out[l.row * cols + c].flags |= flag::UNDERLINE;
-            }
-        }
+        overlay::link(&mut f, l);
     }
+    overlay::hints(&mut f, v, pal);
 
     // Cursor.
     let cur = content.cursor;
@@ -331,67 +254,6 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
     }
 
     // Paneles de Etherm encima de la grilla.
-    let panel_bg = mix(pal.bg, pal.fg, 0.10);
-    if let Some(s) = &v.search {
-        let status = if s.query.is_empty() {
-            "Enter: older  Shift+Enter: newer  Esc: close".to_string()
-        } else if s.found {
-            String::new()
-        } else {
-            "No matches".to_string()
-        };
-        let body = format!(" Find  {} ", s.query);
-        let tail = if status.is_empty() { String::new() } else { format!(" {status} ") };
-        let width = (body.chars().count() + 1 + tail.chars().count()).max(24).min(cols);
-        let col0 = cols.saturating_sub(width + 1);
-        fill(out, cols, 0, col0, width, pal.fg, panel_bg, r);
-        put(out, cols, 0, col0, " Find ", pal.dim, panel_bg, r);
-        let qcol = col0 + 7;
-        put(out, cols, 0, qcol, &s.query, pal.fg, panel_bg, r);
-        let ccol = qcol + s.query.chars().count();
-        if ccol < cols {
-            out[ccol].flags |= flag::CURSOR_BAR;
-        }
-        if !tail.is_empty() {
-            let tcol = col0 + width - tail.chars().count();
-            put(out, cols, 0, tcol, &tail, pal.dim, panel_bg, r);
-        }
-    }
-    if let Some(h) = &v.hud {
-        let w = h.chars().count() + 2;
-        let col0 = cols.saturating_sub(w + 1);
-        let row = rows.saturating_sub(1);
-        fill(out, cols, row, col0, w, pal.fg, panel_bg, r);
-        put(out, cols, row, col0 + 1, h, pal.fg, panel_bg, r);
-    }
-    if let Some(m) = &v.message {
-        let w = m.chars().count() + 2;
-        let col0 = cols.saturating_sub(w) / 2;
-        let row = rows / 2;
-        fill(out, cols, row, col0, w, pal.bg, pal.accent, r);
-        put(out, cols, row, col0 + 1, m, pal.bg, pal.accent, r);
-    }
+    overlay::panels(out, cols, rows, v, pal, r);
     emu.visible_marks = marks;
-}
-
-fn fill(out: &mut [GpuCell], cols: usize, row: usize, col: usize, n: usize, fg: u32, bg: u32, _r: &mut Renderer) {
-    for c in col..(col + n).min(cols) {
-        if let Some(cell) = out.get_mut(row * cols + c) {
-            *cell = GpuCell { glyph: 0, fg, bg, flags: 0, ul: 0 };
-        }
-    }
-}
-
-fn put(out: &mut [GpuCell], cols: usize, row: usize, col: usize, s: &str, fg: u32, bg: u32, r: &mut Renderer) {
-    let mut buf = [0u8; 4];
-    for (k, ch) in s.chars().enumerate() {
-        let c = col + k;
-        if c >= cols {
-            break;
-        }
-        let glyph = if ch == ' ' { 0 } else { r.glyph(ch.encode_utf8(&mut buf), 0, false) };
-        if let Some(cell) = out.get_mut(row * cols + c) {
-            *cell = GpuCell { glyph, fg, bg, flags: 0, ul: 0 };
-        }
-    }
 }

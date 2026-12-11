@@ -13,7 +13,7 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 
-use crate::render::Quad;
+use crate::ui::Quad;
 use crate::App;
 
 /// Ancho de la raya y distancia de su borde derecho a la grilla, en pixeles CSS (el margen

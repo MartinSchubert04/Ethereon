@@ -2,9 +2,9 @@
 //! Etherm: terminal nativa de Windows para PowerShell, bash, WSL y cmd.
 //!
 //! Una ventana Win32 sin frameworks, la shell en una ConPTY, la emulacion de `alacritty_terminal` y
-//! un renderer propio de Direct3D 11 (ver render.rs). Se ve como el PowerShell del usuario (la
-//! config de athanor, ver config.rs) y suma resaltado de la salida, enlaces, busqueda, Sixel y un
-//! panel de rendimiento.
+//! un renderer propio de Direct3D 11 (ver render.rs). Se ve como la terminal de Ethereon o el
+//! PowerShell del usuario (config/: `etherm.toml` encima de un preset que sigue a athanor) y suma
+//! resaltado de la salida, enlaces, busqueda, Sixel y un panel de rendimiento.
 //!
 //! Hilos: el de la ventana (todo lo de esta archivo) y los de pty.rs. La emulacion esta detras de
 //! un Mutex: el lector la actualiza con cada lectura y avisa con `WM_WAKE`; la ventana la lee solo
@@ -13,7 +13,12 @@
 //! La ventana no tiene marco de Windows: la barra de titulo con las pestañas la dibuja Etherm
 //! (chrome.rs) y cada pestaña es una shell con su emulacion (session.rs). Windows sigue moviendo,
 //! ajustando (snap) y cambiando el tamaño: `WM_NCHITTEST` le dice donde esta cada cosa.
+//!
+//! Lo que hace la ventana esta repartido en archivos con `impl App`: atajos (keys.rs), busqueda
+//! (search.rs), seleccion y copiar (select.rs), pegar (paste.rs), campana (bell.rs), marcas de
+//! prompt (marks.rs), arrastrar pestañas (tabdrag.rs).
 
+mod bell;
 mod chrome;
 mod config;
 mod emu;
@@ -21,29 +26,34 @@ mod glyphs;
 mod highlight;
 mod hotkey;
 mod input;
+mod keys;
+mod links;
 mod marks;
 mod os;
+mod overlay;
+mod paste;
 mod pty;
 mod render;
+mod search;
+mod select;
 mod session;
+mod shell;
 mod sixel;
 mod spare;
 mod splash;
 mod sysinfo;
 mod tabdrag;
 mod trace;
+mod ui;
 mod view;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::search::RegexSearch;
+use alacritty_terminal::index::Side;
 use alacritty_terminal::term::TermMode;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
@@ -53,15 +63,16 @@ use windows::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer
 use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_MENU, VK_RMENU, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_MENU, VK_RMENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use chrome::{Chrome, Geom, Hit};
-use config::Style;
+use config::{Apply, Config, Style};
 use emu::Size;
-use render::{Consts, GpuCell, Quad, Renderer};
+use render::{Consts, GpuCell, Renderer};
 use session::{Session, Target};
-use view::{Link, Search, ViewState};
+use ui::Quad;
+use view::ViewState;
 
 /// Salida nueva de una pestaña (wparam = su id).
 const WM_WAKE: u32 = WM_APP + 1;
@@ -82,6 +93,8 @@ const WM_GPU_READY: u32 = WM_APP + 8;
 const WM_MOUSELEAVE_: u32 = 0x02A3;
 const TIMER_BLINK: usize = 1;
 const TIMER_TICK: usize = 2;
+/// Fin del destello de la campana (bell.rs).
+const TIMER_FLASH: usize = 3;
 /// El repuesto oculto pone al dia el reloj del splash y del prompt cada minuto.
 const TIMER_SPARE: usize = 4;
 /// El repuesto vuelve a probar de registrar el atajo global (lo tenia otro).
@@ -131,9 +144,17 @@ struct App {
     args: Vec<String>,
     /// La shell que pidio la linea de comandos: la de las pestañas nuevas.
     shell: pty::Shell,
+    /// La config (`etherm.toml`), la ultima buena.
+    cfg: Config,
+    /// El estilo que sale de la config (sin el zoom, ver `scaled`).
     base: Style,
     style: Style,
+    /// Los archivos de los que depende la config y sus fechas (el timer los mira, ver `reload_config`).
+    watch: config::Watch,
     stamp: Vec<Option<SystemTime>>,
+    /// Un problema de la config, para mostrar en la grilla (overlay.rs) hasta que se arregle.
+    notice: Option<String>,
+    keymap: keys::Keymap,
     zoom: i32,
     dpi: u32,
     renderer: Renderer,
@@ -208,11 +229,6 @@ fn mods() -> input::Mods {
 
 fn altgr() -> bool {
     unsafe { GetKeyState(VK_RMENU.0 as i32) < 0 && GetKeyState(VK_CONTROL.0 as i32) < 0 }
-}
-
-fn url_regex() -> &'static regex::Regex {
-    static R: OnceLock<regex::Regex> = OnceLock::new();
-    R.get_or_init(|| regex::Regex::new(r#"(?i)\b(?:https?|ftp|file)://[^\s"'<>`]+"#).unwrap())
 }
 
 fn scaled(style: &Style, zoom: i32) -> Style {
@@ -315,7 +331,7 @@ impl App {
         let colors = chrome::Colors::new(&pal);
         let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
         let tabs: Vec<chrome::Tab> = self.tabs.iter().map(|t| chrome::Tab { label: &t.label, alive: t.exited.is_none() }).collect();
-        self.chrome.build(&mut self.renderer, &colors, g, &tabs, self.active, maximized, &mut self.quads);
+        self.chrome.build(&mut self.renderer, &colors, g, &tabs, self.active, maximized, &self.cfg, &mut self.quads);
 
         // Barra de desplazamiento, adentro del panel; antes, las marcas de prompt (marks.rs).
         let show_bar = offset > 0 || self.tab().scrollbar_until.is_some_and(|t| t > now);
@@ -363,18 +379,12 @@ impl App {
                 let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
             }
         }
-        if t.shared.bell.swap(false, Ordering::AcqRel) {
-            self.flash_until = Some(Instant::now() + Duration::from_millis(120));
-            unsafe {
-                if !self.focused {
-                    let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: self.hwnd, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 3, dwTimeout: 0 };
-                    let _ = FlashWindowEx(&info);
-                }
-                let _ = SetTimer(Some(self.hwnd), 3, 130, None);
-            }
-        }
+        let bell = t.shared.bell.swap(false, Ordering::AcqRel);
         if let Some(text) = t.shared.clipboard.lock().unwrap().take() {
             os::copy(self.hwnd, &text);
+        }
+        if bell {
+            self.on_bell();
         }
     }
 
@@ -440,26 +450,80 @@ impl App {
         }
     }
 
-    /// `theme` cambio la paleta o el tema: se recarga como Windows Terminal.
-    fn reload_style(&mut self) {
-        let s = config::load();
-        if s == self.base {
-            return;
-        }
-        let font_changed = s.fonts != self.base.fonts || s.size_pt != self.base.size_pt || s.aliased != self.base.aliased || s.xterm != self.base.xterm;
-        self.base = s.clone();
-        self.style = s;
-        for t in &self.tabs {
-            *t.shared.palette.lock().unwrap() = self.style.palette.clone();
-        }
-        let p = &self.style.palette;
-        os::caption(self.hwnd, p.bg, p.fg, p.light);
-        os::dark_menus(!p.light);
-        if font_changed {
-            self.set_font();
-        } else {
+    /// Cambio `etherm.toml`, un archivo de athanor (`theme`) o el esquema del usuario: se recarga
+    /// como Windows Terminal. `stamp`: las fechas de antes de leer. Con errores en el archivo
+    /// queda la config de antes y el aviso.
+    fn reload_config(&mut self, stamp: Vec<Option<SystemTime>>) {
+        let l = config::load_all(Some(&self.cfg));
+        self.stamp = if l.watch == self.watch { stamp } else { l.watch.stamp() };
+        self.watch = l.watch.clone();
+        let notice = l.message();
+        let old = std::mem::replace(&mut self.cfg, l.cfg);
+        self.apply(&old, l.style);
+        if notice != self.notice {
+            self.set_notice(notice);
             self.render();
         }
+    }
+
+    /// Aplica la config de ahora (`self.cfg`, la anterior era `old`) y su estilo: junta lo que pide
+    /// cada opcion que cambio (`Apply`) y hace cada paso una vez. El estilo puede cambiar sin que
+    /// cambie la config (`theme` de athanor con el preset `auto`).
+    fn apply(&mut self, old: &Config, style: Style) {
+        let (bits, _keys) = config::diff(old, &self.cfg);
+        if style != self.base {
+            let font_changed = style.font_differs(&self.base);
+            self.base = style.clone();
+            self.style = style;
+            for t in &self.tabs {
+                *t.shared.palette.lock().unwrap() = self.style.palette.clone();
+            }
+            let p = &self.style.palette;
+            os::caption(self.hwnd, p.bg, p.fg, p.light);
+            os::dark_menus(!p.light);
+            if font_changed {
+                self.set_font();
+            } else {
+                self.render();
+            }
+        }
+        if bits.is_empty() {
+            return;
+        }
+        if bits.has(Apply::KEYS) {
+            self.keymap = keys::Keymap::new(&self.cfg);
+        }
+        if bits.has(Apply::HIGHLIGHT) {
+            // Las pestañas con resaltado prendido lo arman de nuevo con la config nueva.
+            for t in &mut self.tabs {
+                if t.v.highlighter.is_some() {
+                    t.v.highlighter = Some(highlight::for_shell(&t.shell.name, &self.cfg));
+                }
+            }
+        }
+        if bits.has(Apply::SHELL) {
+            if let Err(e) = shell::write(&self.cfg) {
+                self.set_notice(Some(format!("Could not write the shell settings: {e}")));
+            }
+            for t in &self.tabs {
+                shell::reapply(t);
+            }
+        }
+        // HOTKEY (paquete A2) y WINDOW (paquete B): sin opciones todavia. NEW_TABS y RESTART: nada ahora.
+        if bits.has(Apply::GRID) {
+            self.fit_grid();
+        }
+        if bits.has(Apply::GRID) || bits.has(Apply::CHROME) || bits.has(Apply::HIGHLIGHT) {
+            self.render();
+        }
+    }
+
+    /// El aviso de la config, en todas las pestañas.
+    fn set_notice(&mut self, notice: Option<String>) {
+        for t in &mut self.tabs {
+            t.v.notice = notice.clone();
+        }
+        self.notice = notice;
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -484,40 +548,6 @@ impl App {
         }
     }
 
-    fn copy(&mut self) -> bool {
-        let text = {
-            let mut emu = self.tab().emu.lock().unwrap();
-            let t = emu.term.selection_to_string();
-            emu.term.selection = None;
-            t
-        };
-        match text {
-            Some(t) if !t.is_empty() => {
-                // Sin las celdas de imagen (caracteres privados).
-                let t: String = t.chars().filter(|c| !(emu::IMAGE_BASE..emu::IMAGE_BASE + 0x10000).contains(&(*c as u32))).collect();
-                os::copy(self.hwnd, &t);
-                self.render();
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn has_selection(&self) -> bool {
-        self.tab().emu.lock().unwrap().term.selection.as_ref().is_some_and(|s| !s.is_empty())
-    }
-
-    fn paste(&mut self) {
-        let Some(text) = os::paste(self.hwnd) else { return };
-        if let Some(s) = self.tab_mut().v.search.as_mut() {
-            s.query.push_str(text.lines().next().unwrap_or(""));
-            self.search_update();
-            return;
-        }
-        let bracketed = self.tab().emu.lock().unwrap().term.mode().contains(TermMode::BRACKETED_PASTE);
-        self.write(&input::paste(&text, bracketed));
-    }
-
     fn new_window(&self) {
         let Ok(exe) = std::env::current_exe() else { return };
         let mut cmd = std::process::Command::new(exe);
@@ -536,9 +566,10 @@ impl App {
             cursor_on: true,
             link: None,
             search: None,
-            highlighter: Some(highlight::Highlighter::new(profile(shell))),
+            highlighter: Some(highlight::for_shell(&shell.name, &self.cfg)),
             hud: None,
             message: None,
+            notice: self.notice.clone(),
         }
     }
 
@@ -683,91 +714,21 @@ impl App {
         y < self.geom().bar_height() as i32
     }
 
-    // --- Busqueda ---
-
-    fn search_open(&mut self) {
-        let t = self.tab_mut();
-        if t.v.search.is_none() {
-            t.v.search = Some(Search { query: String::new(), regex: None, current: None, found: true });
-        }
-        self.render();
-    }
-
-    fn search_close(&mut self) {
-        self.tab_mut().v.search = None;
-        self.render();
-    }
-
-    /// Texto nuevo: se busca desde abajo (lo mas reciente) hacia arriba.
-    fn search_update(&mut self) {
-        let t = self.tab_mut();
-        let Some(s) = t.v.search.as_mut() else { return };
-        s.current = None;
-        s.regex = if s.query.is_empty() { None } else { RegexSearch::new(&regex::escape(&s.query)).ok() };
-        s.found = true;
-        if s.regex.is_some() {
-            let emu = t.emu.lock().unwrap();
-            let origin = Point::new(emu.term.bottommost_line(), emu.term.last_column());
-            drop(emu);
-            self.search_step(origin, Direction::Left);
-        }
-        self.render();
-    }
-
-    fn search_next(&mut self, older: bool) {
-        let t = self.tab();
-        let Some(s) = t.v.search.as_ref() else { return };
-        let Some((a, b)) = s.current else {
-            self.search_update();
-            return;
-        };
-        let emu = t.emu.lock().unwrap();
-        let origin = if older { a.sub(&emu.term, Boundary::None, 1) } else { b.add(&emu.term, Boundary::None, 1) };
-        drop(emu);
-        self.search_step(origin, if older { Direction::Left } else { Direction::Right });
-        self.render();
-    }
-
-    fn search_step(&mut self, origin: Point, dir: Direction) {
-        let t = self.tab_mut();
-        let Some(s) = t.v.search.as_mut() else { return };
-        let Some(re) = s.regex.as_mut() else { return };
-        let mut emu = t.emu.lock().unwrap();
-        let side = if dir == Direction::Left { Side::Right } else { Side::Left };
-        match emu.term.search_next(re, origin, dir, side, None) {
-            Some(m) => {
-                s.current = Some((*m.start(), *m.end()));
-                s.found = true;
-                emu.term.scroll_to_point(*m.start());
-            }
-            None => s.found = s.current.is_some(),
-        }
-    }
-
     // --- Teclado ---
 
-    /// Teclas de las pestañas (valen aunque la shell haya terminado o la busqueda este abierta).
-    fn tab_key(&mut self, vk: u16, m: input::Mods) -> bool {
-        if !m.ctrl || m.alt {
-            return false;
-        }
-        match (vk, m.shift) {
-            (0x54, true) => self.new_tab(None),                 // Ctrl Shift T
-            (0x57, true) => self.close_tab(self.active),        // Ctrl Shift W
-            (input::VK_TAB, back) => self.cycle(back),          // Ctrl Tab, Ctrl Shift Tab
-            (0x31..=0x38, false) => self.activate((vk - 0x31) as usize),
-            (0x39, false) => self.activate(self.tabs.len() - 1), // Ctrl 9: la ultima
-            _ => return false,
-        }
-        true
-    }
-
     /// WM_KEYDOWN / WM_SYSKEYDOWN. Si devuelve true, la tecla ya se atendio y no se traduce a
-    /// caracter.
+    /// caracter. Primero los atajos de las pestañas (valen aunque la shell haya terminado o la
+    /// busqueda este abierta), despues la busqueda, despues el resto de los atajos (keys.rs) y lo
+    /// que queda va a la shell.
     fn on_key(&mut self, vk: u16) -> bool {
         let m = mods();
-        if !altgr() && self.tab_key(vk, m) {
-            return true;
+        let ag = altgr();
+        if !ag {
+            if let Some(a) = self.keymap.find(vk, m, true).cloned() {
+                if self.run_action(&a) {
+                    return true;
+                }
+            }
         }
         if self.tab().exited.is_some() {
             if vk == input::VK_RETURN || vk == input::VK_ESCAPE {
@@ -776,92 +737,17 @@ impl App {
             return true;
         }
         if self.tab().v.search.is_some() {
-            match vk {
-                input::VK_ESCAPE => self.search_close(),
-                input::VK_RETURN => self.search_next(!m.shift),
-                input::VK_BACK => {
-                    if let Some(s) = self.tab_mut().v.search.as_mut() {
-                        s.query.pop();
-                    }
-                    self.search_update();
-                }
-                0x72 /* F3 */ => self.search_next(!m.shift),
-                0x56 if m.ctrl => self.paste(),
-                0x46 if m.ctrl && m.shift => self.search_close(),
-                _ => return !(0x20..0x70).contains(&vk) || m.ctrl,
-            }
-            return true;
+            return self.search_key(vk, m);
         }
-        if m.ctrl && !altgr() {
-            let handled = match (vk, m.shift) {
-                (0x43, true) => {
-                    self.copy();
-                    true
+        if !ag {
+            if let Some(a) = self.keymap.find(vk, m, false).cloned() {
+                if self.run_action(&a) {
+                    return true;
                 }
-                // Ctrl+C copia si hay algo seleccionado; si no, va a la shell (cortar el comando).
-                (0x43, false) => self.has_selection() && self.copy(),
-                (0x56, _) => {
-                    self.paste();
-                    true
-                }
-                (0x46, true) => {
-                    self.search_open();
-                    true
-                }
-                (0x4E, true) => {
-                    self.new_window();
-                    true
-                }
-                (0x48, true) => {
-                    let p = profile(&self.tab().shell);
-                    let t = self.tab_mut();
-                    t.v.highlighter = match t.v.highlighter {
-                        Some(_) => None,
-                        None => Some(highlight::Highlighter::new(p)),
-                    };
-                    self.render();
-                    true
-                }
-                (0x7B, true) => {
-                    self.toggle_hud();
-                    self.render();
-                    true
-                }
-                // Zoom: Ctrl + / Ctrl - / Ctrl 0 (los del teclado numerico tambien).
-                (0xBB | 0x6B, _) => {
-                    self.zoom += 1;
-                    self.set_font();
-                    true
-                }
-                (0xBD | 0x6D, _) => {
-                    self.zoom -= 1;
-                    self.set_font();
-                    true
-                }
-                (0x30 | 0x60, false) => {
-                    self.zoom = 0;
-                    self.set_font();
-                    true
-                }
-                // Prompt anterior / siguiente (marcas OSC 133, ver marks.rs); sin marcas va a la shell.
-                (input::VK_UP, false) => self.jump_prompt(true),
-                (input::VK_DOWN, false) => self.jump_prompt(false),
-                (input::VK_UP, true) => self.scroll(Scroll::Delta(1)),
-                (input::VK_DOWN, true) => self.scroll(Scroll::Delta(-1)),
-                (input::VK_HOME, true) => self.scroll(Scroll::Top),
-                (input::VK_END, true) => self.scroll(Scroll::Bottom),
-                _ => false,
-            };
-            if handled {
-                return true;
             }
-        }
-        if m.shift && !m.ctrl && (vk == input::VK_PRIOR || vk == input::VK_NEXT) {
-            let page = self.rows as i32 - 1;
-            return self.scroll(Scroll::Delta(if vk == input::VK_PRIOR { page } else { -page }));
         }
         let app_cursor = self.tab().emu.lock().unwrap().term.mode().contains(TermMode::APP_CURSOR);
-        if let Some(bytes) = input::key(vk, if altgr() { input::Mods::default() } else { m }, app_cursor) {
+        if let Some(bytes) = input::key(vk, if ag { input::Mods::default() } else { m }, app_cursor) {
             self.write(&bytes);
             return true;
         }
@@ -891,11 +777,7 @@ impl App {
         if self.tab().exited.is_some() {
             return;
         }
-        if let Some(s) = self.tab_mut().v.search.as_mut() {
-            if !ch.is_control() {
-                s.query.push(ch);
-                self.search_update();
-            }
+        if self.search_char(ch) {
             return;
         }
         let mut buf = [0u8; 4];
@@ -991,54 +873,21 @@ impl App {
                 self.mouse.down = true;
                 if mods().ctrl {
                     if let Some(l) = self.tab().v.link.clone() {
-                        os::open(&l.url);
+                        links::open(&l);
                         self.mouse.down = false;
                         return;
                     }
                 }
-                let now = Instant::now();
-                let dbl = Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
-                let same = self.mouse.last_click.is_some_and(|t| now - t < dbl) && self.mouse.last_cell == (col, row);
-                self.mouse.clicks = if same { self.mouse.clicks % 3 + 1 } else { 1 };
-                self.mouse.last_click = Some(now);
-                self.mouse.last_cell = (col, row);
-                let mut emu = self.tab().emu.lock().unwrap();
-                let point = Point::new(Line(row as i32 - emu.term.grid().display_offset() as i32), Column(col));
-                if mods().shift && self.mouse.clicks == 1 {
-                    if let Some(sel) = emu.term.selection.as_mut() {
-                        sel.update(point, side);
-                        drop(emu);
-                        self.render();
-                        return;
-                    }
-                }
-                let ty = match self.mouse.clicks {
-                    2 => SelectionType::Semantic,
-                    3 => SelectionType::Lines,
-                    _ => SelectionType::Simple,
-                };
-                emu.term.selection = Some(Selection::new(ty, point, side));
-                drop(emu);
-                self.render();
+                self.select_press(col, row, side);
             }
             (0, false) => {
                 self.mouse.down = false;
                 unsafe {
                     let _ = ReleaseCapture();
                 }
-                let mut emu = self.tab().emu.lock().unwrap();
-                if emu.term.selection.as_ref().is_some_and(|s| s.is_empty()) {
-                    emu.term.selection = None;
-                }
-                drop(emu);
-                self.render();
+                self.select_release();
             }
-            // Derecho como en Windows Terminal: copia si hay seleccion, si no pega.
-            (2, true) => {
-                if !(self.has_selection() && self.copy()) {
-                    self.paste();
-                }
-            }
+            (2, true) => self.right_click(),
             _ => {}
         }
     }
@@ -1079,66 +928,14 @@ impl App {
             return;
         }
         if self.mouse.down {
-            let m = self.metrics();
-            let emu_ref = self.tab().emu.clone();
-            // Arrastrar fuera de la grilla desplaza.
-            if y < self.grid[1] as i32 {
-                emu_ref.lock().unwrap().term.scroll_display(Scroll::Delta(1));
-            } else if y >= (self.grid[1] + self.rows as u32 * m.cell_h) as i32 {
-                emu_ref.lock().unwrap().term.scroll_display(Scroll::Delta(-1));
-            }
-            let mut emu = emu_ref.lock().unwrap();
-            let point = Point::new(Line(row as i32 - emu.term.grid().display_offset() as i32), Column(col));
-            if let Some(sel) = emu.term.selection.as_mut() {
-                sel.update(point, side);
-            }
-            drop(emu);
-            self.render();
+            self.select_drag(y, col, row, side);
             return;
         }
-        let link = self.link_at(col, row);
+        let link = links::link_at(&self.tab().emu.lock().unwrap().term, col, row);
         if link != self.tab().v.link {
             self.tab_mut().v.link = link;
             self.render();
         }
-    }
-
-    /// Enlace bajo la celda: uno de OSC 8 o una URL escrita en el texto.
-    fn link_at(&self, col: usize, row: usize) -> Option<Link> {
-        let emu = self.tab().emu.lock().unwrap();
-        let line = Line(row as i32 - emu.term.grid().display_offset() as i32);
-        let r = &emu.term.grid()[line];
-        if let Some(h) = r[Column(col)].hyperlink() {
-            let same = |c: usize| r[Column(c)].hyperlink().is_some_and(|o| o == h);
-            let mut from = col;
-            while from > 0 && same(from - 1) {
-                from -= 1;
-            }
-            let mut to = col;
-            while to + 1 < self.cols && same(to + 1) {
-                to += 1;
-            }
-            return Some(Link { row, from, to, url: h.uri().to_string() });
-        }
-        let mut text = String::new();
-        let mut starts = Vec::with_capacity(self.cols);
-        for c in 0..self.cols {
-            starts.push(text.len());
-            let cell = &r[Column(c)];
-            if !cell.flags.contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER) {
-                text.push(if cell.c == '\0' { ' ' } else { cell.c });
-            }
-        }
-        for m in url_regex().find_iter(&text) {
-            let url = m.as_str().trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '\'', '"']);
-            let (s, e) = (m.start(), m.start() + url.len());
-            let from = starts.iter().position(|&b| b >= s)?;
-            let to = starts.iter().rposition(|&b| b < e)?;
-            if (from..=to).contains(&col) {
-                return Some(Link { row, from, to, url: url.to_string() });
-            }
-        }
-        None
     }
 
     fn on_wheel(&mut self, delta: i32, x: i32, y: i32) {
@@ -1209,10 +1006,10 @@ impl App {
                 if dirty {
                     self.render();
                 }
-                let st = config::stamp();
+                // etherm.toml y lo que nombra (athanor, un esquema): ~15 µs por archivo.
+                let st = self.watch.stamp();
                 if st != self.stamp {
-                    self.stamp = st;
-                    self.reload_style();
+                    self.reload_config(st);
                 }
                 if self.hud.on {
                     self.update_hud();
@@ -1222,9 +1019,9 @@ impl App {
                     self.render();
                 }
             }
-            3 => {
+            TIMER_FLASH => {
                 unsafe {
-                    let _ = KillTimer(Some(self.hwnd), 3);
+                    let _ = KillTimer(Some(self.hwnd), TIMER_FLASH);
                 }
                 self.render();
             }
@@ -1528,13 +1325,6 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32) -> usize {
     let r = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None);
     let _ = DestroyMenu(menu);
     r.0 as usize
-}
-
-fn profile(shell: &pty::Shell) -> highlight::Profile {
-    match shell.name.as_str() {
-        "bash" | "wsl" => highlight::Profile::Linux,
-        _ => highlight::Profile::Windows,
-    }
 }
 
 fn lparam_xy(l: LPARAM) -> (i32, i32) {
@@ -1877,6 +1667,21 @@ fn run() -> Result<(), String> {
     }
     // --hud: arranca con el panel de rendimiento (Ctrl+Shift+F12 lo prende y apaga).
     let hud = args.iter().position(|a| a == "--hud").map(|i| args.remove(i)).is_some();
+    // --print-config [--defaults] [archivo]: la referencia comentada de etherm.toml (con los valores
+    // de ahora o los por defecto) al archivo o a la salida; no hace nada mas. PowerShell no redirige
+    // la salida de una app de ventana (`> archivo` queda vacio): por eso el archivo.
+    if let Some(i) = args.iter().position(|a| a == "--print-config") {
+        let defaults = args.iter().any(|a| a == "--defaults");
+        let cfg = if defaults { Config::default() } else { config::load_all(None).cfg };
+        let text = config::file::print_config(&cfg, defaults);
+        return match args.iter().skip(i + 1).find(|a| *a != "--defaults") {
+            Some(path) => std::fs::write(path, text).map_err(|e| format!("{path}: {e}")),
+            None => {
+                os::print(&text);
+                Ok(())
+            }
+        };
+    }
     // --autostart=on / off: el repuesto al iniciar Windows (hotkey.rs); no hace nada mas.
     if let Some(on) = args.iter().find_map(|a| a.strip_prefix("--autostart=")) {
         return match on {
@@ -1908,7 +1713,9 @@ fn run() -> Result<(), String> {
         }
     }
     let shell = pty::resolve(&args)?;
-    let style = config::load();
+    trace::mark("config-start");
+    let loaded = config::load_all(None);
+    let style = loaded.style.clone();
     trace::mark("config");
     let (cols, rows) = (style.cols as usize, style.rows as usize);
 
@@ -1920,7 +1727,8 @@ fn run() -> Result<(), String> {
     let splash = splash::start(&shell, cwd.as_deref(), style.cols, style.rows);
     // 2. La shell de la primera pestaña: avisa a la ventana cuando exista (Target).
     let target = Target::later();
-    let v = ViewState { focused: true, cursor_on: true, link: None, search: None, highlighter: None, hud: None, message: None };
+    let notice = loaded.message();
+    let v = ViewState { focused: true, cursor_on: true, link: None, search: None, highlighter: None, hud: None, message: None, notice: notice.clone() };
     let mut first = Session::spawn(0, shell.clone(), cwd.as_deref(), cols, rows, style.palette.clone(), v, target.clone(), WM_WAKE, WM_EXIT, Some(Box::new(move || splash.wait())))?;
     trace::mark("shell-started");
     // 3. Direct3D, DirectWrite y los atlas, con la escala del monitor principal (donde abre la ventana).
@@ -1952,8 +1760,8 @@ fn run() -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?;
     // 4. El resaltado compila sus expresiones regulares en otro hilo.
-    let prof = profile(&shell);
-    let hl = std::thread::spawn(move || highlight::Highlighter::new(prof));
+    let (hl_shell, hl_cfg) = (shell.name.clone(), loaded.cfg.clone());
+    let hl = std::thread::spawn(move || highlight::for_shell(&hl_shell, &hl_cfg));
 
     let hwnd = unsafe { create_window(&style)? };
     trace::mark("window-created");
@@ -1986,8 +1794,12 @@ fn run() -> Result<(), String> {
         hwnd,
         args,
         shell,
+        keymap: keys::Keymap::new(&loaded.cfg),
+        cfg: loaded.cfg,
         base: style.clone(),
-        stamp: config::stamp(),
+        stamp: loaded.watch.stamp(),
+        watch: loaded.watch,
+        notice,
         style,
         zoom: 0,
         dpi,
