@@ -154,6 +154,8 @@ pub struct Chrome {
     hits: Vec<(Hit, [f32; 4])>,
     /// Donde termina la ultima pestaña ("+ New tab" incluido): lo de la derecha es para arrastrar.
     pub tabs_end: f32,
+    /// La pestaña que se esta arrastrando para cambiarla de lugar (ver tabdrag.rs).
+    pub drag: Option<usize>,
 }
 
 struct Out<'a> {
@@ -198,6 +200,11 @@ impl Chrome {
     pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
         let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
         self.hits.iter().rev().find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]).map(|(h, _)| *h)
+    }
+
+    /// Donde esta la pestaña `i` (x0 y0 x1 y1), segun el ultimo cuadro.
+    pub fn tab_rect(&self, i: usize) -> Option<[f32; 4]> {
+        self.hits.iter().find(|(h, _)| *h == Hit::Tab(i)).map(|(_, r)| *r)
     }
 
     /// Arma la barra y el panel en `out`.

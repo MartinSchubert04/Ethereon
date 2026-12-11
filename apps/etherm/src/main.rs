@@ -29,6 +29,7 @@ mod sixel;
 mod spare;
 mod splash;
 mod sysinfo;
+mod tabdrag;
 mod trace;
 mod view;
 
@@ -905,6 +906,7 @@ impl App {
             (0, true, Some(Hit::Tab(i))) => {
                 self.chrome.pressed = None;
                 self.activate(i);
+                self.tab_drag_start(i);
             }
             (0, true, h) => self.chrome.pressed = h,
             (0, false, Some(h)) if self.chrome.pressed == Some(h) => {
@@ -918,6 +920,11 @@ impl App {
     }
 
     fn on_button(&mut self, button: u8, down: bool, x: i32, y: i32) {
+        // Se solto una pestaña que se estaba arrastrando (tabdrag.rs), donde sea.
+        if button == 0 && !down && self.tab_drag_end() {
+            self.render();
+            return;
+        }
         // En la barra, salvo que se este soltando algo que empezo en la terminal.
         let from_grid = !down && (self.mouse.down || self.mouse.reported.is_some());
         if self.in_bar(y) && !from_grid {
@@ -1004,6 +1011,9 @@ impl App {
 
     fn on_move(&mut self, x: i32, y: i32) {
         self.mouse.pos = (x, y);
+        if self.tab_drag_move(x) {
+            return;
+        }
         // En las pruebas el mouse es de mentira (mensajes): Windows avisaria enseguida que se fue.
         if !test_mode() {
             unsafe {
