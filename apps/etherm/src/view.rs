@@ -375,7 +375,7 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
     let mut f = overlay::Frame { out: &mut out[..], cols, rows, plain: &plain, chars: &chars, spacer: &spacer };
     if let Some(h) = &v.highlighter {
         if !content.mode.contains(TermMode::ALT_SCREEN) {
-            overlay::highlight(&mut f, h, pal);
+            overlay::highlight(&mut f, h, pal, r);
         }
     }
     if let Some(s) = v.search.as_mut() {
@@ -384,7 +384,7 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
     if let Some(l) = &v.link {
         overlay::link(&mut f, l);
     }
-    overlay::hints(&mut f, v, pal);
+    overlay::hints(&mut f, emu, v, pal, r);
 
     // Contraste minimo (`appearance.minimum_contrast`): solo las celdas con letra; los colores ya
     // corregidos se recuerdan (son pocos pares distintos por pantalla).

@@ -57,6 +57,8 @@ pub enum Action {
     NewTabProfile(String),
     /// `"none"` en `[keys]`: la tecla vuelve a la shell aunque tenga un atajo por defecto.
     Unbound,
+    /// Modo pistas (hints.rs, paquete C): etiquetas para copiar URLs, rutas, IPs sin el mouse.
+    Hints,
 }
 
 impl Action {
@@ -151,7 +153,7 @@ pub fn unescape(s: &str) -> String {
 }
 
 /// Las acciones con nombre, en el orden de la pagina Keys de settings.
-const LABELS: [(Action, &str); 25] = [
+const LABELS: [(Action, &str); 26] = [
     (Action::Settings, "Settings"),
     (Action::Palette, "Command palette"),
     (Action::NewTab, "New tab"),
@@ -164,6 +166,7 @@ const LABELS: [(Action, &str); 25] = [
     (Action::CopyOrPass, "Copy, or interrupt with no selection"),
     (Action::Paste, "Paste"),
     (Action::Find, "Find"),
+    (Action::Hints, "Hints: copy a URL, path or IP from the screen"),
     (Action::ToggleHighlight, "Output highlighting on or off"),
     (Action::ToggleHud, "Performance panel"),
     (Action::ZoomIn, "Zoom in"),
@@ -185,7 +188,7 @@ pub fn actions() -> impl Iterator<Item = Action> {
 }
 
 /// Las acciones sin parametro y su nombre.
-const ACTIONS: [(&str, Action); 25] = [
+const ACTIONS: [(&str, Action); 26] = [
     ("settings", Action::Settings),
     ("palette", Action::Palette),
     ("new_tab", Action::NewTab),
@@ -211,6 +214,7 @@ const ACTIONS: [(&str, Action); 25] = [
     ("scroll_page_down", Action::ScrollPageDown),
     ("scroll_top", Action::ScrollTop),
     ("scroll_bottom", Action::ScrollBottom),
+    ("hints", Action::Hints),
 ];
 
 /// Una combinacion. `None` en Shift o Alt: da lo mismo (como las de siempre: Ctrl+V pega con o sin
@@ -454,6 +458,8 @@ fn defaults() -> Vec<Binding> {
         // Las pantallas de Etherm: Ctrl+, y Ctrl+Shift+P (como VS Code y Windows Terminal).
         tab(0xBC, false, Action::Settings),
         tab(0x50, true, Action::Palette),
+        // Paquete C: Ctrl Shift Space, modo pistas (como Quick Select de WezTerm).
+        ctrl(input::VK_SPACE, Some(true), Action::Hints),
     ]);
     v
 }
@@ -543,13 +549,11 @@ impl App {
             Action::Find => self.search_open(),
             Action::NewWindow => self.new_window(),
             Action::ToggleHighlight => {
-                let h = match self.tab().v.highlighter {
-                    Some(_) => None,
-                    None => Some(crate::highlight::for_shell(&self.tab().shell.name, &self.cfg)),
-                };
-                self.tab_mut().v.highlighter = h;
+                let t = &mut self.tabs[self.active];
+                crate::highlight::toggle(&mut t.v.highlighter, &t.shell.name, &self.cfg);
                 self.render();
             }
+            Action::Hints => self.hints_open(),
             Action::ToggleHud => {
                 self.toggle_hud();
                 self.render();
@@ -621,6 +625,17 @@ mod tests {
         assert_eq!(Action::parse("go_to_tab_3"), Some(Action::GoToTab(2)));
         assert_eq!(f(0xBC, m(true, false, false), true), Some(Action::Settings));
         assert_eq!(f(0x50, m(true, true, false), true), Some(Action::Palette));
+        assert_eq!(f(input::VK_SPACE, m(true, true, false), false), Some(Action::Hints));
+        assert_eq!(f(input::VK_SPACE, m(true, false, false), false), None); // Ctrl Space: a la shell
+        // Ninguna de las de siempre tapa a otra (misma tecla y Ctrl, Shift y Alt compatibles).
+        let d = defaults();
+        let meet = |a: Option<bool>, b: Option<bool>| a.is_none() || b.is_none() || a == b;
+        for (i, x) in d.iter().enumerate() {
+            for y in &d[i + 1..] {
+                let (p, q) = (x.chord, y.chord);
+                assert!(!(p.vk == q.vk && p.ctrl == q.ctrl && meet(p.shift, q.shift) && meet(p.alt, q.alt)), "{:?} y {:?}", x.action, y.action);
+            }
+        }
         for a in actions() {
             assert_eq!(Action::parse(&a.id()), Some(a.clone()));
             assert!(!a.label().is_empty());

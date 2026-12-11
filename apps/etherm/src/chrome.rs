@@ -23,10 +23,8 @@ use std::sync::atomic::Ordering;
 
 use crate::config::sections::appearance::{CloseButton, TabIcon, TabTitle};
 use crate::config::{Config, Palette};
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
 
-use crate::emu::{cell_mark, Mark};
+use crate::emu::Mark;
 use crate::render::Renderer;
 use crate::session::Session;
 use crate::ui::{Icon, Quad, Sprite};
@@ -140,49 +138,30 @@ impl<'a> Tab<'a> {
     }
 }
 
-/// Lineas que se miran hacia arriba desde el cursor buscando el resultado del ultimo comando.
-const LOOK_BACK: i32 = 300;
-
-/// El ultimo comando terminado de la sesion fallo (su marca OSC 133 es la roja). Se busca hacia
-/// arriba desde el cursor (como `emu::finish`) y no en toda la grilla, solo si llego algo desde la
-/// ultima vez (a lo sumo cada 200 ms) y sin esperar el candado (si la shell lo tiene, queda lo de
-/// antes): con mucha salida recorrer el historial en cada cuadro costaba 5 ms.
+/// El ultimo comando terminado de la sesion fallo: la ultima marca con resultado (OSC 133;D) hasta
+/// el cursor es la roja. `Emu::marks()` ya no recorre el historial en cada salida (paquete C), asi
+/// que se mira de nuevo cada vez que llego algo, sin esperar el candado (si la shell lo tiene, queda
+/// lo de antes).
 fn last_failed(s: &Session, received: u64) -> bool {
     use std::cell::RefCell;
-    use std::time::{Duration, Instant};
     thread_local! {
-        static SEEN: RefCell<HashMap<usize, (u64, bool, Instant)>> = RefCell::new(HashMap::new());
+        static SEEN: RefCell<HashMap<usize, (u64, bool)>> = RefCell::new(HashMap::new());
     }
     SEEN.with(|seen| {
         let mut seen = seen.borrow_mut();
         let old = seen.get(&s.id).copied();
-        if let Some((r, f, at)) = old {
-            if r == received || at.elapsed() < Duration::from_millis(200) {
+        if let Some((r, f)) = old {
+            if r == received {
                 return f;
             }
         }
-        let Ok(emu) = s.emu.try_lock() else { return old.is_some_and(|o| o.1) };
-        let g = emu.term.grid();
-        let cols = g.columns();
-        let top = g.topmost_line().0.max(g.cursor.point.line.0 - LOOK_BACK);
-        let mut failed = false;
-        'up: for l in (top..=g.cursor.point.line.0).rev() {
-            let row = &g[Line(l)];
-            for c in 0..cols {
-                match cell_mark(&row[Column(c)]) {
-                    Some(Mark::Prompt) => break,
-                    Some(m) => {
-                        failed = m == Mark::Err;
-                        break 'up;
-                    }
-                    None => {}
-                }
-            }
-        }
+        let Ok(mut emu) = s.emu.try_lock() else { return old.is_some_and(|o| o.1) };
+        let cursor = emu.term.grid().cursor.point.line.0;
+        let failed = emu.marks().iter().rev().filter(|(l, _)| *l <= cursor).find(|(_, m)| *m != Mark::Prompt).is_some_and(|(_, m)| *m == Mark::Err);
         if seen.len() > 256 {
             seen.clear();
         }
-        seen.insert(s.id, (received, failed, Instant::now()));
+        seen.insert(s.id, (received, failed));
         failed
     })
 }

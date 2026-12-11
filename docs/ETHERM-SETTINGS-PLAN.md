@@ -844,13 +844,69 @@ tab folder delay (`session.rs`, not B's), bell / running badges (need hooks in `
   `App::apply`; `os::backdrop(hwnd, true)` after `os::caption`; in `apply`, `WINDOW` →
   `renderer.set_translucent` + `os::backdrop`, `CHROME` → `restart_blink`; `BLINK_MS` replaced by
   `view::blink_ms()`; `chrome::Tab::of(t, &cfg)` in `render`; `view::scrollbar(auto)` for the bar
-  (marks on the bar keep the automatic rule); `WM_SETTINGCHANGE` reloads when `scheme_light` is set.
+  (marks on the bar kept the automatic rule; on `etherm-settings`, after C, they follow the bar: see §8.10); `WM_SETTINGCHANGE` reloads when `scheme_light` is set.
 - `emu.rs` (C): field `term_opts` and `Emu::set_cursor_default(style)` (changes `Term`'s default
   cursor without touching other options).
 - `config/mod.rs` / `presets.rs` (A2, append-only): `Style::font_x` and its `font_differs` line; the
   `scheme_light` block before the font lines in `resolve`.
 - `ui.rs` (A2): `Icon::Glyph(char)` (a Symbols Nerd Font Mono glyph) for the shell logos.
 - `Cargo.toml`: `Win32_Graphics_DirectComposition`.
+
+### 8.9 Package C status (branch `etherm-set-c`)
+
+Done: M8 highlighting, S1 hints, S2 link rules, S3 selection/paste, S9 bell, S8 timings, C3
+triggers, C8 search options. All settings are in `sections/terminal.rs` (tables `terminal selection
+paste highlight highlight.groups highlight.tones links hints search bell commands triggers`); the
+README section "Output" documents them. Defaults reproduce v0.3.0 (G1/G2 captures identical outside the
+random splash picture); every extra starts off.
+
+- Lists: `[[highlight.rule]]` (regex, fg, bg, bold, italic, underline, group, case, shells, enabled),
+  `[[links.rule]]` (regex, url http(s) only, case), `[[hints.pattern]]` (regex, group),
+  `[[triggers.rule]]` (regex, action = taskbar/sound/flash/bell, case). Validated when read: unknown
+  fields, bad regex and bad colors are errors with line:col; regexes are size-limited.
+- `[[triggers.rule]]` instead of a root `[[trigger]]`: the `settings!` macro's `as ""` arm never
+  matches (the table arrives as an opaque `literal` fragment), so root keys get a leading dot. A2: fix
+  `@key` (match `$tbl:tt`) before anyone needs a root key.
+- Keys: `Action::Hints` (`"hints"`, Ctrl Shift Space) appended to `keys.rs`; that chord no longer
+  reaches the shell (it sent NUL). Search: Alt R / Alt C inside the bar.
+- Hooks in `main.rs` (each marked `Paquete C`): `emu::set_options` before the first tab in `run()`;
+  `self.output_apply()` at the top of `App::apply`; `self.modal_key(vk, m)` in `on_key` before the
+  search; `wheel_lines` in `on_wheel`; `self.output_events(i)` replaces the bell handling in
+  `after_output` / `on_wake`. `view.rs`: `overlay::highlight(…, r)` and `overlay::hints(&mut f, emu, v,
+  pal, r)` get the renderer (bold/italic glyphs, labels, timings).
+- `emu.rs`: `Emu::marks()` is now incremental (full scan only after OSC 133 or when a mark was erased;
+  otherwise the cached list is shifted): 4.3 ms → 3 µs per call with 10 000 lines and 193 marks.
+- Performance: `cmd /c type` of a 30 MB log (IPs, URLs, paths, errors) with default highlighting, 5
+  alternating release runs: base 24.4 s wall / 15.2 s CPU, package C 22.7 s / 13.9 s (ConPTY-bound and
+  noisy: no slowdown). `bench_spans`: 1.1 µs per line (default rules), 1.0 µs (network profile).
+- Test-only: in debug builds with `ETHERM_TEST=1`, F24 opens hints and F23 a sample paste prompt
+  (Ctrl can't be posted).
+
+### 8.10 Integration on `etherm-settings` (A2 + B + C)
+
+Merged in that order (`git merge --no-ff`), each with `cargo test -p etherm` and a debug build
+without warnings. What the merges changed beyond putting both sides together:
+
+- `main.rs`: A2's `on_key_with` carries C's `modal_key` (after the exited check, before search);
+  `apply` runs `output_apply` (C), then `view::set_look` (B), then A2's `sync_style` (profiles);
+  WINDOW / CHROME (B) sit next to HOTKEY (A2). A2's `blink_ms()` and `wheel_lines()` stubs are gone:
+  both `SetTimer(TIMER_BLINK)` calls use `view::blink_ms()` and `on_wheel` reads
+  `terminal.wheel_lines`. A2's render loop (retry when the UI atlas fills) builds the tabs with
+  `chrome::Tab::of` and the bar with `view::scrollbar`.
+- `keys.rs`: `Settings Palette NewTabProfile Unbound` (A2) and `Hints` (C): 26 named actions, 26
+  labels (Hints after Find); a test checks that no two default chords overlap.
+- `emu.rs`: B's `term_opts` + `set_cursor_default` and C's `Options` live together; C's
+  `configure` (scrollback, word delimiters) now writes through `term_opts`, so a reload doesn't
+  reset B's default cursor shape.
+- B's workarounds for the old full-history marks scan are gone now that `Emu::marks()` is
+  incremental: the failed-command dot reads the last finished mark up to the cursor (no 300-line
+  look-back, no 200 ms throttle; still `try_lock`), and the bar's marks show whenever the bar does
+  (`scrollbar = "always"` included).
+- `settings/fontpick.rs`: the embedded families, then `render::monospace_families()` (which now
+  also skips symbol fonts, as A2's list did). `render::font_features` stays unused: `font.features`
+  is a comma-separated text row in the drawer (no checklist yet).
+- Triggers stay at `[[triggers.rule]]` (C's choice while root keys were broken); A2's macro fix
+  would allow a root `[[trigger]]`, but moving it changes the file format C documented.
 
 ## 9. Sources
 

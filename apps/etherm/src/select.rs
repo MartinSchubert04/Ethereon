@@ -1,6 +1,10 @@
 //! Seleccion con el mouse y copiar: clic y arrastre, doble clic (palabra), triple (linea), Shift
 //! clic extiende; arrastrar fuera de la grilla desplaza. Copiar deja afuera las celdas de imagen.
 //! Clic derecho como Windows Terminal: copia si hay seleccion, si no pega.
+//!
+//! `[selection]`: copiar al soltar el boton (como PuTTY), los separadores de palabra del doble clic
+//! (van a la grilla, ver `emu::Options`), doble clic "smart" (toma la URL, IP, MAC, ruta o UUID
+//! entera, con los patrones de hints.rs) y que hace el clic derecho.
 
 use std::time::{Duration, Instant};
 
@@ -9,15 +13,26 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 
+use crate::config::sections::terminal::RightClick;
 use crate::{emu, mods, os, App};
+
+/// Lo que toma el doble clic "smart".
+const SMART: &[&str] = &["url", "path", "email", "uuid", "mac", "ip", "iface"];
 
 impl App {
     /// Copia lo seleccionado (y lo deselecciona). `false`: no habia nada.
     pub(crate) fn copy(&mut self) -> bool {
+        self.copy_selection(true)
+    }
+
+    /// Copia lo seleccionado; `clear`: y lo deselecciona.
+    fn copy_selection(&mut self, clear: bool) -> bool {
         let text = {
             let mut emu = self.tab().emu.lock().unwrap();
             let t = emu.term.selection_to_string();
-            emu.term.selection = None;
+            if clear {
+                emu.term.selection = None;
+            }
             t
         };
         match text {
@@ -55,6 +70,21 @@ impl App {
                 return;
             }
         }
+        if self.mouse.clicks == 2 && self.cfg.selection.smart {
+            // La coincidencia bajo el mouse, entera (aunque siga en la fila de abajo).
+            let hits = crate::hints::find(&emu.term, &self.cfg, Some(SMART));
+            let inside = |h: &&crate::hints::Hit| (h.start.0, h.start.1) <= (row, col) && (row, col) <= (h.end.0, h.end.1);
+            if let Some(h) = hits.iter().find(inside) {
+                let off = emu.term.grid().display_offset() as i32;
+                let p = |(r, c): (usize, usize)| Point::new(Line(r as i32 - off), Column(c));
+                let mut sel = Selection::new(SelectionType::Simple, p(h.start), Side::Left);
+                sel.update(p(h.end), Side::Right);
+                emu.term.selection = Some(sel);
+                drop(emu);
+                self.render();
+                return;
+            }
+        }
         let ty = match self.mouse.clicks {
             2 => SelectionType::Semantic,
             3 => SelectionType::Lines,
@@ -84,20 +114,34 @@ impl App {
         self.render();
     }
 
-    /// Se solto el boton: una seleccion vacia (un clic sin arrastrar) no queda.
+    /// Se solto el boton: una seleccion vacia (un clic sin arrastrar) no queda. Con
+    /// `copy_on_select`, lo seleccionado se copia y queda seleccionado.
     pub(crate) fn select_release(&mut self) {
         let mut emu = self.tab().emu.lock().unwrap();
         if emu.term.selection.as_ref().is_some_and(|s| s.is_empty()) {
             emu.term.selection = None;
         }
+        let any = emu.term.selection.is_some();
         drop(emu);
+        if any && self.cfg.selection.copy_on_select && self.copy_selection(false) {
+            return;
+        }
         self.render();
     }
 
-    /// Clic derecho como en Windows Terminal: copia si hay seleccion, si no pega.
+    /// Clic derecho: por defecto como en Windows Terminal (copia si hay seleccion, si no pega).
     pub(crate) fn right_click(&mut self) {
-        if !(self.has_selection() && self.copy()) {
-            self.paste();
+        match self.cfg.selection.right_click {
+            RightClick::CopyOrPaste => {
+                if !(self.has_selection() && self.copy()) {
+                    self.paste();
+                }
+            }
+            RightClick::Paste => self.paste(),
+            RightClick::Copy => {
+                self.copy();
+            }
+            RightClick::Nothing => {}
         }
     }
 }

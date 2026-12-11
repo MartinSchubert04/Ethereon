@@ -371,11 +371,10 @@ impl App {
             self.chrome.build(&mut self.renderer, &colors, g, &tabs, self.active, maximized, &self.cfg, &mut self.quads);
 
             // Barra de desplazamiento, adentro del panel; antes, las marcas de prompt (marks.rs).
-            // Paquete B: `window.scrollbar` (auto: esto). Las marcas de la barra solo cuando se veria
-            // sola: con "always" y mucha salida, recorrer el historial en cada cuadro costaba 5 ms.
-            let auto_bar = offset > 0 || self.tab().scrollbar_until.is_some_and(|t| t > now);
-            let show_bar = view::scrollbar(auto_bar);
-            self.mark_quads(auto_bar && show_bar, history);
+            // Paquete B: `window.scrollbar` (auto: esto). Las marcas van en la barra siempre que se
+            // vea: `Emu::marks()` ya no recorre el historial en cada salida (paquete C).
+            let show_bar = view::scrollbar(offset > 0 || self.tab().scrollbar_until.is_some_and(|t| t > now));
+            self.mark_quads(show_bar, history);
             if show_bar && history > 0 {
                 let top0 = self.grid[1] as f32;
                 let h = (self.rows as u32 * m.cell_h) as f32;
@@ -428,13 +427,11 @@ impl App {
                 let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
             }
         }
-        let bell = t.shared.bell.swap(false, Ordering::AcqRel);
         if let Some(text) = t.shared.clipboard.lock().unwrap().take() {
             os::copy(self.hwnd, &text);
         }
-        if bell {
-            self.on_bell();
-        }
+        // Paquete C: campana, disparadores y comandos terminados (bell.rs).
+        self.output_events(self.active);
     }
 
     /// Salida de una pestaña: la activa se dibuja; las de atras solo se atienden.
@@ -446,11 +443,11 @@ impl App {
             return;
         }
         let t = &self.tabs[i];
-        // La campana de una pestaña de atras no destella la ventana.
-        t.shared.bell.store(false, Ordering::Release);
         if let Some(text) = t.shared.clipboard.lock().unwrap().take() {
             os::copy(self.hwnd, &text);
         }
+        // Paquete C: la campana de una pestaña de atras no destella la ventana (bell.rs).
+        self.output_events(i);
     }
 
     fn on_size(&mut self) {
@@ -521,6 +518,8 @@ impl App {
     /// cambie la config (`theme` de athanor con el preset `auto`).
     fn apply(&mut self, old: &Config, style: Style) {
         let (bits, _keys) = config::diff(old, &self.cfg);
+        // Paquete C: historial, separadores, OSC 52, disparadores, enlaces (emu.rs).
+        self.output_apply();
         // Paquete B: la apariencia que leen view.rs, chrome.rs y render.rs.
         view::set_look(&self.cfg);
         // Los perfiles con opciones propias se resuelven de nuevo si cambio algo de lo que usan.
@@ -910,6 +909,10 @@ impl App {
             }
             return true;
         }
+        // Paquete C: modo pistas y pegado por confirmar (hints.rs).
+        if self.modal_key(vk, m) {
+            return true;
+        }
         if self.tab().v.search.is_some() {
             return self.search_key(vk, m);
         }
@@ -1163,16 +1166,17 @@ impl App {
             return;
         }
         self.mouse.wheel += delta;
-        // 120 = una muesca = `wheel_lines` lineas.
-        let per = (120 / self.wheel_lines().max(1)).max(1);
-        let notches = self.mouse.wheel / per;
+        // 120 = una muesca = `[terminal] wheel_lines` lineas (3; paquete C).
+        let per = self.cfg.terminal.wheel_lines.max(1) as i32;
+        let step = (120 / per).max(1);
+        let notches = self.mouse.wheel / step;
         if notches == 0 {
             return;
         }
-        self.mouse.wheel -= notches * per;
+        self.mouse.wheel -= notches * step;
         let (col, row, _) = self.cell_at(x, y);
         if let Some(mode) = self.reporting() {
-            for _ in 0..notches.unsigned_abs().div_ceil(3) {
+            for _ in 0..notches.unsigned_abs().div_ceil(per as u32) {
                 self.report(if notches > 0 { 64 } else { 65 }, col, row, true, false, mode);
             }
             return;
@@ -1190,11 +1194,6 @@ impl App {
             return;
         }
         self.scroll(Scroll::Delta(notches));
-    }
-
-    /// Lineas por muesca de la rueda (paquete C: de la config).
-    fn wheel_lines(&self) -> i32 {
-        3
     }
 
     // --- Timers ---
@@ -2147,6 +2146,7 @@ fn run() -> Result<(), String> {
     let loaded = loaded(&mut loading);
     // Paquete B: la apariencia, antes de medir la ventana y de crear su cadena de intercambio.
     view::set_look(&loaded.cfg);
+    emu::set_options(&loaded.cfg); // paquete C (emu.rs)
     let style = loaded.style.clone();
     trace::mark("config");
     // La shell: la del argumento (un perfil o `-- programa`) o el perfil por defecto.
