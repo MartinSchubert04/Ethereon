@@ -625,7 +625,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-fn is_powershell(name: &str) -> bool {
+pub fn is_powershell(name: &str) -> bool {
     name == "pwsh" || name == "powershell"
 }
 

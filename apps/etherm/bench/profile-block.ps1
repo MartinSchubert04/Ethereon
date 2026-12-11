@@ -10,6 +10,8 @@
 #    secreto: un id al azar, rutas y el texto del prompt de continuacion.
 # 2. `chcp 65001` abre chcp.com (~100 ms) para lo que [Console]::InputEncoding y OutputEncoding ya
 #    hicieron (las dos llaman a SetConsoleCP / SetConsoleOutputCP). Solo se saltea ese caso.
+# 3. En Etherm, Ctrl+Alt+Shift+F12 vuelve a dibujar el prompt: el Etherm de repuesto (etherm
+#    --resident) la manda al mostrarse, porque su prompt (y su hora) es de cuando se abrio.
 if (-not (Test-Path "$env:LOCALAPPDATA\etherm-perf\off")) {
     # Genera la linea y la copia del script; devuelve la linea.
     $global:EthermPerfOmp = {
@@ -59,6 +61,9 @@ if (-not (Test-Path "$env:LOCALAPPDATA\etherm-perf\off")) {
             if (-not $line) { return & $exe @args }
         }
         $line -replace 'POSH_SESSION_ID = "[^"]*"', "POSH_SESSION_ID = `"$([guid]::NewGuid())`""
+    }
+    if ($env:TERM_PROGRAM -eq 'Etherm') {
+        Set-PSReadLineKeyHandler -Chord 'Ctrl+Alt+Shift+F12' -ScriptBlock { [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt() }
     }
     function global:chcp {
         Remove-Item function:global:chcp

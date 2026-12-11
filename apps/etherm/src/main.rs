@@ -25,6 +25,7 @@ mod pty;
 mod render;
 mod session;
 mod sixel;
+mod spare;
 mod splash;
 mod sysinfo;
 mod trace;
@@ -66,10 +67,14 @@ const WM_EXIT: u32 = WM_APP + 2;
 const WM_RESIZE_LATER: u32 = WM_APP + 3;
 /// Abrir el menu del boton de la izquierda (fuera de `with_app`: el menu corre su propio bucle).
 const WM_SHOW_MENU: u32 = WM_APP + 4;
+/// Alguien pidio una ventana y esta es el repuesto (ver spare.rs).
+const WM_SPARE: u32 = WM_APP + 5;
 /// WM_MOUSELEAVE (no esta en el crate de windows).
 const WM_MOUSELEAVE_: u32 = 0x02A3;
 const TIMER_BLINK: usize = 1;
 const TIMER_TICK: usize = 2;
+/// El repuesto oculto pone al dia el reloj del splash y del prompt cada minuto.
+const TIMER_SPARE: usize = 4;
 const BLINK_MS: u32 = 530;
 
 thread_local! {
@@ -135,6 +140,8 @@ struct App {
     /// monitor (lo que llega entre medio se junta en el proximo cuadro); una tecla sola se
     /// dibuja enseguida porque el cuadro anterior ya quedo lejos.
     frame_timer: HANDLE,
+    /// Es el repuesto oculto (spare.rs): el minuto que muestran su splash y su prompt.
+    spare: Option<u64>,
     frame_pending: bool,
     last_frame: Instant,
     interval: Duration,
@@ -336,9 +343,6 @@ impl App {
 
     /// Salida de una pestaña: la activa se dibuja; las de atras solo se atienden.
     fn on_wake(&mut self, id: usize) {
-        if trace::has_fed() {
-            trace::mark(&format!("wake-{}-{}-{}-{}", self.last_frame.elapsed().as_micros(), self.interval.as_micros(), self.frame_pending, self.in_modal));
-        }
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         self.tabs[i].wake.store(false, Ordering::Release);
         if i == self.active {
@@ -1128,6 +1132,12 @@ impl App {
 
     fn on_timer(&mut self, id: usize) {
         match id {
+            TIMER_SPARE => {
+                if self.spare.is_some_and(|m| m != spare_minute()) {
+                    self.refresh_spare();
+                }
+                spare_timer(self.hwnd);
+            }
             TIMER_BLINK => {
                 if self.focused {
                     let t = self.tab_mut();
@@ -1210,6 +1220,67 @@ impl App {
 
     /// Termino la shell de una pestaña: con codigo 0 se cierra la pestaña; con otro queda el
     /// aviso hasta Enter o Esc.
+    /// Este es el repuesto y alguien pidio una ventana: se muestra, con el splash al dia (el reloj
+    /// y la carta), le pide a la shell que vuelva a dibujar el prompt (su hora) y lanza el
+    /// repuesto siguiente.
+    fn on_spare(&mut self) {
+        let Some(req) = spare::take() else { return };
+        if req.quit {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            return;
+        }
+        if let Some(path) = &req.trace {
+            trace::restart(path, &self.tab().emu.lock().unwrap().term);
+        }
+        trace::mark("spare-go");
+        TEST.store(if req.test { 2 } else { 1 }, Ordering::Release);
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_SPARE);
+            show_window(self.hwnd);
+            let fg = GetForegroundWindow() == self.hwnd;
+            self.focused = fg;
+            self.tab_mut().v.focused = fg;
+        }
+        self.render();
+        // Normalmente ya esta al dia (el timer); si no (la maquina estuvo suspendida), ahora.
+        if self.spare.take().is_some_and(|m| m != spare_minute()) {
+            self.refresh_spare();
+        }
+        // El siguiente (esta ya dibujo su primer cuadro).
+        std::thread::spawn(spare::spawn_next);
+    }
+
+    /// Pone al dia el splash (reloj, barras, carta) y el prompt del repuesto.
+    fn refresh_spare(&mut self) {
+        if self.spare.is_some() {
+            self.spare = Some(spare_minute());
+        }
+        let t = self.tab();
+        if !splash::is_powershell(&t.shell.name) || t.exited.is_some() {
+            return;
+        }
+        // PSReadLine vuelve a dibujar el prompt con esta tecla (Ctrl+Alt+Shift+F12, ver el
+        // bloque etherm-perf del perfil); sin ese bloque la tecla no hace nada.
+        t.pty.write(b"\x1b[24;8~");
+        let (emu, id, shell, cwd) = (t.emu.clone(), t.id, t.shell.clone(), splash::start_dir(&t.shell, None));
+        let (cols, rows) = (self.style.cols, self.style.rows);
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            if let Some(bytes) = splash::start(&shell, cwd.as_deref(), cols, rows).wait() {
+                // En el mismo lugar, sin mover el cursor de la shell.
+                let mut wrapped = b"\x1b7".to_vec();
+                wrapped.extend_from_slice(&bytes);
+                wrapped.extend_from_slice(b"\x1b8");
+                emu.lock().unwrap().feed(&wrapped);
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_WAKE, WPARAM(id), LPARAM(0));
+                }
+            }
+        });
+    }
+
     fn on_exit(&mut self, id: usize, code: u32) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         if code == 0 {
@@ -1354,6 +1425,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }),
         WM_EXIT => with_app(|a| a.on_exit(lp.0 as usize, wp.0 as u32)),
         WM_RESIZE_LATER => with_app(|a| a.on_size()),
+        WM_SPARE => with_app(|a| a.on_spare()),
         WM_SHOW_MENU => {
             // Debajo del boton, alineado con su borde izquierdo.
             let at = with_app(|a| {
@@ -1490,11 +1562,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             Some(())
         }
         WM_CLOSE => {
+            trace::mark("close");
             with_app(|a| {
                 for t in &a.tabs {
                     t.pty.close();
                 }
             });
+            trace::mark("closed-ptys");
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -1514,8 +1588,40 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 }
 
 /// ETHERM_TEST=1: ventana de prueba, nunca toma el foco (ver `run`).
+/// Minutos desde 1970 (lo que cambia el reloj del splash y del prompt).
+fn spare_minute() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 60).unwrap_or(0)
+}
+
+/// El timer del repuesto, para el segundo 1 del minuto que viene.
+fn spare_timer(hwnd: HWND) {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 60_000).unwrap_or(0) as u32;
+    unsafe {
+        let _ = SetTimer(Some(hwnd), TIMER_SPARE, 61_000 - secs, None);
+    }
+}
+
+/// 0 = segun ETHERM_TEST, 1 = no, 2 = si (lo fija el pedido al repuesto).
+static TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 fn test_mode() -> bool {
-    std::env::var_os("ETHERM_TEST").is_some_and(|v| v == "1")
+    match TEST.load(Ordering::Acquire) {
+        0 => std::env::var_os("ETHERM_TEST").is_some_and(|v| v == "1"),
+        t => t == 2,
+    }
+}
+
+/// Muestra la ventana. ETHERM_TEST=1 (pruebas automaticas): aparece sin activarse y al fondo de
+/// todo, asi no le saca el foco ni le tapa nada al usuario. Se captura con PrintWindow.
+unsafe fn show_window(hwnd: HWND) {
+    if test_mode() {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    trace::mark("window-shown");
 }
 
 /// Puntos por pulgada de la ventana. En modo prueba, `ETHERM_DPI` los fija (120 = 125 %), para
@@ -1537,7 +1643,13 @@ fn main() {
             os::error(&e);
         }
     }
-    // Los hilos de la consola pueden estar bloqueados leyendo: se sale sin esperarlos.
+    // Los hilos de la consola pueden estar bloqueados leyendo: se sale sin esperarlos. Y sin
+    // ExitProcess: alguna DLL se quedaba esperando al descargarse y el proceso quedaba colgado para
+    // siempre, sin ventana y sin poder matarlo (con el exe bloqueado). No hay nada que guardar.
+    trace::mark("exit");
+    unsafe {
+        let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);
+    }
     std::process::exit(0);
 }
 
@@ -1559,6 +1671,26 @@ fn run() -> Result<(), String> {
     }
     // --hud: arranca con el panel de rendimiento (Ctrl+Shift+F12 lo prende y apaga).
     let hud = args.iter().position(|a| a == "--hud").map(|i| args.remove(i)).is_some();
+    // --resident: queda un Etherm de repuesto oculto (spare.rs); --resident=off cierra el que haya.
+    let resident = args.iter().position(|a| a == "--resident").map(|i| args.remove(i)).is_some();
+    if let Some(i) = args.iter().position(|a| a == "--resident=off") {
+        spare::hand_off(&spare::Request { quit: true, ..Default::default() });
+        args.remove(i);
+        if args.is_empty() {
+            return Ok(());
+        }
+    }
+    if resident {
+        if !spare::serve(WM_SPARE) {
+            return Ok(()); // ya hay uno
+        }
+    } else if args.is_empty() && cwd.is_none() && !hud && std::env::var_os("ETHERM_NO_SPARE").is_none() {
+        let req = spare::Request { test: test_mode(), trace: std::env::var_os("ETHERM_STARTUP_TRACE"), quit: false };
+        if spare::hand_off(&req) {
+            trace::mark("handed-off");
+            return Ok(());
+        }
+    }
     let shell = pty::resolve(&args)?;
     let style = config::load();
     trace::mark("config");
@@ -1635,6 +1767,7 @@ fn run() -> Result<(), String> {
         flash_until: None,
         high_surrogate: None,
         frame_timer: unsafe { CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map_err(|e| e.to_string())?,
+        spare: resident.then(spare_minute),
         frame_pending: false,
         last_frame: Instant::now(),
         interval: refresh_interval(hwnd),
@@ -1645,15 +1778,13 @@ fn run() -> Result<(), String> {
     APP.with(|a| *a.borrow_mut() = Some(app));
 
     unsafe {
-        // ETHERM_TEST=1 (pruebas automaticas): la ventana aparece sin activarse y al fondo de todo,
-        // asi no le saca el foco ni le tapa nada al usuario. Se captura con PrintWindow.
-        if test_mode() {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // El repuesto queda oculto (pero dibujado) hasta que alguien lo pida.
+        if resident {
+            spare::set_window(hwnd);
+            spare_timer(hwnd);
         } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            show_window(hwnd);
         }
-        trace::mark("window-shown");
         let fg = GetForegroundWindow() == hwnd;
         with_app(|a| {
             a.focused = fg;
@@ -1679,6 +1810,7 @@ fn run() -> Result<(), String> {
             }
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
+                    trace::mark("quit");
                     return Ok(());
                 }
                 if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {

@@ -286,6 +286,8 @@ struct Args {
     no_throttle: bool,
     /// La shell puede existir antes de lanzar (Etherm residente con una shell precargada).
     old_shell: bool,
+    /// Etherm de repuesto: la ventana ya existe oculta y la shell ya esta abierta.
+    reuse: bool,
 }
 
 fn parse() -> Args {
@@ -308,6 +310,7 @@ fn parse() -> Args {
         clean_env: false,
         no_throttle: false,
         old_shell: false,
+        reuse: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -351,6 +354,11 @@ fn parse() -> Args {
                 step = 1;
             }
             "--old-shell" => {
+                a.old_shell = true;
+                step = 1;
+            }
+            "--reuse" => {
+                a.reuse = true;
                 a.old_shell = true;
                 step = 1;
             }
@@ -418,7 +426,8 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
     }
     r.busy = cpu_busy(500);
 
-    *EXCLUDE.lock().unwrap() = all_windows();
+    // Con --reuse solo cuentan las visibles: la del repuesto existe oculta y vale cuando aparece.
+    *EXCLUDE.lock().unwrap() = all_windows().into_iter().filter(|&h| !a.reuse || unsafe { IsWindowVisible(HWND(h as *mut _)) }.as_bool()).collect();
     FOUND.store(0, Ordering::Release);
     SHOW_T.store(0, Ordering::Release);
     FORCED_MIN.store(0, Ordering::Release);
