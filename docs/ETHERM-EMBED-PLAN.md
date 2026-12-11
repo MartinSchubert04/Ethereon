@@ -117,3 +117,67 @@ background color so nothing flashes.
 - Code comments in Spanish, docs in English, UI text in English (DESIGN.md). Themes only via variables.
 - Commit often on your branch (message prefix `Etherm embed:`), do not push tags, do not bump versions,
   do not merge into main.
+
+## E status (Etherm side, branch `embed-e`)
+
+**Works** (verified with `apps/etherm/examples/embedtest.rs`: two plain test windows at the bottom
+of the z-order, PrintWindow captures checked by eye): `--embed <hwnd>` host; `open` (two panes:
+cmd and the default pwsh profile, prompt and `echo hi` drawn), `bounds` (move + resize, also with
+fractional rects), `holes` (two rects cut out, the parent shows through), `visible` (hide/show),
+`input`, `keys` → `key` events (Ctrl+T, `Ctrl+Shift+Arrows` → `Ctrl+Shift+ArrowRight`;
+Ctrl+Shift+T not listed → goes to the shell), `bell` (from a hidden pane), `exit` (code 3),
+`title`, `cwd`, `error` (unknown pane, bad chord), `reparent` to another top-level window (same
+pane window, shell and scrollback), a pane orphaned by destroying its parent window and brought
+back with `reparent` (history intact), `close`, `quit` (exit code 0). Etherm's settings drawer
+opens and draws inside a pane. Only JSON lines on stdout (checked). Normal `etherm` startup is
+unchanged (captured). `cargo test -p etherm` green (7 new protocol tests), release build without
+warnings.
+
+**Numbers** (release, the user's desktop, from writing the op to reading the event):
+`open` → `ready` with the host running: median **14 ms** (10 panes, 13–16 ms). First pane right
+after starting the host: 200–220 ms (it waits for the graphics card's D3D device, created in the
+background at host start; spawn → `hello` is ~28 ms). `reparent` → `ready`: 7–9 ms (also for an
+orphan, which gets a new pane window).
+
+**Protocol: additions and exact behavior** (package T must know):
+
+1. From the user's change: `open.parent` (HWND as a number, optional; default the `--embed` one)
+   and `reparent {id, parent, rect, visible}`; `ready` is sent again after `reparent`. Holes are
+   reset on `reparent` (send the new window's). If an Ethereon window is destroyed with panes in
+   it, the panes become orphans (session alive, nothing drawn); `reparent` gives them a **new
+   pane window: use the `hwnd` of the latest `ready`**.
+2. `open` defaults: `visible` true, `focus` false; `shell` also accepts any Etherm profile id.
+   An `open` with an id that exists → `error`.
+3. Rects may be fractional; each edge is rounded.
+4. The pane draws Etherm's own padding (`window.padding_*`, by default 10/4/4/12 CSS px) and no
+   margin, border or bar: send the rect of the box *inside* the TermPane border.
+5. `exit.code` is signed (`code as i32`, like `%errorlevel%`); a shell that could not start sends
+   `error` and `exit` with -1. Etherm never closes a pane by itself: it shows "<shell> exited with
+   code N." until `close` (Enter/Esc do nothing).
+6. `focus` event: on a click or when Windows gives the pane focus back, **not** after a `focus`
+   op. `title`: only when it changes (the raw OSC title, may be empty).
+7. Chords: Ethereon's format (`Ctrl+Shift+T`, `Ctrl+,`, `Win+…`) or Etherm's; exact modifiers;
+   `key.chord` is the string as sent, except `…+Arrows`, which reports the arrow pressed. Bad
+   chords → one `error` (no id); the valid ones still apply. Do **not** list Ctrl+, / Ctrl+C /
+   Ctrl+V / Ctrl+F / Ctrl+Shift+P (Etherm's own). Etherm's tab actions (new tab, close tab,
+   next tab, go to tab, new window) do nothing inside a pane: their chords go to the shell unless
+   Ethereon lists them.
+8. Errors from ops on unknown panes: `error {id, message: "no pane N"}`.
+
+**Known gaps**
+
+- The first pane after a lazy host start waits for the GPU device (~200 ms): start the host when
+  Ethereon starts if Etherm is the default for local terminals (as planned). No WARP-first path.
+- `focus` op and click-to-focus are implemented (`SetFocus`, `WM_SETFOCUS` → `focus`) but not
+  exercised by the harness (it would activate test windows); check in the integration.
+- Holes and reparent were verified through `PrintWindow(PW_RENDERFULLCONTENT)` captures (DWM
+  composition), not on screen over a real WebView2.
+- Modifier key-up is not reported: Ethereon's "move pane, it moves when you let go" gets each
+  arrow as a `key` but not the release.
+- A GPU reset (driver update) is not recovered in panes (logged on stderr).
+- Profiles with their own `[profile.x.appearance]` share one per-thread "look" with the other
+  panes (last one published wins until the next config change).
+- Taskbar flash, long-command and trigger taskbar notifications are not done by panes (Ethereon
+  gets `bell`).
+- More than 63 panes: the frame timers past 63 are not waited on (those panes draw on the next
+  message).
