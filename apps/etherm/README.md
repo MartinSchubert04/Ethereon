@@ -2,8 +2,8 @@
 
 A native Windows terminal for PowerShell, Git Bash, WSL and cmd. No WebView: a Win32 window, the shell
 in a ConPTY, `alacritty_terminal` for the emulation and a Direct3D 11 renderer of its own, built like
-[refterm](https://github.com/cmuratori/refterm). It looks like the user's PowerShell (the athanor config)
-and adds output highlighting, links, search, Sixel images and a performance panel.
+[refterm](https://github.com/cmuratori/refterm). It looks like Ethereon's terminal (its Neovim theme, see
+"Style") and adds output highlighting, links, search, Sixel images and a performance panel.
 
 Status: **phase 1, a prototype to try out** (see "Phase 1 test" below and stage 7 in
 [docs/PLAN.md](../../docs/PLAN.md)).
@@ -48,10 +48,43 @@ splash check for `Etherm` to pick the athanor theme and show the engraving with 
 
 ## Style
 
-Read from `~/.config/athanor` (`theme`, `palette`, `palettes.json`), the files `theme` writes. With the
-athanor theme: the palette's colors, PxPlus IBM VGA 8x16 with Hack Nerd Font Mono for icons, no
-antialiasing, block cursor, 8 px padding, 164x46 cells. With illusi0n or without those files: Dark+ and
-Hack Nerd Font Mono. Etherm checks those files every 250 ms and reloads like Windows Terminal does.
+Read from `~/.config/athanor` (`theme`, `palette`, `palettes.json`), the files `theme` writes. Etherm
+checks those files every 250 ms and reloads like Windows Terminal does.
+
+- **athanor theme (default)**: the terminal looks like Ethereon's with its Neovim theme
+  (`[data-theme="neovim"]` in `apps/desktop/src/styles/themes.css`, xterm.js options in
+  `TermPane.svelte`): background `#0c0c0c`, text `#d4d4d4`, cursor `#d0d0d0`, its 16 ANSI colors,
+  block cursor, JetBrains Mono at 14 CSS px (scaled by the monitor's DPI) with Symbols Nerd Font Mono
+  for icons (only in Ethereon's unicode-range), then Consolas and Windows' fallback (❯ comes from
+  Segoe UI Symbol, as in Ethereon). 185x44 cells, the grid of the reference screenshot. The athanor
+  palette still drives what the shell prints in truecolor (splash, oh-my-posh, PSReadLine).
+  `ETHERM_STYLE=athanor` brings back the previous look: the palette's colors, PxPlus IBM VGA 8x16
+  with Hack Nerd Font Mono, no antialiasing, 164x46 cells.
+- **illusi0n theme, or no athanor files**: Dark+ and Hack Nerd Font Mono.
+
+The fonts are embedded in the exe (JetBrains Mono latin and latin-ext, regular and bold, as woff2 from
+`@fontsource/jetbrains-mono`, OFL; Symbols Nerd Font Mono from `apps/desktop/src/fonts`, MIT), so
+nothing has to be installed. Loading them costs about 3.5 ms (once per renderer: 2 ms unpacking the
+four woff2, 1 ms building the collections; Symbols Nerd Font Mono is read in place, not copied).
+
+What makes it look like xterm.js in Chromium rather than like a native terminal:
+
+- **Cell size** as xterm measures it: width = floor(advance x px), height = ceil((round(ascent) +
+  round(descent)) in CSS px x scale), baseline one (rounded) descent above the cell's bottom. JetBrains
+  Mono at 14 px and 125 % gives 10x23.
+- **Text**: ClearType coverage (white on opaque black, gamma 1, no contrast) averaged over the three
+  channels, then Skia's mask gamma for the text color (`SkMaskGamma`: 3-bit luminance, gamma 2.3,
+  contrast 1.5, fitted against the screenshot). Grayscale, like canvas text on a transparent
+  atlas.
+- **Box drawing and block elements** (U+2500-259F and the U+1FB70-1FB97 eighth blocks xterm defines) are
+  drawn by `glyphs.rs` with xterm's own definitions (`customGlyphs`): eighths of the cell, lines of
+  1 CSS px (3 for heavy) centered on half pixels, the shades as xterm's 4x4 patterns, partial
+  coverage where an edge falls inside a pixel, and corners with the quarter-pixel rows Skia's path
+  rasterizer leaves.
+- **Sixel images** are stretched to the cell size with bilinear filtering, like the image addon.
+
+`ETHERM_DPI=120` (only with `ETHERM_TEST=1`) forces the scale, to compare captures with ones taken on
+another monitor.
 
 ## Window and tabs
 
@@ -89,10 +122,11 @@ mouse leave tracking is off there, so hover can be tested with posted `WM_MOUSEM
 | `emu.rs` | `alacritty_terminal` plus what it does not do: Sixel (as private-use cells in the grid), OSC 7 / 9;9, DA1 |
 | `sixel.rs` | Sixel decoder |
 | `view.rs` | Grid -> GPU cells: colors, glyphs, selection, cursor, highlighting, search matches, panels |
-| `render.rs` | Direct3D 11 + DirectWrite: glyph atlas, one pixel shader for the whole window, and a second pass of rounded rectangles plus an atlas of the bar's texts and icons |
+| `glyphs.rs` | Box drawing, block elements and shades drawn by hand, with xterm's definitions |
+| `render.rs` | Direct3D 11 + DirectWrite: embedded fonts, glyph atlas, one pixel shader for the whole window, and a second pass of rounded rectangles plus an atlas of the bar's texts and icons |
 | `highlight.rs` | Output highlighting rules (same as Ethereon's `highlight.ts`) |
 | `input.rs` | Keys and mouse -> VT sequences |
-| `config.rs` | The athanor style |
+| `config.rs` | The style (Ethereon's Neovim terminal, the old athanor look, Dark+) |
 | `splash.rs` | athanor's splash, native: a port of `~/.config/athanor/splash.ps1` (Windows Terminal branch) that produces the same VT bytes |
 | `sysinfo.rs` | The splash's system data with direct Win32 calls (registry, memory, disk, uptime, the shell's file version) |
 

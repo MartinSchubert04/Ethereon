@@ -17,6 +17,7 @@
 mod chrome;
 mod config;
 mod emu;
+mod glyphs;
 mod highlight;
 mod input;
 mod os;
@@ -252,8 +253,8 @@ impl App {
             cursor: pal.cursor,
             scroll_color: pal.dim,
             flash,
-            _pad: 0,
             scroll: [0.0; 4],
+            ..Default::default()
         };
 
         // Barra de titulo, pestañas y panel.
@@ -386,7 +387,7 @@ impl App {
         if s == self.base {
             return;
         }
-        let font_changed = s.fonts != self.base.fonts || s.size_pt != self.base.size_pt || s.aliased != self.base.aliased || s.padding != self.base.padding;
+        let font_changed = s.fonts != self.base.fonts || s.size_pt != self.base.size_pt || s.aliased != self.base.aliased || s.xterm != self.base.xterm;
         self.base = s.clone();
         self.style = s;
         for t in &self.tabs {
@@ -1288,7 +1289,7 @@ unsafe fn hit_test(hwnd: HWND, sx: i32, sy: i32) -> u32 {
     let _ = ScreenToClient(hwnd, &mut p);
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
-    let dpi = GetDpiForWindow(hwnd).max(96);
+    let dpi = window_dpi(hwnd);
     let s = dpi as f32 / 96.0;
     if !IsZoomed(hwnd).as_bool() {
         let (fx, fy) = frame_size(dpi);
@@ -1351,7 +1352,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_NCCALCSIZE => {
             if wp.0 != 0 && unsafe { IsZoomed(hwnd) }.as_bool() {
                 let params = unsafe { &mut *(lp.0 as *mut NCCALCSIZE_PARAMS) };
-                let (fx, fy) = unsafe { frame_size(GetDpiForWindow(hwnd).max(96)) };
+                let (fx, fy) = unsafe { frame_size(window_dpi(hwnd)) };
                 let r = &mut params.rgrc[0];
                 r.left += fx;
                 r.right -= fx;
@@ -1494,6 +1495,15 @@ fn test_mode() -> bool {
     std::env::var_os("ETHERM_TEST").is_some_and(|v| v == "1")
 }
 
+/// Puntos por pulgada de la ventana. En modo prueba, `ETHERM_DPI` los fija (120 = 125 %), para
+/// comparar capturas con las de otra pantalla.
+unsafe fn window_dpi(hwnd: HWND) -> u32 {
+    if let Some(d) = test_mode().then(|| std::env::var("ETHERM_DPI").ok()).flatten().and_then(|v| v.parse::<u32>().ok()) {
+        return d.max(96);
+    }
+    GetDpiForWindow(hwnd).max(96)
+}
+
 fn main() {
     if let Err(e) = run() {
         // En modo prueba, sin cuadro de dialogo (se activaria).
@@ -1530,7 +1540,7 @@ fn run() -> Result<(), String> {
     let splash = splash::start(&shell, cwd.as_deref(), style.cols, style.rows);
 
     let hwnd = unsafe { create_window(&style)? };
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let dpi = unsafe { window_dpi(hwnd) };
     let renderer = Renderer::new(hwnd, &style, dpi).map_err(|e| format!("Could not start Direct3D: {e}"))?;
     let m = renderer.metrics();
     let (cols, rows) = (style.cols as usize, style.rows as usize);
