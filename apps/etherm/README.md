@@ -61,6 +61,16 @@ Hack Nerd Font Mono. Etherm checks those files every 250 ms and reloads like Win
 | `highlight.rs` | Output highlighting rules (same as Ethereon's `highlight.ts`) |
 | `input.rs` | Keys and mouse -> VT sequences |
 | `config.rs` | The athanor style |
+| `splash.rs` | athanor's splash, native: a port of `~/.config/athanor/splash.ps1` (Windows Terminal branch) that produces the same VT bytes |
+| `sysinfo.rs` | The splash's system data with direct Win32 calls (registry, memory, disk, uptime, the shell's file version) |
+
+With PowerShell and the athanor theme, Etherm builds the splash on a thread while the window is created
+(about 3 ms in a debug build: 1 ms of system data, 1 ms of files, 0.5 ms to render), feeds it into the
+grid before starting the shell and leaves the cursor below the engraving; ConPTY inherits that position
+(`PSEUDOCONSOLE_INHERIT_CURSOR`, which `portable-pty` already passes). The profile skips its own
+`Clear-Host` and greeting under `TERM_PROGRAM=Etherm`; `theme` still redraws it with `splash.ps1`. Both
+share `splash-seen.txt`, so the engravings keep cycling as a playlist. If PowerShell would start in
+`$HOME`, it starts in `~\Desktop` (what the profile's `cd desktop` does).
 
 Each distinct glyph is drawn once with Direct2D into an atlas texture. Each frame uploads the grid as an
 array of 16-byte cells and a single full-screen pixel shader paints everything, so a frame costs the same
