@@ -152,6 +152,11 @@ minutes (changeable in Settings → Startup and updates), download the new versi
 locked and no agent commands are running (updating restarts the app and the vault ends up
 locked). If that doesn't happen, **Update** appears in the top bar.
 
+The installer includes Etherm, the native terminal (`etherm.exe` next to `ethereon.exe`). Etherm also
+has its own releases, `etherm-vX.Y.Z` tags with an installer and a portable zip, that never become
+the latest release (installed apps read `latest.json` from it): see
+[apps/etherm/README.md](apps/etherm/README.md#install).
+
 Signing uses the key at `~/.tauri/ethereon.key` (outside the repo), loaded into the repo's
 `TAURI_SIGNING_PRIVATE_KEY` secret. **It must be kept somewhere safe:** if it's lost, installed
 apps stop accepting updates and have to be reinstalled by hand. The public key is in
