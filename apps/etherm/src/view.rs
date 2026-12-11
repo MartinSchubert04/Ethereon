@@ -392,9 +392,15 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
     if min > 1.0 {
         CONTRAST.with(|cache| {
             let mut cache = cache.borrow_mut();
+            // Las celdas seguidas suelen tener los mismos colores: el ultimo par sin buscarlo.
+            let mut last = (u32::MAX, u32::MAX, 0u32);
             for c in out.iter_mut() {
                 if c.glyph != 0 && c.flags & (flag::IMAGE | flag::COLOR) == 0 && c.fg != c.bg {
-                    c.fg = *cache.entry((c.fg, c.bg)).or_insert_with(|| ensure_contrast(c.fg, c.bg, min));
+                    if (c.fg, c.bg) != (last.0, last.1) {
+                        let fixed = *cache.entry((c.fg, c.bg)).or_insert_with(|| ensure_contrast(c.fg, c.bg, min));
+                        last = (c.fg, c.bg, fixed);
+                    }
+                    c.fg = last.2;
                 }
             }
         });

@@ -335,9 +335,11 @@ impl App {
         self.chrome.build(&mut self.renderer, &colors, g, &tabs, self.active, maximized, &self.cfg, &mut self.quads);
 
         // Barra de desplazamiento, adentro del panel; antes, las marcas de prompt (marks.rs).
-        // Paquete B: `window.scrollbar` (auto: esto).
-        let show_bar = view::scrollbar(offset > 0 || self.tab().scrollbar_until.is_some_and(|t| t > now));
-        self.mark_quads(show_bar, history);
+        // Paquete B: `window.scrollbar` (auto: esto). Las marcas de la barra solo cuando se veria
+        // sola: con "always" y mucha salida, recorrer el historial en cada cuadro costaba 5 ms.
+        let auto_bar = offset > 0 || self.tab().scrollbar_until.is_some_and(|t| t > now);
+        let show_bar = view::scrollbar(auto_bar);
+        self.mark_quads(auto_bar && show_bar, history);
         if show_bar && history > 0 {
             let top0 = self.grid[1] as f32;
             let h = (self.rows as u32 * m.cell_h) as f32;

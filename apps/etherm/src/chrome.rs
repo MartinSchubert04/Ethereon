@@ -23,7 +23,10 @@ use std::sync::atomic::Ordering;
 
 use crate::config::sections::appearance::{CloseButton, TabIcon, TabTitle};
 use crate::config::{Config, Palette};
-use crate::emu::Mark;
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+
+use crate::emu::{cell_mark, Mark};
 use crate::render::Renderer;
 use crate::session::Session;
 use crate::ui::{Icon, Quad, Sprite};
@@ -131,9 +134,57 @@ impl<'a> Tab<'a> {
     /// La pestaña de una sesion; lo que cuesta algo (el titulo, las marcas) solo si se usa.
     pub fn of(s: &'a Session, cfg: &Config) -> Tab<'a> {
         let title = (cfg.tabs.title == TabTitle::Osc).then(|| s.shared.title.lock().unwrap().clone()).flatten().filter(|t| !t.trim().is_empty());
-        let failed = cfg.tabs.badge_exit && s.emu.lock().unwrap().marks().iter().rev().find(|m| m.1 != Mark::Prompt).is_some_and(|m| m.1 == Mark::Err);
-        Tab { label: &s.label, alive: s.exited.is_none(), shell: &s.shell.name, id: s.id, title, received: s.pty.received.load(Ordering::Relaxed), failed }
+        let received = s.pty.received.load(Ordering::Relaxed);
+        let failed = cfg.tabs.badge_exit && last_failed(s, received);
+        Tab { label: &s.label, alive: s.exited.is_none(), shell: &s.shell.name, id: s.id, title, received, failed }
     }
+}
+
+/// Lineas que se miran hacia arriba desde el cursor buscando el resultado del ultimo comando.
+const LOOK_BACK: i32 = 300;
+
+/// El ultimo comando terminado de la sesion fallo (su marca OSC 133 es la roja). Se busca hacia
+/// arriba desde el cursor (como `emu::finish`) y no en toda la grilla, solo si llego algo desde la
+/// ultima vez (a lo sumo cada 200 ms) y sin esperar el candado (si la shell lo tiene, queda lo de
+/// antes): con mucha salida recorrer el historial en cada cuadro costaba 5 ms.
+fn last_failed(s: &Session, received: u64) -> bool {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static SEEN: RefCell<HashMap<usize, (u64, bool, Instant)>> = RefCell::new(HashMap::new());
+    }
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        let old = seen.get(&s.id).copied();
+        if let Some((r, f, at)) = old {
+            if r == received || at.elapsed() < Duration::from_millis(200) {
+                return f;
+            }
+        }
+        let Ok(emu) = s.emu.try_lock() else { return old.is_some_and(|o| o.1) };
+        let g = emu.term.grid();
+        let cols = g.columns();
+        let top = g.topmost_line().0.max(g.cursor.point.line.0 - LOOK_BACK);
+        let mut failed = false;
+        'up: for l in (top..=g.cursor.point.line.0).rev() {
+            let row = &g[Line(l)];
+            for c in 0..cols {
+                match cell_mark(&row[Column(c)]) {
+                    Some(Mark::Prompt) => break,
+                    Some(m) => {
+                        failed = m == Mark::Err;
+                        break 'up;
+                    }
+                    None => {}
+                }
+            }
+        }
+        if seen.len() > 256 {
+            seen.clear();
+        }
+        seen.insert(s.id, (received, failed, Instant::now()));
+        failed
+    })
 }
 
 /// El logo de la shell en Symbols Nerd Font Mono (`tabs.icon = "shell"`).

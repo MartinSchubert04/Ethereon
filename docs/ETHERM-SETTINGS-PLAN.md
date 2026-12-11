@@ -780,6 +780,39 @@ D `shell/*`, `sections/shell.rs`.
 **Testing.** `ETHERM_CONFIG_DIR=<temp dir>` for every test window (never the user's folder).
 `etherm --print-config --defaults <dir>\etherm.toml` gives the all-defaults file for G2.
 
+### 8.7 Package B status (appearance)
+
+On branch `etherm-set-b` (commits `Etherm settings B: ...`). No file and the all-defaults file give
+captures identical to `etherm-v0.3.0` (sample and two-tab hover); startup unchanged (main → window
+shown 43-45 ms vs 47 ms for v0.3.0, 12 runs each).
+
+**Done.** `[font]` weight, bold_weight, italic, line_height, cell_width, features (FONT|GRID through
+`Style::font_x`); `[cursor]` shape, blink, blink_ms, color, text_color, unfocused; `[appearance]`
+scheme_light, minimum_contrast, bold_is_bright, faint_mix; `[window]` margin, padding_*, border,
+radius, scrollbar, opacity, backdrop, unfocused_dim; `[tabs]` icon, title, close_button, max_width,
+new_tab_label, menu_button, badge_activity, badge_exit. Unit tests: cell metrics (10x23; 1.2 → 10x28;
+cell_width 0.9 → 9; 1.2 → 12), GSUB feature list, WCAG contrast, feature tags. For the drawer:
+`render::monospace_families()` and `render::font_features(family)` (A2: a `Kind::Font` picker and a
+`Kind::Features` checklist can call them; both are cached / cheap and never run at startup).
+
+**Not done.** C1 custom pixel shader, C2 background image, C4 title-bar items, C7 cursor trail, the
+tab folder delay (`session.rs`, not B's), bell / running badges (need hooks in `main.rs`).
+`[titlebar]` stays empty.
+
+**Hooks B added outside its files** (all marked `Paquete B:`):
+
+- `main.rs` (A2): `view::set_look(&cfg)` in `run()` before the window is measured and at the top of
+  `App::apply`; `os::backdrop(hwnd, true)` after `os::caption`; in `apply`, `WINDOW` →
+  `renderer.set_translucent` + `os::backdrop`, `CHROME` → `restart_blink`; `BLINK_MS` replaced by
+  `view::blink_ms()`; `chrome::Tab::of(t, &cfg)` in `render`; `view::scrollbar(auto)` for the bar
+  (marks on the bar keep the automatic rule); `WM_SETTINGCHANGE` reloads when `scheme_light` is set.
+- `emu.rs` (C): field `term_opts` and `Emu::set_cursor_default(style)` (changes `Term`'s default
+  cursor without touching other options).
+- `config/mod.rs` / `presets.rs` (A2, append-only): `Style::font_x` and its `font_differs` line; the
+  `scheme_light` block before the font lines in `resolve`.
+- `ui.rs` (A2): `Icon::Glyph(char)` (a Symbols Nerd Font Mono glyph) for the shell logos.
+- `Cargo.toml`: `Win32_Graphics_DirectComposition`.
+
 ## 9. Sources
 
 Windows Terminal 1.24/1.25 release posts (devblogs.microsoft.com/commandline), Ghostty config reference

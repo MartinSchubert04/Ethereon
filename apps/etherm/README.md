@@ -111,6 +111,49 @@ What makes it look like xterm.js in Chromium rather than like a native terminal:
 `ETHERM_DPI=120` (only with `ETHERM_TEST=1`) forces the scale, to compare captures with ones taken on
 another monitor.
 
+### Appearance settings
+
+Every default reproduces the look above pixel for pixel (no file and an all-defaults file give the same
+captures as etherm-v0.3.0); every extra is off until set. All apply live.
+
+- `[font]`: `weight` (100-900) and `bold_weight`; `italic` = `font` (the family's italic, synthetic if
+  it has none), `synthetic` or `none` (upright); `line_height` and `cell_width` (multipliers of the
+  measured cell: the glyph stays centered and the underline follows the baseline); `features`
+  (OpenType tags such as `zero`, `ss02`, `cv05`, `-calt`). Ligatures are not supported: the atlas
+  draws one cell at a time. The embedded JetBrains Mono is the web subset and has no optional
+  features; installed fonts (Cascadia, Consolas, a full JetBrains Mono under another name) do.
+  `render::monospace_families()` and `render::font_features(family)` list what the settings UI can
+  offer (installed monospace families via `IsMonospacedFont`; single-substitution features from the
+  font's GSUB table).
+- `[cursor]`: `shape` (`block`, `bar`, `underline`, `hollow`; what DECSCUSR 0 goes back to, so vim
+  and PSReadLine can still change it), `blink` and `blink_ms`, `color` and `text_color` (scheme
+  references like `cursor`, `bg`, `ansi.4`, or `#rrggbb`), `unfocused` (`hollow`, `same`, `hidden`).
+- `[appearance]`: `scheme_light` (a scheme used while Windows' apps are in light mode, followed
+  live through `WM_SETTINGCHANGE`), `minimum_contrast` (WCAG ratio, 1 = off; like Windows Terminal's
+  `adjustIndistinguishableColors` and iTerm2's minimum contrast: text colors move toward white or
+  black just enough), `bold_is_bright`, `faint_mix` (how far faint text goes toward the background).
+- `[window]`: `margin` and `padding_top/right/bottom/left` (CSS px of the panel), `border`, `radius`,
+  `scrollbar` (`auto`, `always`, `never`), `opacity` (the background only; text, images and
+  colored cells stay opaque), `backdrop` (`acrylic`, `mica`, `mica-alt` behind a see-through
+  background, as Windows Terminal's `useAcrylic` / Mica), `unfocused_dim` (the grid fades toward
+  the background without focus).
+- `[tabs]`: `icon` (`terminal`, `shell`: the shell's logo from Symbols Nerd Font Mono, `none`),
+  `title` (`folder`, `osc`: what the shell sets with OSC 0/2, `shell`), `close_button` (`auto`,
+  `hover`, `active`, `never`), `max_width`, `new_tab_label`, `menu_button` (its actions keep their
+  shortcuts), `badge_activity` (a dot on background tabs that printed something since they were
+  last seen) and `badge_exit` (a red dot when the last command failed, from the OSC 133 marks).
+
+How see-through works: below `opacity` 1 the renderer switches to a DirectComposition swap chain
+with premultiplied alpha (the opaque one stays as it was, so the default costs nothing), the shader
+lowers the alpha only where the cell's background is the terminal's own, and the title bar becomes
+a dark tint over it. `DWMWA_SYSTEMBACKDROP_TYPE` sets the material; Windows paints it solid while
+the window is inactive.
+
+Frame cost (HUD, 185x44 under continuous output, unfocused, release): defaults 0.60 ms; contrast
+0.71; dim 0.67; opacity 0.79; acrylic 0.72; tab extras 0.59; everything at once 0.65. With
+`scrollbar = "always"` the prompt marks on the bar still show only while the bar would show on its
+own: recomputing them for the whole history on every output cost 5 ms a frame.
+
 ## Shell integration and underlines
 
 The shell marks its prompts with OSC 133 (`A` prompt start, `B` prompt end, `C` command start,
