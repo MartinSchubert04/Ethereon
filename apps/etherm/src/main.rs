@@ -9,7 +9,12 @@
 //! Hilos: el de la ventana (todo lo de esta archivo) y los de pty.rs. La emulacion esta detras de
 //! un Mutex: el lector la actualiza con cada lectura y avisa con `WM_WAKE`; la ventana la lee solo
 //! para armar el cuadro y la suelta antes de dibujar.
+//!
+//! La ventana no tiene marco de Windows: la barra de titulo con las pestañas la dibuja Etherm
+//! (chrome.rs) y cada pestaña es una shell con su emulacion (session.rs). Windows sigue moviendo,
+//! ajustando (snap) y cambiando el tamaño: `WM_NCHITTEST` le dice donde esta cada cosa.
 
+mod chrome;
 mod config;
 mod emu;
 mod highlight;
@@ -17,6 +22,7 @@ mod input;
 mod os;
 mod pty;
 mod render;
+mod session;
 mod sixel;
 mod splash;
 mod sysinfo;
@@ -24,8 +30,8 @@ mod view;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -35,22 +41,31 @@ use alacritty_terminal::term::search::RegexSearch;
 use alacritty_terminal::term::TermMode;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
 use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_RMENU, VK_SHIFT};
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_MENU, VK_RMENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use chrome::{Chrome, Geom, Hit};
 use config::Style;
-use emu::{Emu, Listener, Shared, Size};
-use render::{Consts, GpuCell, Renderer};
+use emu::Size;
+use render::{Consts, GpuCell, Quad, Renderer};
+use session::Session;
 use view::{Link, Search, ViewState};
 
+/// Salida nueva de una pestaña (wparam = su id).
 const WM_WAKE: u32 = WM_APP + 1;
+/// Termino la shell de una pestaña (wparam = codigo, lparam = id).
 const WM_EXIT: u32 = WM_APP + 2;
 const WM_RESIZE_LATER: u32 = WM_APP + 3;
+/// Abrir el menu del boton de la izquierda (fuera de `with_app`: el menu corre su propio bucle).
+const WM_SHOW_MENU: u32 = WM_APP + 4;
+/// WM_MOUSELEAVE (no esta en el crate de windows).
+const WM_MOUSELEAVE_: u32 = 0x02A3;
 const TIMER_BLINK: usize = 1;
 const TIMER_TICK: usize = 2;
 const BLINK_MS: u32 = 530;
@@ -90,6 +105,7 @@ struct Hud {
 struct App {
     hwnd: HWND,
     args: Vec<String>,
+    /// La shell que pidio la linea de comandos: la de las pestañas nuevas.
     shell: pty::Shell,
     base: Style,
     style: Style,
@@ -97,20 +113,21 @@ struct App {
     zoom: i32,
     dpi: u32,
     renderer: Renderer,
-    emu: Arc<Mutex<Emu>>,
-    shared: Arc<Shared>,
-    pty: pty::Pty,
-    wake: Arc<AtomicBool>,
+    /// Las pestañas, en el orden de la barra, y cual se ve.
+    tabs: Vec<Session>,
+    active: usize,
+    next_id: usize,
     cols: usize,
     rows: usize,
-    pad: u32,
+    /// Donde van las celdas: x0, y0, x1, y1 (adentro del panel).
+    grid: [u32; 4],
     cells: Vec<GpuCell>,
-    v: ViewState,
+    chrome: Chrome,
+    quads: Vec<Quad>,
+    focused: bool,
     mouse: Mouse,
     hud: Hud,
-    exited: Option<u32>,
     flash_until: Option<Instant>,
-    scrollbar_until: Option<Instant>,
     high_surrogate: Option<u16>,
     /// Ritmo de cuadros: con salida continua se dibuja como mucho una vez por refresco del
     /// monitor (lo que llega entre medio se junta en el proximo cuadro); una tecla sola se
@@ -133,10 +150,6 @@ fn refresh_interval() -> Duration {
         .filter(|hz| *hz >= 24.0)
         .unwrap_or(60.0);
     Duration::from_secs_f64(1.0 / hz)
-}
-
-fn hwnd_of(h: isize) -> HWND {
-    HWND(h as *mut _)
 }
 
 fn mods() -> input::Mods {
@@ -169,6 +182,18 @@ impl App {
         self.renderer.metrics()
     }
 
+    fn tab(&self) -> &Session {
+        &self.tabs[self.active]
+    }
+
+    fn tab_mut(&mut self) -> &mut Session {
+        &mut self.tabs[self.active]
+    }
+
+    fn geom(&self) -> Geom {
+        Geom { s: self.dpi as f32 / 96.0, w: self.renderer.width, h: self.renderer.height }
+    }
+
     /// Salida nueva: se dibuja ahora o en el proximo refresco.
     fn request_frame(&mut self) {
         if self.in_modal {
@@ -197,13 +222,14 @@ impl App {
         }
         let pal = self.style.palette.clone();
         let (history, offset) = {
-            let mut emu = self.emu.lock().unwrap();
+            let t = &mut self.tabs[self.active];
+            let mut emu = t.emu.lock().unwrap();
             emu.tick();
-            view::build(&mut emu, &mut self.renderer, &mut self.v, &pal, &mut self.cells);
+            view::build(&mut emu, &mut self.renderer, &mut t.v, &pal, &mut self.cells);
             if self.renderer.atlas_full {
                 // Mas glifos distintos de los que entran: se vacia el atlas y se arma de nuevo.
                 self.renderer.clear_glyphs();
-                view::build(&mut emu, &mut self.renderer, &mut self.v, &pal, &mut self.cells);
+                view::build(&mut emu, &mut self.renderer, &mut t.v, &pal, &mut self.cells);
             }
             (emu.term.grid().history_size(), emu.term.grid().display_offset())
         };
@@ -215,20 +241,9 @@ impl App {
             Some(t) if t > now => 0.12,
             _ => 0.0,
         };
-        let show_bar = offset > 0 || self.scrollbar_until.is_some_and(|t| t > now);
-        let mut scroll = [0.0f32; 4];
-        if show_bar && history > 0 {
-            let h = self.renderer.height as f32;
-            let total = (history + self.rows) as f32;
-            let len = (self.rows as f32 / total * h).max(24.0);
-            let top = (history - offset) as f32 / total * h;
-            let top = top.min(h - len);
-            let w = (4.0 * self.dpi as f32 / 96.0).round();
-            scroll = [self.renderer.width as f32 - w - 2.0, top, top + len, 0.55];
-        }
         let consts = Consts {
             cell: [m.cell_w, m.cell_h],
-            origin: [self.pad, self.pad],
+            origin: [self.grid[0], self.grid[1]],
             grid: [self.cols as u32, self.rows as u32],
             atlas_cols: self.renderer.atlas_cols(),
             bg: pal.bg,
@@ -238,9 +253,31 @@ impl App {
             scroll_color: pal.dim,
             flash,
             _pad: 0,
-            scroll,
+            scroll: [0.0; 4],
         };
-        if let Err(e) = self.renderer.draw(&self.cells, &consts) {
+
+        // Barra de titulo, pestañas y panel.
+        let g = self.geom();
+        let colors = chrome::Colors::new(&pal);
+        let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
+        let tabs: Vec<chrome::Tab> = self.tabs.iter().map(|t| chrome::Tab { label: &t.label, alive: t.exited.is_none() }).collect();
+        self.chrome.build(&mut self.renderer, &colors, g, &tabs, self.active, maximized, &mut self.quads);
+
+        // Barra de desplazamiento, adentro del panel.
+        let show_bar = offset > 0 || self.tab().scrollbar_until.is_some_and(|t| t > now);
+        if show_bar && history > 0 {
+            let top0 = self.grid[1] as f32;
+            let h = (self.rows as u32 * m.cell_h) as f32;
+            let total = (history + self.rows) as f32;
+            let len = (self.rows as f32 / total * h).max(24.0);
+            let top = ((history - offset) as f32 / total * h).min(h - len) + top0;
+            let w = (4.0 * self.dpi as f32 / 96.0).round();
+            let x = g.panel()[2] - (self.dpi as f32 / 96.0).floor().max(1.0) - w - 2.0;
+            let fill = (140 << 24) | pal.dim;
+            self.quads.push(Quad { rect: [x, top, x + w, top + len], fill, radius: w / 2.0, ..Default::default() });
+        }
+
+        if let Err(e) = self.renderer.draw(&self.cells, &consts, &self.quads) {
             // La GPU se reinicio (driver actualizado, escritorio remoto): renderer nuevo.
             if let Ok(r) = Renderer::new(self.hwnd, &scaled(&self.style, self.zoom), self.dpi) {
                 self.renderer = r;
@@ -257,25 +294,42 @@ impl App {
         self.hud.frame_time += t0.elapsed();
     }
 
-    /// Titulo, campana y portapapeles que dejo el parser.
+    /// Titulo, campana y portapapeles que dejo el parser (de la pestaña activa).
     fn after_output(&mut self) {
-        if self.shared.title_dirty.swap(false, Ordering::AcqRel) {
-            let t = self.shared.title.lock().unwrap().clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Etherm".into());
+        let t = &self.tabs[self.active];
+        if t.shared.title_dirty.swap(false, Ordering::AcqRel) {
+            let title = t.shared.title.lock().unwrap().clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Etherm".into());
             unsafe {
-                let _ = SetWindowTextW(self.hwnd, &HSTRING::from(t));
+                let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
             }
         }
-        if self.shared.bell.swap(false, Ordering::AcqRel) {
+        if t.shared.bell.swap(false, Ordering::AcqRel) {
             self.flash_until = Some(Instant::now() + Duration::from_millis(120));
             unsafe {
-                if !self.v.focused {
+                if !self.focused {
                     let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: self.hwnd, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 3, dwTimeout: 0 };
                     let _ = FlashWindowEx(&info);
                 }
                 let _ = SetTimer(Some(self.hwnd), 3, 130, None);
             }
         }
-        if let Some(text) = self.shared.clipboard.lock().unwrap().take() {
+        if let Some(text) = t.shared.clipboard.lock().unwrap().take() {
+            os::copy(self.hwnd, &text);
+        }
+    }
+
+    /// Salida de una pestaña: la activa se dibuja; las de atras solo se atienden.
+    fn on_wake(&mut self, id: usize) {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        self.tabs[i].wake.store(false, Ordering::Release);
+        if i == self.active {
+            self.request_frame();
+            return;
+        }
+        let t = &self.tabs[i];
+        // La campana de una pestaña de atras no destella la ventana.
+        t.shared.bell.store(false, Ordering::Release);
+        if let Some(text) = t.shared.clipboard.lock().unwrap().take() {
             os::copy(self.hwnd, &text);
         }
     }
@@ -293,13 +347,15 @@ impl App {
         self.render();
     }
 
-    /// Columnas y filas que entran en la ventana; si cambian, la grilla y la ConPTY tambien.
+    /// Columnas y filas que entran en el panel; si cambian, las grillas y las ConPTY de todas las
+    /// pestañas tambien.
     fn fit_grid(&mut self) {
         let m = self.metrics();
-        let cols = ((self.renderer.width.saturating_sub(2 * self.pad)) / m.cell_w).max(2) as usize;
-        let rows = ((self.renderer.height.saturating_sub(2 * self.pad)) / m.cell_h).max(1) as usize;
-        {
-            let mut size = self.shared.size.lock().unwrap();
+        self.grid = self.geom().grid();
+        let cols = ((self.grid[2] - self.grid[0]) / m.cell_w).max(2) as usize;
+        let rows = ((self.grid[3] - self.grid[1]) / m.cell_h).max(1) as usize;
+        for t in &self.tabs {
+            let mut size = t.shared.size.lock().unwrap();
             size.num_cols = cols as u16;
             size.num_lines = rows as u16;
             size.cell_width = m.cell_w as u16;
@@ -310,14 +366,15 @@ impl App {
         }
         self.cols = cols;
         self.rows = rows;
-        self.emu.lock().unwrap().term.resize(Size { cols, rows });
-        self.pty.resize(cols as u16, rows as u16);
+        for t in &self.tabs {
+            t.emu.lock().unwrap().term.resize(Size { cols, rows });
+            t.pty.resize(cols as u16, rows as u16);
+        }
     }
 
     fn set_font(&mut self) {
         let s = scaled(&self.style, self.zoom);
         if self.renderer.set_font(&s, self.dpi).is_ok() {
-            self.pad = (s.padding * self.dpi as f32 / 96.0).round() as u32;
             self.fit_grid();
             self.render();
         }
@@ -332,9 +389,12 @@ impl App {
         let font_changed = s.fonts != self.base.fonts || s.size_pt != self.base.size_pt || s.aliased != self.base.aliased || s.padding != self.base.padding;
         self.base = s.clone();
         self.style = s;
-        *self.shared.palette.lock().unwrap() = self.style.palette.clone();
+        for t in &self.tabs {
+            *t.shared.palette.lock().unwrap() = self.style.palette.clone();
+        }
         let p = &self.style.palette;
         os::caption(self.hwnd, p.bg, p.fg, p.light);
+        os::dark_menus(!p.light);
         if font_changed {
             self.set_font();
         } else {
@@ -343,11 +403,12 @@ impl App {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        if self.exited.is_some() {
+        let t = self.tab();
+        if t.exited.is_some() {
             return;
         }
-        self.pty.write(bytes);
-        let mut emu = self.emu.lock().unwrap();
+        t.pty.write(bytes);
+        let mut emu = t.emu.lock().unwrap();
         if emu.term.grid().display_offset() != 0 {
             emu.term.scroll_display(Scroll::Bottom);
         }
@@ -357,7 +418,7 @@ impl App {
     }
 
     fn restart_blink(&mut self) {
-        self.v.cursor_on = true;
+        self.tab_mut().v.cursor_on = true;
         unsafe {
             let _ = SetTimer(Some(self.hwnd), TIMER_BLINK, BLINK_MS, None);
         }
@@ -365,7 +426,7 @@ impl App {
 
     fn copy(&mut self) -> bool {
         let text = {
-            let mut emu = self.emu.lock().unwrap();
+            let mut emu = self.tab().emu.lock().unwrap();
             let t = emu.term.selection_to_string();
             emu.term.selection = None;
             t
@@ -383,17 +444,17 @@ impl App {
     }
 
     fn has_selection(&self) -> bool {
-        self.emu.lock().unwrap().term.selection.as_ref().is_some_and(|s| !s.is_empty())
+        self.tab().emu.lock().unwrap().term.selection.as_ref().is_some_and(|s| !s.is_empty())
     }
 
     fn paste(&mut self) {
         let Some(text) = os::paste(self.hwnd) else { return };
-        if let Some(s) = self.v.search.as_mut() {
+        if let Some(s) = self.tab_mut().v.search.as_mut() {
             s.query.push_str(text.lines().next().unwrap_or(""));
             self.search_update();
             return;
         }
-        let bracketed = self.emu.lock().unwrap().term.mode().contains(TermMode::BRACKETED_PASTE);
+        let bracketed = self.tab().emu.lock().unwrap().term.mode().contains(TermMode::BRACKETED_PASTE);
         self.write(&input::paste(&text, bracketed));
     }
 
@@ -401,34 +462,191 @@ impl App {
         let Ok(exe) = std::env::current_exe() else { return };
         let mut cmd = std::process::Command::new(exe);
         cmd.args(&self.args);
-        if let Some(cwd) = self.emu.lock().unwrap().cwd.clone() {
+        if let Some(cwd) = self.tab().cwd() {
             cmd.arg("--cwd").arg(cwd);
         }
         let _ = cmd.spawn();
     }
 
+    // --- Pestañas ---
+
+    fn view_state(&self, shell: &pty::Shell) -> ViewState {
+        ViewState {
+            focused: self.focused,
+            cursor_on: true,
+            link: None,
+            search: None,
+            highlighter: Some(highlight::Highlighter::new(profile(shell))),
+            hud: None,
+            message: None,
+        }
+    }
+
+    /// Pestaña nueva a la derecha de la activa, con `shell` (la de la linea de comandos si no se
+    /// dice) en la carpeta de la activa.
+    fn new_tab(&mut self, shell: Option<pty::Shell>) {
+        let shell = shell.unwrap_or_else(|| self.shell.clone());
+        let cwd = self.tabs.get(self.active).and_then(|t| t.cwd()).map(PathBuf::from);
+        let v = self.view_state(&shell);
+        self.next_id += 1;
+        match Session::spawn(self.next_id, shell, cwd.as_deref(), self.cols, self.rows, self.style.palette.clone(), v, self.hwnd, WM_WAKE, WM_EXIT) {
+            Ok(t) => {
+                let m = self.metrics();
+                *t.shared.size.lock().unwrap() = alacritty_terminal::event::WindowSize { num_lines: self.rows as u16, num_cols: self.cols as u16, cell_width: m.cell_w as u16, cell_height: m.cell_h as u16 };
+                let at = (self.active + 1).min(self.tabs.len());
+                self.tabs.insert(at, t);
+                self.activate(at);
+            }
+            Err(e) => os::error(&e),
+        }
+    }
+
+    fn activate(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let hud = self.tabs.get(self.active).and_then(|t| t.v.hud.clone());
+        if i != self.active {
+            if let Some(old) = self.tabs.get_mut(self.active) {
+                old.v.link = None;
+                old.v.hud = None;
+                if old.emu.lock().unwrap().term.mode().contains(TermMode::FOCUS_IN_OUT) {
+                    old.pty.write(b"\x1b[O");
+                }
+            }
+        }
+        let changed = i != self.active;
+        self.active = i;
+        self.mouse.down = false;
+        self.mouse.reported = None;
+        let focused = self.focused;
+        let t = self.tab_mut();
+        t.v.focused = focused;
+        t.v.cursor_on = true;
+        t.v.hud = hud;
+        // El titulo de la ventana es el de la pestaña que se ve.
+        t.shared.title_dirty.store(true, Ordering::Release);
+        if changed && focused && t.emu.lock().unwrap().term.mode().contains(TermMode::FOCUS_IN_OUT) {
+            t.pty.write(b"\x1b[I");
+        }
+        if self.hud.on {
+            self.hud.bytes = self.tab().pty.received.load(Ordering::Relaxed);
+        }
+        self.restart_blink();
+        self.render();
+    }
+
+    /// Cierra la pestaña `i` (y su shell); la ultima cierra la ventana.
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let t = self.tabs.remove(i);
+        t.pty.close();
+        if self.tabs.is_empty() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            return;
+        }
+        // Como un navegador: queda la de la derecha (o la nueva ultima).
+        let next = if i < self.active || self.active >= self.tabs.len() { self.active.saturating_sub(1) } else { self.active };
+        self.active = usize::MAX;
+        self.activate(next.min(self.tabs.len() - 1));
+    }
+
+    fn cycle(&mut self, back: bool) {
+        let n = self.tabs.len();
+        self.activate(if back { (self.active + n - 1) % n } else { (self.active + 1) % n });
+    }
+
+    /// Lo que hace un clic en la barra (al soltar, sobre lo mismo que se apreto).
+    fn chrome_action(&mut self, hit: Hit) {
+        let cmd = |c: u32| unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_SYSCOMMAND, WPARAM(c as usize), LPARAM(0));
+        };
+        match hit {
+            Hit::Menu => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_SHOW_MENU, WPARAM(0), LPARAM(0));
+            },
+            Hit::Tab(i) => self.activate(i),
+            Hit::TabClose(i) => self.close_tab(i),
+            Hit::NewTab => self.new_tab(None),
+            Hit::Min => cmd(SC_MINIMIZE),
+            Hit::Max => {
+                if unsafe { IsZoomed(self.hwnd) }.as_bool() {
+                    cmd(SC_RESTORE)
+                } else {
+                    cmd(SC_MAXIMIZE)
+                }
+            }
+            Hit::Close => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+        }
+    }
+
+    /// Lo eligido en el menu del boton de la izquierda.
+    fn menu_command(&mut self, id: usize) {
+        let pick = |name: &str| pty::resolve(&[name.to_string()]);
+        let shell = match id {
+            MENU_NEW_TAB => {
+                self.new_tab(None);
+                return;
+            }
+            MENU_NEW_WINDOW => {
+                self.new_window();
+                return;
+            }
+            MENU_PWSH => pick("pwsh"),
+            MENU_POWERSHELL => pick("powershell"),
+            MENU_BASH => pick("bash"),
+            MENU_WSL => pick("wsl"),
+            MENU_CMD => pick("cmd"),
+            _ => return,
+        };
+        match shell {
+            Ok(s) => self.new_tab(Some(s)),
+            Err(e) => os::error(&e),
+        }
+    }
+
+    /// Hover de la barra: si cambio lo que esta bajo el mouse, se dibuja de nuevo.
+    fn set_hover(&mut self, h: Option<Hit>) {
+        if self.chrome.hover != h {
+            self.chrome.hover = h;
+            self.render();
+        }
+    }
+
+    fn in_bar(&self, y: i32) -> bool {
+        y < self.geom().bar_height() as i32
+    }
+
     // --- Busqueda ---
 
     fn search_open(&mut self) {
-        if self.v.search.is_none() {
-            self.v.search = Some(Search { query: String::new(), regex: None, current: None, found: true });
+        let t = self.tab_mut();
+        if t.v.search.is_none() {
+            t.v.search = Some(Search { query: String::new(), regex: None, current: None, found: true });
         }
         self.render();
     }
 
     fn search_close(&mut self) {
-        self.v.search = None;
+        self.tab_mut().v.search = None;
         self.render();
     }
 
     /// Texto nuevo: se busca desde abajo (lo mas reciente) hacia arriba.
     fn search_update(&mut self) {
-        let Some(s) = self.v.search.as_mut() else { return };
+        let t = self.tab_mut();
+        let Some(s) = t.v.search.as_mut() else { return };
         s.current = None;
         s.regex = if s.query.is_empty() { None } else { RegexSearch::new(&regex::escape(&s.query)).ok() };
         s.found = true;
         if s.regex.is_some() {
-            let emu = self.emu.lock().unwrap();
+            let emu = t.emu.lock().unwrap();
             let origin = Point::new(emu.term.bottommost_line(), emu.term.last_column());
             drop(emu);
             self.search_step(origin, Direction::Left);
@@ -437,12 +655,13 @@ impl App {
     }
 
     fn search_next(&mut self, older: bool) {
-        let Some(s) = self.v.search.as_ref() else { return };
+        let t = self.tab();
+        let Some(s) = t.v.search.as_ref() else { return };
         let Some((a, b)) = s.current else {
             self.search_update();
             return;
         };
-        let emu = self.emu.lock().unwrap();
+        let emu = t.emu.lock().unwrap();
         let origin = if older { a.sub(&emu.term, Boundary::None, 1) } else { b.add(&emu.term, Boundary::None, 1) };
         drop(emu);
         self.search_step(origin, if older { Direction::Left } else { Direction::Right });
@@ -450,9 +669,10 @@ impl App {
     }
 
     fn search_step(&mut self, origin: Point, dir: Direction) {
-        let Some(s) = self.v.search.as_mut() else { return };
+        let t = self.tab_mut();
+        let Some(s) = t.v.search.as_mut() else { return };
         let Some(re) = s.regex.as_mut() else { return };
-        let mut emu = self.emu.lock().unwrap();
+        let mut emu = t.emu.lock().unwrap();
         let side = if dir == Direction::Left { Side::Right } else { Side::Left };
         match emu.term.search_next(re, origin, dir, side, None) {
             Some(m) => {
@@ -466,24 +686,41 @@ impl App {
 
     // --- Teclado ---
 
+    /// Teclas de las pestañas (valen aunque la shell haya terminado o la busqueda este abierta).
+    fn tab_key(&mut self, vk: u16, m: input::Mods) -> bool {
+        if !m.ctrl || m.alt {
+            return false;
+        }
+        match (vk, m.shift) {
+            (0x54, true) => self.new_tab(None),                 // Ctrl Shift T
+            (0x57, true) => self.close_tab(self.active),        // Ctrl Shift W
+            (input::VK_TAB, back) => self.cycle(back),          // Ctrl Tab, Ctrl Shift Tab
+            (0x31..=0x38, false) => self.activate((vk - 0x31) as usize),
+            (0x39, false) => self.activate(self.tabs.len() - 1), // Ctrl 9: la ultima
+            _ => return false,
+        }
+        true
+    }
+
     /// WM_KEYDOWN / WM_SYSKEYDOWN. Si devuelve true, la tecla ya se atendio y no se traduce a
     /// caracter.
     fn on_key(&mut self, vk: u16) -> bool {
         let m = mods();
-        if self.exited.is_some() {
+        if !altgr() && self.tab_key(vk, m) {
+            return true;
+        }
+        if self.tab().exited.is_some() {
             if vk == input::VK_RETURN || vk == input::VK_ESCAPE {
-                unsafe {
-                    let _ = DestroyWindow(self.hwnd);
-                }
+                self.close_tab(self.active);
             }
             return true;
         }
-        if self.v.search.is_some() {
+        if self.tab().v.search.is_some() {
             match vk {
                 input::VK_ESCAPE => self.search_close(),
                 input::VK_RETURN => self.search_next(!m.shift),
                 input::VK_BACK => {
-                    if let Some(s) = self.v.search.as_mut() {
+                    if let Some(s) = self.tab_mut().v.search.as_mut() {
                         s.query.pop();
                     }
                     self.search_update();
@@ -516,9 +753,11 @@ impl App {
                     true
                 }
                 (0x48, true) => {
-                    self.v.highlighter = match self.v.highlighter {
+                    let p = profile(&self.tab().shell);
+                    let t = self.tab_mut();
+                    t.v.highlighter = match t.v.highlighter {
                         Some(_) => None,
-                        None => Some(highlight::Highlighter::new(profile(&self.shell))),
+                        None => Some(highlight::Highlighter::new(p)),
                     };
                     self.render();
                     true
@@ -558,7 +797,7 @@ impl App {
             let page = self.rows as i32 - 1;
             return self.scroll(Scroll::Delta(if vk == input::VK_PRIOR { page } else { -page }));
         }
-        let app_cursor = self.emu.lock().unwrap().term.mode().contains(TermMode::APP_CURSOR);
+        let app_cursor = self.tab().emu.lock().unwrap().term.mode().contains(TermMode::APP_CURSOR);
         if let Some(bytes) = input::key(vk, if altgr() { input::Mods::default() } else { m }, app_cursor) {
             self.write(&bytes);
             return true;
@@ -567,8 +806,9 @@ impl App {
     }
 
     fn scroll(&mut self, s: Scroll) -> bool {
-        self.emu.lock().unwrap().term.scroll_display(s);
-        self.scrollbar_until = Some(Instant::now() + Duration::from_millis(900));
+        let t = self.tab_mut();
+        t.emu.lock().unwrap().term.scroll_display(s);
+        t.scrollbar_until = Some(Instant::now() + Duration::from_millis(900));
         self.render();
         true
     }
@@ -585,10 +825,10 @@ impl App {
             char::from_u32(unit as u32)
         };
         let Some(ch) = ch else { return };
-        if self.exited.is_some() {
+        if self.tab().exited.is_some() {
             return;
         }
-        if let Some(s) = self.v.search.as_mut() {
+        if let Some(s) = self.tab_mut().v.search.as_mut() {
             if !ch.is_control() {
                 s.query.push(ch);
                 self.search_update();
@@ -611,8 +851,8 @@ impl App {
 
     fn cell_at(&self, x: i32, y: i32) -> (usize, usize, Side) {
         let m = self.metrics();
-        let x = (x - self.pad as i32).max(0) as u32;
-        let y = (y - self.pad as i32).max(0) as u32;
+        let x = (x - self.grid[0] as i32).max(0) as u32;
+        let y = (y - self.grid[1] as i32).max(0) as u32;
         let col = ((x / m.cell_w) as usize).min(self.cols - 1);
         let row = ((y / m.cell_h) as usize).min(self.rows - 1);
         let side = if x % m.cell_w < m.cell_w / 2 { Side::Left } else { Side::Right };
@@ -620,16 +860,42 @@ impl App {
     }
 
     fn reporting(&self) -> Option<TermMode> {
-        let mode = *self.emu.lock().unwrap().term.mode();
+        let mode = *self.tab().emu.lock().unwrap().term.mode();
         (mode.intersects(TermMode::MOUSE_MODE) && !mods().shift).then_some(mode)
     }
 
     fn report(&mut self, button: u8, col: usize, row: usize, press: bool, motion: bool, mode: TermMode) {
         let b = input::mouse(button, col, row, press, motion, mods(), mode.contains(TermMode::SGR_MOUSE));
-        self.pty.write(&b);
+        self.tab().pty.write(&b);
+    }
+
+    /// Botones sobre la barra: se actua al soltar sobre lo mismo; la pestaña se elige al apretar
+    /// y el boton del medio la cierra.
+    fn on_bar_button(&mut self, button: u8, down: bool, x: i32, y: i32) {
+        let hit = self.chrome.hit(x, y);
+        match (button, down, hit) {
+            (0, true, Some(Hit::Tab(i))) => {
+                self.chrome.pressed = None;
+                self.activate(i);
+            }
+            (0, true, h) => self.chrome.pressed = h,
+            (0, false, Some(h)) if self.chrome.pressed == Some(h) => {
+                self.chrome.pressed = None;
+                self.chrome_action(h);
+            }
+            (0, false, _) => self.chrome.pressed = None,
+            (1, false, Some(Hit::Tab(i) | Hit::TabClose(i))) => self.close_tab(i),
+            _ => {}
+        }
     }
 
     fn on_button(&mut self, button: u8, down: bool, x: i32, y: i32) {
+        // En la barra, salvo que se este soltando algo que empezo en la terminal.
+        let from_grid = !down && (self.mouse.down || self.mouse.reported.is_some());
+        if self.in_bar(y) && !from_grid {
+            self.on_bar_button(button, down, x, y);
+            return;
+        }
         let (col, row, side) = self.cell_at(x, y);
         if let Some(mode) = self.reporting() {
             if down {
@@ -653,7 +919,7 @@ impl App {
                 }
                 self.mouse.down = true;
                 if mods().ctrl {
-                    if let Some(l) = self.v.link.clone() {
+                    if let Some(l) = self.tab().v.link.clone() {
                         os::open(&l.url);
                         self.mouse.down = false;
                         return;
@@ -665,7 +931,7 @@ impl App {
                 self.mouse.clicks = if same { self.mouse.clicks % 3 + 1 } else { 1 };
                 self.mouse.last_click = Some(now);
                 self.mouse.last_cell = (col, row);
-                let mut emu = self.emu.lock().unwrap();
+                let mut emu = self.tab().emu.lock().unwrap();
                 let point = Point::new(Line(row as i32 - emu.term.grid().display_offset() as i32), Column(col));
                 if mods().shift && self.mouse.clicks == 1 {
                     if let Some(sel) = emu.term.selection.as_mut() {
@@ -689,7 +955,7 @@ impl App {
                 unsafe {
                     let _ = ReleaseCapture();
                 }
-                let mut emu = self.emu.lock().unwrap();
+                let mut emu = self.tab().emu.lock().unwrap();
                 if emu.term.selection.as_ref().is_some_and(|s| s.is_empty()) {
                     emu.term.selection = None;
                 }
@@ -708,6 +974,23 @@ impl App {
 
     fn on_move(&mut self, x: i32, y: i32) {
         self.mouse.pos = (x, y);
+        unsafe {
+            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+            let _ = TrackMouseEvent(&mut tme);
+        }
+        let dragging = self.mouse.down || self.mouse.reported.is_some();
+        if self.in_bar(y) && !dragging {
+            let h = self.chrome.hit(x, y);
+            if self.tab().v.link.is_some() {
+                self.tab_mut().v.link = None;
+                self.chrome.hover = h;
+                self.render();
+            } else {
+                self.set_hover(h);
+            }
+            return;
+        }
+        self.set_hover(None);
         let (col, row, side) = self.cell_at(x, y);
         if let Some(mode) = self.reporting() {
             let motion = mode.contains(TermMode::MOUSE_MOTION) || (mode.contains(TermMode::MOUSE_DRAG) && self.mouse.reported.is_some());
@@ -720,13 +1003,14 @@ impl App {
         }
         if self.mouse.down {
             let m = self.metrics();
+            let emu_ref = self.tab().emu.clone();
             // Arrastrar fuera de la grilla desplaza.
-            if y < self.pad as i32 {
-                self.emu.lock().unwrap().term.scroll_display(Scroll::Delta(1));
-            } else if y >= (self.pad + self.rows as u32 * m.cell_h) as i32 {
-                self.emu.lock().unwrap().term.scroll_display(Scroll::Delta(-1));
+            if y < self.grid[1] as i32 {
+                emu_ref.lock().unwrap().term.scroll_display(Scroll::Delta(1));
+            } else if y >= (self.grid[1] + self.rows as u32 * m.cell_h) as i32 {
+                emu_ref.lock().unwrap().term.scroll_display(Scroll::Delta(-1));
             }
-            let mut emu = self.emu.lock().unwrap();
+            let mut emu = emu_ref.lock().unwrap();
             let point = Point::new(Line(row as i32 - emu.term.grid().display_offset() as i32), Column(col));
             if let Some(sel) = emu.term.selection.as_mut() {
                 sel.update(point, side);
@@ -736,15 +1020,15 @@ impl App {
             return;
         }
         let link = self.link_at(col, row);
-        if link != self.v.link {
-            self.v.link = link;
+        if link != self.tab().v.link {
+            self.tab_mut().v.link = link;
             self.render();
         }
     }
 
     /// Enlace bajo la celda: uno de OSC 8 o una URL escrita en el texto.
     fn link_at(&self, col: usize, row: usize) -> Option<Link> {
-        let emu = self.emu.lock().unwrap();
+        let emu = self.tab().emu.lock().unwrap();
         let line = Line(row as i32 - emu.term.grid().display_offset() as i32);
         let r = &emu.term.grid()[line];
         if let Some(h) = r[Column(col)].hyperlink() {
@@ -787,6 +1071,9 @@ impl App {
             self.set_font();
             return;
         }
+        if self.in_bar(y) {
+            return;
+        }
         self.mouse.wheel += delta;
         let notches = self.mouse.wheel / 40; // 120 = una muesca = 3 lineas
         if notches == 0 {
@@ -800,7 +1087,7 @@ impl App {
             }
             return;
         }
-        let mode = *self.emu.lock().unwrap().term.mode();
+        let mode = *self.tab().emu.lock().unwrap().term.mode();
         if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) && !m.shift {
             let seq: &[u8] = match (notches > 0, mode.contains(TermMode::APP_CURSOR)) {
                 (true, true) => b"\x1bOA",
@@ -809,7 +1096,7 @@ impl App {
                 (false, false) => b"\x1b[B",
             };
             let bytes = seq.repeat(notches.unsigned_abs() as usize);
-            self.pty.write(&bytes);
+            self.tab().pty.write(&bytes);
             return;
         }
         self.scroll(Scroll::Delta(notches));
@@ -820,13 +1107,19 @@ impl App {
     fn on_timer(&mut self, id: usize) {
         match id {
             TIMER_BLINK => {
-                if self.v.focused {
-                    self.v.cursor_on = !self.v.cursor_on;
+                if self.focused {
+                    let t = self.tab_mut();
+                    t.v.cursor_on = !t.v.cursor_on;
                     self.render();
                 }
             }
             TIMER_TICK => {
-                if self.emu.lock().unwrap().tick() {
+                let mut dirty = self.tab().emu.lock().unwrap().tick();
+                // Las pestañas siguen la carpeta de su shell.
+                for t in &mut self.tabs {
+                    dirty |= t.update_label();
+                }
+                if dirty {
                     self.render();
                 }
                 let st = config::stamp();
@@ -837,8 +1130,8 @@ impl App {
                 if self.hud.on {
                     self.update_hud();
                 }
-                if self.scrollbar_until.is_some_and(|t| t <= Instant::now()) {
-                    self.scrollbar_until = None;
+                if self.tab().scrollbar_until.is_some_and(|t| t <= Instant::now()) {
+                    self.tab_mut().scrollbar_until = None;
                     self.render();
                 }
             }
@@ -857,8 +1150,9 @@ impl App {
         self.hud.since = Some(Instant::now());
         self.hud.frames = 0;
         self.hud.frame_time = Duration::ZERO;
-        self.hud.bytes = self.pty.received.load(Ordering::Relaxed);
-        self.v.hud = self.hud.on.then(|| "measuring...".to_string());
+        self.hud.bytes = self.tab().pty.received.load(Ordering::Relaxed);
+        let on = self.hud.on;
+        self.tab_mut().v.hud = on.then(|| "measuring...".to_string());
     }
 
     fn update_hud(&mut self) {
@@ -867,8 +1161,8 @@ impl App {
         if secs < 1.0 {
             return;
         }
-        let bytes = self.pty.received.load(Ordering::Relaxed);
-        let mbps = (bytes - self.hud.bytes) as f64 / secs / 1_000_000.0;
+        let bytes = self.tab().pty.received.load(Ordering::Relaxed);
+        let mbps = bytes.saturating_sub(self.hud.bytes) as f64 / secs / 1_000_000.0;
         let frames = self.hud.frames.max(1);
         let ms = self.hud.frame_time.as_secs_f64() * 1000.0 / frames as f64;
         let m = self.metrics();
@@ -883,7 +1177,8 @@ impl App {
             m.cell_w,
             m.cell_h
         );
-        self.v.hud = Some(self.hud.text.clone());
+        let text = self.hud.text.clone();
+        self.tab_mut().v.hud = Some(text);
         self.hud.frames = 0;
         self.hud.frame_time = Duration::ZERO;
         self.hud.bytes = bytes;
@@ -891,23 +1186,27 @@ impl App {
         self.render();
     }
 
-    fn on_exit(&mut self, code: u32) {
+    /// Termino la shell de una pestaña: con codigo 0 se cierra la pestaña; con otro queda el
+    /// aviso hasta Enter o Esc.
+    fn on_exit(&mut self, id: usize, code: u32) {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         if code == 0 {
-            unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            }
+            self.close_tab(i);
             return;
         }
-        self.exited = Some(code);
-        self.v.message = Some(format!("{} exited with code {}. Enter or Esc closes the window.", self.shell.name, code as i32));
+        let t = &mut self.tabs[i];
+        t.exited = Some(code);
+        t.v.message = Some(format!("{} exited with code {}. Enter or Esc closes the tab.", t.shell.name, code as i32));
         self.render();
     }
 
     fn on_focus(&mut self, focused: bool) {
-        self.v.focused = focused;
-        self.v.cursor_on = true;
-        if self.emu.lock().unwrap().term.mode().contains(TermMode::FOCUS_IN_OUT) {
-            self.pty.write(if focused { b"\x1b[I" } else { b"\x1b[O" });
+        self.focused = focused;
+        let t = self.tab_mut();
+        t.v.focused = focused;
+        t.v.cursor_on = true;
+        if t.emu.lock().unwrap().term.mode().contains(TermMode::FOCUS_IN_OUT) {
+            t.pty.write(if focused { b"\x1b[I" } else { b"\x1b[O" });
         }
         if focused {
             self.restart_blink();
@@ -925,6 +1224,42 @@ impl App {
     }
 }
 
+const MENU_NEW_TAB: usize = 1;
+const MENU_PWSH: usize = 2;
+const MENU_POWERSHELL: usize = 3;
+const MENU_BASH: usize = 4;
+const MENU_WSL: usize = 5;
+const MENU_CMD: usize = 6;
+const MENU_NEW_WINDOW: usize = 7;
+
+/// El menu del boton de la izquierda, debajo del boton. Devuelve lo elegido (0: nada).
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32) -> usize {
+    let Ok(menu) = CreatePopupMenu() else { return 0 };
+    let items: [(usize, &str); 9] = [
+        (MENU_NEW_TAB, "New tab\tCtrl+Shift+T"),
+        (0, ""),
+        (MENU_PWSH, "PowerShell"),
+        (MENU_POWERSHELL, "Windows PowerShell"),
+        (MENU_BASH, "Git Bash"),
+        (MENU_WSL, "WSL"),
+        (MENU_CMD, "Command Prompt"),
+        (0, ""),
+        (MENU_NEW_WINDOW, "New window\tCtrl+Shift+N"),
+    ];
+    for (id, text) in items {
+        if id == 0 {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        } else {
+            let _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(text));
+        }
+    }
+    let mut p = POINT { x, y };
+    let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p);
+    let r = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None);
+    let _ = DestroyMenu(menu);
+    r.0 as usize
+}
+
 fn profile(shell: &pty::Shell) -> highlight::Profile {
     match shell.name.as_str() {
         "bash" | "wsl" => highlight::Profile::Linux,
@@ -936,19 +1271,122 @@ fn lparam_xy(l: LPARAM) -> (i32, i32) {
     ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32)
 }
 
+/// Grosor del borde de Windows (el que queda afuera de la pantalla al maximizar).
+unsafe fn frame_size(dpi: u32) -> (i32, i32) {
+    let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    (GetSystemMetricsForDpi(SM_CXFRAME, dpi) + pad, GetSystemMetricsForDpi(SM_CYFRAME, dpi) + pad)
+}
+
+/// Que hay en un punto de la ventana (coordenadas de pantalla), para Windows: bordes para
+/// cambiar el tamaño, la barra para moverla (doble clic maximiza) y el boton de maximizar
+/// (Windows 11 muestra ahi las distribuciones de snap).
+unsafe fn hit_test(hwnd: HWND, sx: i32, sy: i32) -> u32 {
+    let mut p = POINT { x: sx, y: sy };
+    let _ = ScreenToClient(hwnd, &mut p);
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let s = dpi as f32 / 96.0;
+    if !IsZoomed(hwnd).as_bool() {
+        let (fx, fy) = frame_size(dpi);
+        let top = (4.0 * s).round() as i32;
+        let (l, r, t, b) = (p.x < fx, p.x >= rc.right - fx, p.y < top, p.y >= rc.bottom - fy);
+        // Las esquinas, un poco mas generosas.
+        let (lc, rc2) = (p.x < fx * 2, p.x >= rc.right - fx * 2);
+        let (tc, bc) = (p.y < fy, p.y >= rc.bottom - fy * 2);
+        match () {
+            _ if (t && lc) || (l && tc) => return HTTOPLEFT,
+            _ if (t && rc2) || (r && tc) => return HTTOPRIGHT,
+            _ if (b && lc) || (l && bc) => return HTBOTTOMLEFT,
+            _ if (b && rc2) || (r && bc) => return HTBOTTOMRIGHT,
+            _ if l => return HTLEFT,
+            _ if r => return HTRIGHT,
+            _ if t => return HTTOP,
+            _ if b => return HTBOTTOM,
+            _ => {}
+        }
+    }
+    let bar = Geom { s, w: rc.right as u32, h: rc.bottom as u32 }.bar_height() as i32;
+    if p.y >= bar {
+        return HTCLIENT;
+    }
+    match with_app(|a| a.chrome.hit(p.x, p.y)) {
+        Some(Some(Hit::Max)) => HTMAXBUTTON,
+        Some(Some(_)) => HTCLIENT,
+        _ => HTCAPTION,
+    }
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let handled = match msg {
-        WM_WAKE => with_app(|a| {
-            a.wake.store(false, Ordering::Release);
-            a.request_frame();
-        }),
+        WM_WAKE => with_app(|a| a.on_wake(wp.0)),
         WM_ENTERSIZEMOVE => with_app(|a| a.in_modal = true),
         WM_EXITSIZEMOVE => with_app(|a| {
             a.in_modal = false;
             a.interval = refresh_interval();
         }),
-        WM_EXIT => with_app(|a| a.on_exit(wp.0 as u32)),
+        WM_EXIT => with_app(|a| a.on_exit(lp.0 as usize, wp.0 as u32)),
         WM_RESIZE_LATER => with_app(|a| a.on_size()),
+        WM_SHOW_MENU => {
+            // Debajo del boton, alineado con su borde izquierdo.
+            let at = with_app(|a| {
+                let s = a.dpi as f32 / 96.0;
+                ((6.0 * s).round() as i32, a.geom().bar_height() as i32)
+            });
+            if let Some((x, y)) = at {
+                let id = unsafe { show_menu(hwnd, x, y) };
+                with_app(|a| {
+                    a.chrome.hover = None;
+                    a.menu_command(id);
+                    a.render();
+                });
+            }
+            Some(())
+        }
+        // Sin marco: el area de cliente es toda la ventana. Maximizada, Windows la agranda el
+        // grosor del borde de cada lado (queda fuera de la pantalla): se descuenta.
+        WM_NCCALCSIZE => {
+            if wp.0 != 0 && unsafe { IsZoomed(hwnd) }.as_bool() {
+                let params = unsafe { &mut *(lp.0 as *mut NCCALCSIZE_PARAMS) };
+                let (fx, fy) = unsafe { frame_size(GetDpiForWindow(hwnd).max(96)) };
+                let r = &mut params.rgrc[0];
+                r.left += fx;
+                r.right -= fx;
+                r.top += fy;
+                r.bottom -= fy;
+            }
+            return LRESULT(0);
+        }
+        WM_NCHITTEST => {
+            let (x, y) = lparam_xy(lp);
+            return LRESULT(unsafe { hit_test(hwnd, x, y) } as isize);
+        }
+        // Que Windows no pinte su barra vieja al activar o desactivar la ventana.
+        WM_NCACTIVATE => return unsafe { DefWindowProcW(hwnd, msg, wp, LPARAM(-1)) },
+        // El boton de maximizar es de Windows (por las distribuciones de snap), pero lo dibuja
+        // Etherm: se atienden sus mensajes aca para que Windows no pinte el suyo.
+        WM_NCMOUSEMOVE => {
+            let on_max = wp.0 as u32 == HTMAXBUTTON;
+            with_app(|a| a.set_hover(on_max.then_some(Hit::Max)));
+            unsafe {
+                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: hwnd, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            if on_max {
+                return LRESULT(0);
+            }
+            None
+        }
+        WM_NCMOUSELEAVE | WM_MOUSELEAVE_ => with_app(|a| {
+            a.chrome.pressed = None;
+            a.set_hover(None);
+        }),
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wp.0 as u32 == HTMAXBUTTON => with_app(|a| a.chrome.pressed = Some(Hit::Max)),
+        WM_NCLBUTTONUP if wp.0 as u32 == HTMAXBUTTON => with_app(|a| {
+            if a.chrome.pressed.take() == Some(Hit::Max) {
+                a.chrome_action(Hit::Max);
+            }
+        }),
         WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => Some(()),
         WM_SIZE => {
             if with_app(|a| a.on_size()).is_none() {
@@ -997,9 +1435,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             with_app(|a| a.on_wheel(delta, p.x, p.y))
         }
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
-            let hand = with_app(|a| a.v.link.is_some()).unwrap_or(false);
+            let mut p = POINT::default();
             unsafe {
-                if let Ok(c) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_IBEAM }) {
+                let _ = GetCursorPos(&mut p);
+                let _ = ScreenToClient(hwnd, &mut p);
+            }
+            // En la barra, la flecha; en la terminal, la I (o la mano sobre un enlace).
+            let cursor = with_app(|a| if a.in_bar(p.y) { IDC_ARROW } else if a.tab().v.link.is_some() { IDC_HAND } else { IDC_IBEAM }).unwrap_or(IDC_IBEAM);
+            unsafe {
+                if let Ok(c) = LoadCursorW(None, cursor) {
                     SetCursor(Some(c));
                 }
             }
@@ -1013,11 +1457,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_GETMINMAXINFO => {
             let info = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
-            info.ptMinTrackSize = POINT { x: 240, y: 140 };
+            info.ptMinTrackSize = POINT { x: 360, y: 180 };
             Some(())
         }
         WM_CLOSE => {
-            with_app(|a| a.pty.close());
+            with_app(|a| {
+                for t in &a.tabs {
+                    t.pty.close();
+                }
+            });
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -1080,61 +1528,35 @@ fn run() -> Result<(), String> {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let renderer = Renderer::new(hwnd, &style, dpi).map_err(|e| format!("Could not start Direct3D: {e}"))?;
     let m = renderer.metrics();
-    let pad = (style.padding * dpi as f32 / 96.0).round() as u32;
     let (cols, rows) = (style.cols as usize, style.rows as usize);
 
-    // Ventana del tamano de la grilla inicial (como initialCols / initialRows de Windows Terminal).
+    // Ventana del tamano de la grilla inicial (como initialCols / initialRows de Windows
+    // Terminal), con la barra y el panel alrededor. Sin marco: el tamaño de la ventana es el del
+    // area de cliente.
     unsafe {
-        let mut rc = RECT { left: 0, top: 0, right: (cols as u32 * m.cell_w + 2 * pad) as i32, bottom: (rows as u32 * m.cell_h + 2 * pad) as i32 };
-        let _ = AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi);
-        let _ = SetWindowPos(hwnd, None, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let (w, h) = Geom { s: dpi as f32 / 96.0, w: 0, h: 0 }.window_for(cols as u32, rows as u32, m.cell_w, m.cell_h);
+        let _ = SetWindowPos(hwnd, None, 0, 0, w as i32, h as i32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        // La sombra de Windows alrededor de la ventana sin marco.
+        let margins = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         os::caption(hwnd, style.palette.bg, style.palette.fg, style.palette.light);
+        os::dark_menus(!style.palette.light);
     }
 
-    let shared = Arc::new(Shared::new(style.palette.clone()));
-    let (tx, rx) = std::sync::mpsc::channel();
-    let emu = Arc::new(Mutex::new(Emu::new(cols, rows, Listener { tx: tx.clone(), shared: shared.clone() })));
-    // El splash entra en la grilla antes que la shell: ConPTY hereda el cursor (debajo del grabado).
-    if let Some(bytes) = splash.wait() {
-        emu.lock().unwrap().feed(&bytes);
-    }
-    let wake = Arc::new(AtomicBool::new(false));
-    let h = hwnd.0 as isize;
-    let (w1, h1, h2) = (wake.clone(), h, h);
-    let pty = pty::spawn(
-        &shell,
-        cwd.as_deref(),
-        cols as u16,
-        rows as u16,
-        emu.clone(),
-        tx,
-        rx,
-        pty::Wake {
-            output: Box::new(move || {
-                if !w1.swap(true, Ordering::AcqRel) {
-                    unsafe {
-                        let _ = PostMessageW(Some(hwnd_of(h1)), WM_WAKE, WPARAM(0), LPARAM(0));
-                    }
-                }
-            }),
-            exit: Box::new(move |code| unsafe {
-                let _ = PostMessageW(Some(hwnd_of(h2)), WM_EXIT, WPARAM(code as usize), LPARAM(0));
-            }),
-        },
-    )?;
+    let v = ViewState {
+        focused: true,
+        cursor_on: true,
+        link: None,
+        search: None,
+        highlighter: Some(highlight::Highlighter::new(profile(&shell))),
+        hud: None,
+        message: None,
+    };
+    let first = Session::spawn(0, shell.clone(), cwd.as_deref(), cols, rows, style.palette.clone(), v, hwnd, WM_WAKE, WM_EXIT)?;
 
     let app = App {
         hwnd,
         args,
-        v: ViewState {
-            focused: true,
-            cursor_on: true,
-            link: None,
-            search: None,
-            highlighter: Some(highlight::Highlighter::new(profile(&shell))),
-            hud: None,
-            message: None,
-        },
         shell,
         base: style.clone(),
         stamp: config::stamp(),
@@ -1142,19 +1564,19 @@ fn run() -> Result<(), String> {
         zoom: 0,
         dpi,
         renderer,
-        emu,
-        shared,
-        pty,
-        wake,
+        tabs: vec![first],
+        active: 0,
+        next_id: 0,
         cols,
         rows,
-        pad,
+        grid: [0; 4],
         cells: Vec::new(),
+        chrome: Chrome::default(),
+        quads: Vec::new(),
+        focused: true,
         mouse: Mouse::default(),
         hud: Hud::default(),
-        exited: None,
         flash_until: None,
-        scrollbar_until: None,
         high_surrogate: None,
         frame_timer: unsafe { CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map_err(|e| e.to_string())?,
         frame_pending: false,
@@ -1176,7 +1598,8 @@ fn run() -> Result<(), String> {
         }
         let fg = GetForegroundWindow() == hwnd;
         with_app(|a| {
-            a.v.focused = fg;
+            a.focused = fg;
+            a.tab_mut().v.focused = fg;
             if hud {
                 a.toggle_hud();
             }
@@ -1232,6 +1655,8 @@ unsafe fn create_window(style: &Style) -> Result<HWND, String> {
     };
     RegisterClassExW(&class);
     let _ = style;
+    // WS_OVERLAPPEDWINDOW aunque no se vea el marco: con el Windows anima, ajusta (snap) y
+    // maximiza como a cualquier ventana. El marco lo saca WM_NCCALCSIZE.
     CreateWindowExW(WINDOW_EX_STYLE(0), w!("EthermWindow"), w!("Etherm"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, None, None, Some(hinst), None)
         .map_err(|e| format!("Could not create the window: {e}"))
 }

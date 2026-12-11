@@ -75,6 +75,26 @@ pub fn caption(hwnd: HWND, bg: u32, fg: u32, light: bool) {
     }
 }
 
+/// Menus nativos oscuros (el del boton de la izquierda), como los del Explorador en modo oscuro.
+/// Es `SetPreferredAppMode` de uxtheme.dll, sin nombre exportado (ordinal 135): si no esta, los
+/// menus quedan claros y nada mas.
+pub fn dark_menus(dark: bool) {
+    use windows::core::PCSTR;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    unsafe {
+        let Ok(ux) = LoadLibraryW(&HSTRING::from("uxtheme.dll")) else { return };
+        if let Some(f) = GetProcAddress(ux, PCSTR(135 as *const u8)) {
+            let set: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            // 1: AllowDark (sigue al modo de Windows), 3: ForceLight, 2: ForceDark.
+            set(if dark { 2 } else { 3 });
+        }
+        if let Some(f) = GetProcAddress(ux, PCSTR(136 as *const u8)) {
+            let flush: extern "system" fn() = std::mem::transmute(f);
+            flush();
+        }
+    }
+}
+
 pub fn error(msg: &str) {
     unsafe {
         MessageBoxW(None, &HSTRING::from(msg), &HSTRING::from("Etherm"), MB_OK | MB_ICONERROR);

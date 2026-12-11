@@ -15,6 +15,7 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 
 use crate::emu::Emu;
 
+#[derive(Clone)]
 pub struct Shell {
     pub program: PathBuf,
     pub args: Vec<String>,
