@@ -369,12 +369,12 @@ pub struct PromptDoc {
     pub json: J,
 }
 
-#[allow(dead_code)]
 impl PromptDoc {
     pub fn open(path: &Path) -> Result<PromptDoc, String> {
         Ok(PromptDoc { path: path.to_path_buf(), json: read_json(path)? })
     }
 
+    #[cfg(test)]
     pub fn from_text(path: &Path, text: &str) -> Result<PromptDoc, String> {
         let json = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
         Ok(PromptDoc { path: path.to_path_buf(), json })
@@ -521,15 +521,34 @@ pub fn render(json: &J, paths: &Paths, cwd: &Path, width: u16, limit: Duration) 
     r
 }
 
-/// `render` en otro hilo (2 s como maximo cada uno), para la pagina Prompt: quien la llama espera
-/// ~150 ms sin cambios antes de pedirla y se queda con la ultima.
-#[allow(dead_code)]
-pub fn preview(json: J, paths: Paths, cwd: PathBuf, width: u16) -> Receiver<Result<Rendered, String>> {
+/// `render` en otro hilo (2 s como maximo cada uno), para la muestra de settings: quien la llama
+/// espera ~150 ms sin cambios antes de pedirla y se queda con la ultima. `done` corre en ese hilo
+/// cuando el resultado ya esta en el canal (settings despierta a la ventana).
+pub fn preview(json: J, paths: Paths, cwd: PathBuf, width: u16, done: impl FnOnce() + Send + 'static) -> Receiver<Result<Rendered, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(render(&json, &paths, &cwd, width, Duration::from_secs(2)));
+    let _ = std::thread::Builder::new().name("prompt-preview".into()).spawn(move || {
+        if tx.send(render(&json, &paths, &cwd, width, Duration::from_secs(2))).is_ok() {
+            done();
+        }
     });
     rx
+}
+
+/// Los colores de la paleta que usa `json` (`p:nombre` -> rgb): la de `palettes.list` que elige
+/// `palette` (ATHANOR_PALETTE) encima de `palette`. Solo los `#rrggbb`.
+pub fn palette_colors(json: &J, palette: &str) -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = Vec::new();
+    let chosen = json.get("palettes").and_then(|p| p.get("list")).and_then(|l| l.get(palette));
+    for src in [json.get("palette"), chosen].into_iter().flatten() {
+        for (k, v) in src.as_object().into_iter().flatten() {
+            let Some(c) = v.as_str().filter(|v| v.starts_with('#')).and_then(crate::config::schemes::hex) else { continue };
+            match out.iter_mut().find(|(n, _)| n == k) {
+                Some(e) => e.1 = c,
+                None => out.push((k.clone(), c)),
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

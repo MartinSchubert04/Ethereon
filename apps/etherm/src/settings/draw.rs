@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use super::rows::{Btn, Row, RowKind, Target};
+use super::rows::{Btn, Row, RowKind, SegField, Target};
 use super::textfield::TextField;
 use super::{Drawer, Edits, Foot, Hit, Popup, Recording, Zone, FOOT, REFS};
 use crate::chrome::{Colors, Geom};
@@ -346,7 +346,7 @@ fn heights(d: &Drawer, r: &mut Renderer, s: f32, text_w: f32) -> Vec<f32> {
                 _ => ROW,
             };
             let open = i == d.sel && d.zone == Zone::Rows && !matches!(row.kind, RowKind::Note | RowKind::Header(_));
-            if open && !row.help.is_empty() && !matches!(row.kind, RowKind::Item { .. }) {
+            if open && !row.help.is_empty() && !matches!(row.kind, RowKind::Item { .. } | RowKind::Seg { .. }) {
                 h += wrap(&row.help, n.saturating_sub(row.depth as usize * 2)).len() as f32 * LINE;
             }
             if open && !key_line(row).is_empty() {
@@ -773,13 +773,127 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
             }
             RowKind::Button(b) => {
                 let icon = match b {
-                    Btn::ImportScheme | Btn::ImportWt => Icon::File,
-                    Btn::AddProfile | Btn::AddSend => Icon::Plus,
+                    Btn::ImportScheme | Btn::ImportWt | Btn::Profile => Icon::File,
+                    Btn::AddProfile | Btn::AddSend | Btn::AddSegment(_) => Icon::Plus,
                 };
                 p.icon(r, icon, 13.0, lx + 6.0, cy, OPAQUE | th.c.text3);
-                p.text(r, &row.label, FS, &Face::Regular, lx + 18.0, cy, OPAQUE | if sel || hov { th.c.text } else { th.c.text2 });
+                let tw = p.text_max(r, &row.label, FS, &Face::Regular, lx + 18.0, cy, rx - lx - 130.0, OPAQUE | if sel || hov { th.c.text } else { th.c.text2 });
+                // El del perfil dice en que estado esta, a la derecha.
+                if let (Btn::Profile, Some(Ok(st))) = (b, &d.shell.hook) {
+                    let (_, state) = super::rows::hook_label(*st);
+                    let connected = *st == crate::shell::hook::Status::Connected;
+                    let sw = measure(r, state, FS_SM, &Face::Regular, s);
+                    if lx + 18.0 + tw + 16.0 < rx - sw - 14.0 {
+                        p.rect(rx - sw - 14.0, cy - 3.0, 6.0, 6.0, OPAQUE | if connected { th.c.accent } else { th.c.text3 }, 3.0);
+                        p.text_right(r, state, FS_SM, &Face::Regular, rx, cy, OPAQUE | if connected { th.c.text2 } else { th.c.text3 });
+                    }
+                }
+                // Enfocado: su ayuda abajo (como las opciones).
+                if sel && !row.help.is_empty() {
+                    let cw = char_w(r, FS_SM, s);
+                    let n = ((rx - lx) / cw).floor() as usize;
+                    let mut ly = y + ROW + LINE / 2.0 - 4.0;
+                    for l in wrap(&row.help, n) {
+                        p.text(r, &l, FS_SM, &Face::Regular, lx, ly, OPAQUE | th.c.text2);
+                        ly += LINE;
+                    }
+                }
                 y += h;
                 continue;
+            }
+            RowKind::Seg { block, index } => {
+                let open = d.open.contains(&row.id());
+                p.icon(r, if open { Icon::ChevronDown } else { Icon::ChevronRight }, 13.0, lx + 6.0, cy, OPAQUE | th.c.text3);
+                // Una muestra de su color (el de la letra, o el fondo si lo tiene).
+                let seg = d.shell.segment(*block, *index);
+                let mut tx = lx + 18.0;
+                if let Some(c) = seg.and_then(|g| d.shell.color(&g.background).or_else(|| d.shell.color(&g.foreground))) {
+                    p.framed(tx, cy - 5.0, 10.0, 10.0, OPAQUE | c, OPAQUE | th.c.line_strong, 2.0);
+                    tx += 16.0;
+                }
+                let hidden = row.help.starts_with("hidden");
+                let tw = p.text_max(r, &row.label, FS, &Face::Regular, tx, cy, (rx - tx) * 0.4, if hidden { OPAQUE | th.c.text3 } else { label_color });
+                if sel || hov {
+                    let on = d.hover == Some(Hit::Remove(i));
+                    let rr = p.rect(rx - 22.0, cy - 11.0, 22.0, 22.0, if on { th.c.hover } else { 0 }, RADIUS_SM);
+                    if let Some(v) = vis(rr, p.clip) {
+                        hits.push((Hit::Remove(i), v));
+                    }
+                    p.icon(r, Icon::X, 12.0, rx - 11.0, cy, OPAQUE | if on { th.err } else { th.c.text3 });
+                    cl = rx - 26.0;
+                }
+                let sx = tx + tw + 10.0;
+                if cl - sx > 30.0 {
+                    p.text_max(r, &row.help, FS_SM, &Face::Regular, sx, cy, cl - sx - 6.0, OPAQUE | th.c.text3);
+                }
+                y += h;
+                continue;
+            }
+            RowKind::SegField { block, index, field: sf } => {
+                let field_kind = sf;
+                let seg = d.shell.segment(*block, *index);
+                let editing = d.edit.as_ref().filter(|(k, _, _)| *k == i).map(|(_, f, _)| f);
+                let bad = d.note.as_ref().is_some_and(|(id, _)| *id == row.id());
+                match field_kind {
+                    SegField::Style | SegField::Order => {
+                        let right = seg.is_some_and(|g| g.right);
+                        let items: Vec<&str> = match field_kind {
+                            SegField::Style => super::rows::SEG_STYLES.iter().map(|(_, l)| *l).collect(),
+                            _ => vec!["Up", "Down", if right { "To the left" } else { "To the right" }],
+                        };
+                        let cur = match field_kind {
+                            SegField::Style => seg.and_then(|g| super::rows::SEG_STYLES.iter().position(|(v, _)| *v == g.style)).or(Some(0)),
+                            _ => sel.then_some(d.chip.min(2)),
+                        };
+                        let ws: Vec<f32> = items.iter().map(|l| measure(r, l, FS_SM, &Face::Regular, s) + 14.0).collect();
+                        let total: f32 = ws.iter().sum::<f32>() + 4.0;
+                        let mut x = rx - total;
+                        cl = x;
+                        p.framed(x, cy - 12.0, total, 24.0, OPAQUE | th.c.bar, OPAQUE | if sel { th.c.line_strong } else { th.c.line }, RADIUS_SM);
+                        x += 2.0;
+                        for (k, l) in items.iter().enumerate() {
+                            let on = cur == Some(k);
+                            let hv = d.hover == Some(Hit::Seg(i, k));
+                            let rr = p.rect(x, cy - 10.0, ws[k], 20.0, if on { OPAQUE | th.c.panel2 } else if hv { th.c.hover } else { 0 }, 3.0);
+                            if on {
+                                p.framed(x, cy - 10.0, ws[k], 20.0, 0, OPAQUE | if *field_kind == SegField::Order { th.c.accent } else { th.c.line_strong }, 3.0);
+                            }
+                            if let Some(v) = vis(rr, p.clip) {
+                                hits.push((Hit::Seg(i, k), v));
+                            }
+                            p.text(r, l, FS_SM, &Face::Regular, x + 7.0, cy, OPAQUE | if on || hv { th.c.text } else { th.c.text3 });
+                            x += ws[k];
+                        }
+                    }
+                    _ => {
+                        let value = seg.map(|g| match field_kind {
+                            SegField::Template => g.template.clone(),
+                            SegField::Foreground => g.foreground.clone(),
+                            _ => g.background.clone(),
+                        }).unwrap_or_default();
+                        let ww = (rx - lx - 110.0).clamp(150.0, 240.0);
+                        let x = rx - ww;
+                        cl = x;
+                        let color = if *field_kind == SegField::Template { None } else { d.shell.color(&value) };
+                        let rr = if editing.is_some() || color.is_none() {
+                            let ph = match field_kind {
+                                SegField::Template => "the segment's own",
+                                SegField::Foreground => "the theme's",
+                                _ => "none",
+                            };
+                            field(&mut p, r, &th, x, cy - 12.0, ww, 24.0, editing, &value, ph, editing.is_some(), bad)
+                        } else {
+                            // Un color conocido: su muestra y el nombre, como las filas de color.
+                            let rr = p.framed(x, cy - 12.0, ww, 24.0, OPAQUE | th.c.bar, OPAQUE | if sel { th.c.line_strong } else { th.c.line }, RADIUS_SM);
+                            p.framed(x + 6.0, cy - 7.0, 14.0, 14.0, OPAQUE | color.unwrap(), OPAQUE | th.c.line_strong, 3.0);
+                            p.text_max(r, &value, FS, &Face::Regular, x + 26.0, cy, ww - 32.0, OPAQUE | th.c.text);
+                            rr
+                        };
+                        if let Some(v) = vis(rr, p.clip) {
+                            hits.push((Hit::Ctl(i), v));
+                        }
+                    }
+                }
             }
             RowKind::Binding(a) => {
                 let chords = keymap.chords_of(a);
@@ -929,7 +1043,7 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
     d.hits = hits;
     // Lo que esta abierto encima de todo.
     if let Some(pop) = &d.popup {
-        let anchor = d.hits.iter().find(|(h, _)| *h == Hit::Ctl(pop_row(pop))).map(|(_, r)| [r[0] / s, r[1] / s, r[2] / s, r[3] / s]);
+        let anchor = d.hits.iter().find(|(h, _)| *h == Hit::Ctl(pop_row(pop))).or_else(|| d.hits.iter().find(|(h, _)| *h == Hit::Row(pop_row(pop)))).map(|(_, r)| [r[0] / s, r[1] / s, r[2] / s, r[3] / s]);
         let anchor = anchor.unwrap_or([x0 + w - PAD - 260.0, body_top, x0 + w - PAD, body_top + 24.0]);
         draw_popup(d, &mut p, r, &th, cx, anchor, win_h);
     }

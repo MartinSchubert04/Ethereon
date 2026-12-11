@@ -36,7 +36,6 @@ fn documents() -> Option<PathBuf> {
 }
 
 /// En que estado esta el perfil (para la pagina de settings: "Connected" / "Connect to my profile").
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     /// No hay bloque (o no hay perfil).
@@ -96,7 +95,6 @@ impl Profile {
         Some((start, end))
     }
 
-    #[allow(dead_code)]
     pub fn status(&self) -> Status {
         match self.find() {
             None => Status::Disconnected,

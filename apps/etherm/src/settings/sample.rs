@@ -5,9 +5,10 @@
 //! estilos de texto y de subrayado, lineas de caja e iconos de Nerd Font.
 //!
 //! Es una emulacion propia (`Emu` sin shell), del tamaño de la grilla, que se alimenta con estos
-//! bytes; se dibuja con la paleta y el resaltado de ahora, asi sigue los cambios en vivo. El paquete
-//! D puede cambiar el prompt y la linea de PSReadLine por los de la config (`shell::sample_lines`):
-//! es la funcion `prompt_lines` de aca.
+//! bytes; se dibuja con la paleta y el resaltado de ahora, asi sigue los cambios en vivo. El prompt
+//! es el que dibuja oh-my-posh con la config de ahora cuando ya llego (`App::prompt_preview`); antes,
+//! uno parecido al de athanor. En las paginas Prompt y PSReadLine la muestra es otra, la de la shell
+//! (`shell::sample::lines`).
 
 use std::fmt::Write;
 
@@ -17,10 +18,16 @@ fn rgb(r: u8, g: u8, b: u8) -> String {
     format!("{E}[38;2;{r};{g};{b}m")
 }
 
-/// El prompt de athanor (oh-my-posh) y una linea de comandos con los colores de PSReadLine y una
-/// prediccion, como `oh-my-posh print primary` (sin depender de que este instalado).
-fn prompt_lines(cmd: &str) -> String {
+/// El prompt y una linea de comandos: `prompt` es el de oh-my-posh (`print primary`, sin las marcas
+/// OSC); sin el, uno como el de athanor.
+fn prompt_lines(cmd: &str, prompt: Option<&[u8]>) -> String {
     let mut s = String::new();
+    if let Some(p) = prompt.filter(|p| !p.is_empty()) {
+        // oh-my-posh termina el prompt sin salto de linea; uno con "newline" empieza con uno.
+        let p = String::from_utf8_lossy(p).replace("\r\n", "\n").replace('\n', "\r\n");
+        let _ = write!(s, "{}\x1b[0m{cmd}", p.trim_start_matches("\r\n"));
+        return s;
+    }
     let (amber, dim, text) = (rgb(0xFB, 0xB8, 0x29), rgb(0x91, 0x81, 0x75), rgb(0xFC, 0xE8, 0xC3));
     let _ = write!(s, "{amber}@ {text}martin{dim} in {amber}~\\Desktop\\etherm{dim} on {E}[38;2;81;159;80m\u{e0a0} main{dim} \u{f00c} 0.4s{E}[0m\r\n");
     let _ = write!(s, "{amber}\u{276f}{E}[0m {cmd}");
@@ -47,11 +54,11 @@ fn psreadline_line() -> String {
     ) + &format!("{E}[38;5;242m  # big logs{E}[0m")
 }
 
-/// Los bytes de la muestra para una grilla de `cols` columnas.
-pub fn bytes(cols: usize) -> Vec<u8> {
+/// Los bytes de la muestra para una grilla de `cols` columnas, con el prompt de oh-my-posh si ya esta.
+pub fn bytes(cols: usize, prompt: Option<&[u8]>) -> Vec<u8> {
     let mut s = String::new();
     s += &format!("{E}[0m{E}[H");
-    s += &prompt_lines("ls -la ~\\Desktop\\etherm");
+    s += &prompt_lines("ls -la ~\\Desktop\\etherm", prompt);
     s += "\r\n";
     // Un listado con los colores de siempre.
     let entries: [(&str, &str, &str); 6] = [
@@ -109,7 +116,7 @@ pub fn bytes(cols: usize) -> Vec<u8> {
     s += "\u{250c}\u{2500}\u{252c}\u{2500}\u{2510} \u{256d}\u{2500}\u{2500}\u{256e} \u{2554}\u{2550}\u{2557} \u{2591}\u{2592}\u{2593}\u{2588} \u{2581}\u{2582}\u{2583}\u{2584}\u{2585}\u{2586}\u{2587}\u{2588}   \u{f121} \u{e7a8} \u{f489} \u{f023} \u{f07b} \u{e702} \u{f1d3} \u{e795}\r\n";
     s += "\u{2514}\u{2500}\u{2534}\u{2500}\u{2518} \u{2570}\u{2500}\u{2500}\u{256f} \u{255a}\u{2550}\u{255d}  0O 1lI {} [] => != <= ~~\r\n";
     s += "\r\n";
-    s += &prompt_lines(&psreadline_line());
+    s += &prompt_lines(&psreadline_line(), prompt);
     s.into_bytes()
 }
 
@@ -122,8 +129,18 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let shared = std::sync::Arc::new(crate::emu::Shared::new(crate::config::schemes::ETHEREON_NEOVIM.palette()));
         let mut e = crate::emu::Emu::new(185, 44, crate::emu::Listener { tx, shared });
-        e.feed(&super::bytes(185));
+        e.feed(&super::bytes(185, None));
         assert!(e.term.grid().cursor.point.line.0 > 20);
         assert_eq!(e.term.grid().history_size(), 0);
+        // Con el prompt de oh-my-posh (de una linea, o con la linea en blanco de "newline"), igual.
+        for p in [&b"\x1b[38;2;1;2;3m@ \x1b[0m~ \xe2\x9d\xaf "[..], b"\n\x1b[1mx\x1b[0m \xe2\x9d\xaf "] {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let shared = std::sync::Arc::new(crate::emu::Shared::new(crate::config::schemes::ETHEREON_NEOVIM.palette()));
+            let mut e = crate::emu::Emu::new(185, 44, crate::emu::Listener { tx, shared });
+            e.feed(&super::bytes(185, Some(p)));
+            assert_eq!(e.term.grid().history_size(), 0);
+            let first: String = (0..10).map(|c| e.term.grid()[alacritty_terminal::index::Line(0)][alacritty_terminal::index::Column(c)].c).collect();
+            assert!(first.starts_with("@ ~ \u{276f} ls") || first.starts_with("x \u{276f} ls"), "{first:?}");
+        }
     }
 }

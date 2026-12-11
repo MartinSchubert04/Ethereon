@@ -29,7 +29,8 @@ use crate::input::{self, Mods};
 use crate::keys::{self, Action, Chord};
 use crate::ui::Face;
 use crate::App;
-use rows::{Btn, Row, RowKind, Target};
+use crate::shell::{self, prompt};
+use rows::{Btn, Row, RowKind, SegField, Target};
 use textfield::{Edit, TextField};
 
 /// Lo que espera el guardado despues del ultimo cambio.
@@ -198,6 +199,20 @@ pub struct Drawer {
     pub follow: bool,
     /// Se anima al abrir (no con "reducir animaciones" de Windows).
     pub anim: bool,
+    /// Lo de afuera de `etherm.toml` que muestran las paginas de la shell (`refresh_rows`).
+    pub shell: rows::ShellInfo,
+    /// El prompt dibujado por oh-my-posh para la muestra (el ultimo que llego).
+    pub prompt: Option<prompt::Rendered>,
+    /// La vista previa del prompt pedida y todavia sin llegar.
+    pub prompt_rx: Option<std::sync::mpsc::Receiver<Result<prompt::Rendered, String>>>,
+    /// Lo que se va a pedir cuando pasen 150 ms sin cambios (config de oh-my-posh, carpeta, ancho),
+    /// y la huella de lo ultimo pedido.
+    pub prompt_job: Option<(serde_json::Value, std::path::PathBuf, u16)>,
+    pub prompt_key: u64,
+    /// Los colores que pone el perfil con athanor (para la muestra de PSReadLine), leidos una vez.
+    pub prof: Option<Option<shell::sample::ProfileColors>>,
+    /// La muestra armada es la de la shell (paginas Prompt y PSReadLine) o la general.
+    pub sample_shell: bool,
 }
 
 impl Drawer {
@@ -231,6 +246,13 @@ impl Drawer {
             follow: false,
             anim: crate::os_animations(),
             comparing: false,
+            shell: rows::ShellInfo::default(),
+            prompt: None,
+            prompt_rx: None,
+            prompt_job: None,
+            prompt_key: 0,
+            prof: None,
+            sample_shell: false,
         }
     }
 
@@ -578,7 +600,10 @@ impl App {
         let km = keys::Keymap::new(&cfg);
         let Some(d) = self.drawer.as_mut() else { return };
         let id = d.row().map(Row::id);
-        d.rows = rows::build(d.section, &d.search.text, &cfg, &km, &d.open);
+        // El perfil de PowerShell y la copia del prompt solo se leen para las paginas de la shell
+        // (o la busqueda, que puede llegar a ellas).
+        d.shell = if matches!(d.section, Section::Prompt | Section::PsReadLine) || !d.search.text.trim().is_empty() { shell_info(&cfg) } else { rows::ShellInfo::default() };
+        d.rows = rows::build(d.section, &d.search.text, &cfg, &km, &d.open, &d.shell);
         d.sel = id.and_then(|id| d.rows.iter().position(|r| r.id() == id)).or_else(|| d.next_focusable(0, 1)).unwrap_or(0);
         d.chip = d.chip.min(8);
     }
@@ -757,6 +782,15 @@ impl App {
 
     fn rows_key(&mut self, vk: u16, m: Mods) -> bool {
         let d = self.drawer.as_mut().unwrap();
+        // Alt+Up / Alt+Down: el segmento del prompt sube o baja.
+        if m.alt && matches!(vk, input::VK_UP | input::VK_DOWN) {
+            if let Some(RowKind::Seg { block, index } | RowKind::SegField { block, index, .. }) = d.rows.get(d.sel).map(|r| r.kind.clone()) {
+                self.seg_step(block, index, if vk == input::VK_UP { 0 } else { 1 });
+                self.render();
+                return true;
+            }
+        }
+        let d = self.drawer.as_mut().unwrap();
         let n = d.rows.len();
         let mv = |d: &mut Drawer, to: Option<usize>| {
             if let Some(t) = to {
@@ -884,10 +918,210 @@ impl App {
                 let b = *b;
                 self.button(b);
             }
+            RowKind::Seg { block, index } => {
+                let id = row.id();
+                let d = self.drawer.as_mut().unwrap();
+                if enter || space || right || left {
+                    let open = d.open.contains(&id);
+                    if (open && !right) || (!open && !left) {
+                        if open {
+                            d.open.remove(&id);
+                        } else {
+                            d.open.insert(id);
+                        }
+                        self.refresh_rows();
+                    }
+                } else if del {
+                    let (b, x) = (*block, *index);
+                    self.seg_remove(b, x);
+                }
+            }
+            RowKind::SegField { block, index, field } => {
+                let (b, x, f) = (*block, *index, *field);
+                match f {
+                    SegField::Template | SegField::Foreground | SegField::Background if enter => self.start_edit(i),
+                    SegField::Template | SegField::Foreground | SegField::Background if del => self.seg_set(b, x, f, String::new()),
+                    SegField::Foreground | SegField::Background if left || right => self.seg_step_color(b, x, f, if left { -1 } else { 1 }),
+                    SegField::Style if left || right || enter || space => {
+                        let cur = self.drawer.as_ref().and_then(|d| d.shell.segment(b, x)).map(|s| s.style.clone()).unwrap_or_default();
+                        let k = rows::SEG_STYLES.iter().position(|(v, _)| *v == cur).map(|k| k as isize).unwrap_or(0);
+                        let j = if left { (k - 1).max(0) } else if right { (k + 1).min(2) } else { (k + 1) % 3 };
+                        self.seg_set(b, x, f, rows::SEG_STYLES[j as usize].0.to_string());
+                    }
+                    SegField::Order => {
+                        let d = self.drawer.as_mut().unwrap();
+                        if left {
+                            d.chip = d.chip.saturating_sub(1).min(2);
+                        } else if right {
+                            d.chip = (d.chip + 1).min(2);
+                        } else if enter || space {
+                            let k = d.chip.min(2);
+                            self.seg_step(b, x, k);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             _ => return true,
         }
         self.render();
         true
+    }
+
+    // --- Segmentos del prompt (la copia de Etherm, `shell::prompt::PromptDoc`) ---
+
+    /// Cambia la copia del prompt y la deja en uso: `etherm.omp.json` de nuevo y la tecla de
+    /// recarga a las pestañas de PowerShell. No entra en Ctrl+Z (es otro archivo).
+    fn seg_change(&mut self, f: impl FnOnce(&mut prompt::PromptDoc) -> Result<(), String>) -> bool {
+        let Some(dir) = shell::dir() else { return false };
+        let paths = prompt::Paths::from_env(dir);
+        let r = prompt::customize(&paths).and_then(|c| prompt::PromptDoc::open(&c)).and_then(|mut doc| {
+            f(&mut doc)?;
+            doc.save()
+        });
+        if let Err(e) = r {
+            self.drawer_message(Some(e));
+            self.refresh_rows();
+            return false;
+        }
+        if let Err(e) = shell::write(&self.cfg) {
+            self.drawer_message(Some(format!("Could not write the shell settings: {e}")));
+        }
+        for t in &self.tabs {
+            shell::reapply(t);
+        }
+        if let Some(d) = self.drawer.as_mut() {
+            d.sample_emu = None;
+        }
+        self.refresh_rows();
+        true
+    }
+
+    fn seg_set(&mut self, block: usize, index: usize, field: SegField, value: String) {
+        self.seg_change(move |doc| doc.set(block, index, field.key(), value.trim()));
+    }
+
+    /// ← / → en un color: el anterior o el siguiente de la paleta del prompt (vacio = el del tema).
+    fn seg_step_color(&mut self, block: usize, index: usize, field: SegField, dir: isize) {
+        let Some(d) = self.drawer.as_ref() else { return };
+        let mut list: Vec<String> = vec![String::new()];
+        list.extend(d.shell.palette.iter().map(|(k, _)| format!("p:{k}")));
+        if field == SegField::Background {
+            list.push("transparent".into());
+        }
+        let cur = d.shell.segment(block, index).map(|s| if field == SegField::Foreground { s.foreground.clone() } else { s.background.clone() }).unwrap_or_default();
+        let k = list.iter().position(|v| *v == cur).map(|k| k as isize).unwrap_or(0);
+        let j = (k + dir).clamp(0, list.len() as isize - 1) as usize;
+        if list[j] != cur {
+            self.seg_set(block, index, field, list[j].clone());
+        }
+    }
+
+    /// Mueve un segmento: 0 sube, 1 baja, 2 pasa al otro lado. Queda elegido (y abierto si lo
+    /// estaba).
+    fn seg_step(&mut self, block: usize, index: usize, how: usize) {
+        let Some(d) = self.drawer.as_ref() else { return };
+        let Some(Ok(segs)) = d.shell.segments.as_ref() else { return };
+        let len = segs.iter().filter(|s| s.block == block).count();
+        let right = segs.iter().any(|s| s.block == block && s.right);
+        let to = match how {
+            0 if index > 0 => (block, index - 1),
+            1 if index + 1 < len => (block, index + 1),
+            2 => {
+                let Some(other) = segs.iter().find(|s| s.right != right).map(|s| s.block) else {
+                    self.drawer_message(Some(format!("This prompt has no {} block.", if right { "left" } else { "right" })));
+                    return;
+                };
+                let n = segs.iter().filter(|s| s.block == other).count();
+                // A la izquierda, antes del simbolo final (un `text`); a la derecha, primero.
+                let last_text = segs.iter().filter(|s| s.block == other).last().is_some_and(|s| s.kind == "text");
+                (other, if right { if last_text { n - 1 } else { n } } else { 0 })
+            }
+            _ => return,
+        };
+        let sel = d.rows.get(d.sel).map(|r| r.kind.clone());
+        let was_open = d.open.contains(&format!("seg:{block}.{index}+"));
+        if !self.seg_change(move |doc| doc.move_to((block, index), to)) {
+            return;
+        }
+        let d = self.drawer.as_mut().unwrap();
+        d.open.retain(|id| !id.starts_with("seg:"));
+        if was_open {
+            d.open.insert(format!("seg:{}.{}+", to.0, to.1));
+        }
+        self.refresh_rows();
+        let want = match sel {
+            Some(RowKind::SegField { field, .. }) if was_open => Row { kind: RowKind::SegField { block: to.0, index: to.1, field }, label: String::new(), help: String::new(), depth: 0 }.id(),
+            _ => format!("seg:{}.{}+", to.0, to.1),
+        };
+        let d = self.drawer.as_mut().unwrap();
+        if let Some(i) = d.rows.iter().position(|r| r.id() == want) {
+            d.sel = i;
+        }
+        self.scroll_to_sel();
+    }
+
+    fn seg_remove(&mut self, block: usize, index: usize) {
+        if self.seg_change(move |doc| doc.remove(block, index).map(|_| ())) {
+            if let Some(d) = self.drawer.as_mut() {
+                d.open.retain(|id| !id.starts_with("seg:"));
+            }
+            self.refresh_rows();
+        }
+    }
+
+    /// Agrega un segmento del catalogo al final del bloque (a la izquierda, antes del simbolo).
+    fn seg_add(&mut self, block: usize, kind: &str) {
+        let Some(d) = self.drawer.as_ref() else { return };
+        let Some(Ok(segs)) = d.shell.segments.as_ref() else { return };
+        let mine: Vec<&prompt::Segment> = segs.iter().filter(|s| s.block == block).collect();
+        let right = mine.first().is_some_and(|s| s.right);
+        let at = if !right && mine.last().is_some_and(|s| s.kind == "text") { mine.len() - 1 } else { mine.len() };
+        let k = kind.to_string();
+        if !self.seg_change(move |doc| doc.add(block, at, &k)) {
+            return;
+        }
+        // Uno del catalogo que `[prompt.show]` saca (los que el tema no trae empiezan en false): se
+        // prende, si no agregarlo no se veria.
+        if let Some(st) = rows::segment_show(kind) {
+            if (st.get)(&self.base_cfg()) == Value::Bool(false) {
+                self.set_row("", &Target::Setting(st), Some(Value::Bool(true)));
+            }
+        }
+        let id = format!("seg:{block}.{at}+");
+        if let Some(d) = self.drawer.as_mut() {
+            d.open.retain(|id| !id.starts_with("seg:"));
+            d.open.insert(id.clone());
+        }
+        self.refresh_rows();
+        if let Some(d) = self.drawer.as_mut() {
+            if let Some(i) = d.rows.iter().position(|r| r.id() == id) {
+                d.sel = i;
+            }
+        }
+        self.scroll_to_sel();
+    }
+
+    /// "Add a segment": la lista de los que Etherm sabe agregar.
+    fn open_segment_list(&mut self, row: usize) {
+        let mut items: Vec<PopItem> = prompt::CATALOG.iter().map(|k| PopItem { value: Some(Value::Str(k.kind.into())), label: rows::segment_name(k.kind), hint: k.kind.into(), face: Face::Regular, swatch: None }).collect();
+        items.push(PopItem { value: Some(Value::Str("text".into())), label: "Text".into(), hint: "text".into(), face: Face::Regular, swatch: None });
+        let before = self.cfg.clone();
+        if let Some(d) = self.drawer.as_mut() {
+            d.popup = Some(Popup::List { row, sel: 0, scroll: 0, items, filter: TextField::default(), preview: false, before });
+        }
+    }
+
+    /// "Connect to my profile" / "Disconnect": el bloque del perfil de PowerShell, con el cambio a
+    /// la vista antes (en modo prueba sin cuadros: se acepta solo, con `ETHERM_PROFILE`).
+    fn profile_hook(&mut self) {
+        let st = self.drawer.as_ref().and_then(|d| d.shell.hook.clone()).and_then(Result::ok);
+        let connect = st != Some(shell::hook::Status::Connected);
+        let msg = match shell::hook::run(connect, crate::test_mode(), Some(self.hwnd)) {
+            Ok(m) | Err(m) => m,
+        };
+        self.drawer_message(Some(msg));
+        self.refresh_rows();
     }
 
     /// ← / → en una eleccion: la opcion de al lado, elegida (un solo paso de deshacer si se
@@ -979,6 +1213,11 @@ impl App {
 
     pub(crate) fn button(&mut self, b: Btn) {
         match b {
+            Btn::Profile => self.profile_hook(),
+            Btn::AddSegment(_) => {
+                let i = self.drawer.as_ref().map(|d| d.sel).unwrap_or(0);
+                self.open_segment_list(i);
+            }
             Btn::ImportScheme => self.import_dialog(),
             Btn::ImportWt => self.import_wt(),
             Btn::AddSend => {
@@ -1059,6 +1298,16 @@ impl App {
                 let cfg = self.base_cfg();
                 let t = cfg.keys.keys.get(c).and_then(|v| v.get("send")).and_then(|s| s.as_str()).map(keys::escape).unwrap_or_default();
                 (t, None)
+            }
+            RowKind::SegField { block, index, field } => {
+                let s = d.shell.segment(*block, *index);
+                let t = s.map(|s| match field {
+                    SegField::Template => s.template.clone(),
+                    SegField::Foreground => s.foreground.clone(),
+                    SegField::Background => s.background.clone(),
+                    _ => String::new(),
+                });
+                (t.unwrap_or_default(), None)
             }
             _ => return,
         };
@@ -1142,6 +1391,16 @@ impl App {
                             d.note = Some((r.id(), e));
                         }
                     }
+                }
+            }
+            RowKind::SegField { block, index, field } => {
+                let bad = matches!(field, SegField::Foreground | SegField::Background) && !posh_color_ok(text);
+                if let Some(d) = self.drawer.as_mut() {
+                    d.note = bad.then(|| (r.id(), "A palette color (p:accent), #rrggbb, a color name or transparent.".to_string()));
+                }
+                // La copia se escribe al terminar (no con cada letra).
+                if done && !bad {
+                    self.seg_set(*block, *index, *field, text.to_string());
                 }
             }
             RowKind::Send(c) => {
@@ -1368,8 +1627,10 @@ impl App {
                     input::VK_RETURN | input::VK_TAB => {
                         let (row, v) = (*row, items.get(*sel).map(|i| i.value.clone()));
                         d.popup = None;
-                        if let (Some(v), Some(RowKind::Edit { target, .. })) = (v, d.rows.get(row).map(|r| r.kind.clone())) {
-                            self.set_row("", &target, v);
+                        match (v, d.rows.get(row).map(|r| r.kind.clone())) {
+                            (Some(v), Some(RowKind::Edit { target, .. })) => self.set_row("", &target, v),
+                            (Some(Some(Value::Str(k))), Some(RowKind::Button(Btn::AddSegment(b)))) => self.seg_add(b, &k),
+                            _ => {}
                         }
                         self.render();
                         return true;
@@ -1721,7 +1982,7 @@ impl App {
                 d.zone = Zone::Rows;
                 d.sel = i;
                 d.note = None;
-                if matches!(d.rows.get(i).map(|r| &r.kind), Some(RowKind::Item { .. } | RowKind::Add(_) | RowKind::Button(_))) {
+                if matches!(d.rows.get(i).map(|r| &r.kind), Some(RowKind::Item { .. } | RowKind::Add(_) | RowKind::Button(_) | RowKind::Seg { .. })) {
                     self.row_action_key(input::VK_RETURN, Mods::default());
                 }
             }
@@ -1736,6 +1997,7 @@ impl App {
                     }
                     Some(RowKind::Edit { kind: Kind::Text | Kind::Path | Kind::Regex | Kind::FontList | Kind::Features | Kind::Int { .. } | Kind::Float { .. }, ref target }) if target.setting().key != "profiles.default" => self.start_edit(i),
                     Some(RowKind::Send(_)) => self.start_edit(i),
+                    Some(RowKind::SegField { field: SegField::Template | SegField::Foreground | SegField::Background, .. }) => self.start_edit(i),
                     Some(RowKind::Binding(_)) => {
                         if let Some(d) = self.drawer.as_mut() {
                             d.chip = 99;
@@ -1750,6 +2012,20 @@ impl App {
             Hit::Seg(i, j) => {
                 d.zone = Zone::Rows;
                 d.sel = i;
+                if let Some(RowKind::SegField { block, index, field }) = d.rows.get(i).map(|r| r.kind.clone()) {
+                    match field {
+                        SegField::Style => self.seg_set(block, index, field, rows::SEG_STYLES[j.min(2)].0.to_string()),
+                        SegField::Order => {
+                            if let Some(d) = self.drawer.as_mut() {
+                                d.chip = j.min(2);
+                            }
+                            self.seg_step(block, index, j.min(2));
+                        }
+                        _ => {}
+                    }
+                    self.scroll_to_sel();
+                    return;
+                }
                 let items = self.list_items(i);
                 if let (Some(it), Some(RowKind::Edit { target, .. })) = (items.get(j), self.drawer.as_ref().and_then(|d| d.rows.get(i)).map(|r| r.kind.clone())) {
                     self.set_row("", &target, it.value.clone());
@@ -1793,8 +2069,10 @@ impl App {
                 }
             }
             Hit::Remove(i) => {
-                if let Some(RowKind::Item { target, .. }) = d.rows.get(i).map(|r| r.kind.clone()) {
-                    self.set_row("", &target, None);
+                match d.rows.get(i).map(|r| r.kind.clone()) {
+                    Some(RowKind::Item { target, .. }) => self.set_row("", &target, None),
+                    Some(RowKind::Seg { block, index }) => self.seg_remove(block, index),
+                    _ => {}
                 }
             }
             Hit::ResetSection(sec) => {
@@ -1933,23 +2211,144 @@ impl App {
 
     // --- Sample ---
 
-    /// La muestra del tamaño de la grilla (se arma de nuevo si cambio).
+    /// La muestra del tamaño de la grilla (se arma de nuevo si cambio). En las paginas Prompt y
+    /// PSReadLine es la de la shell (`shell::sample::lines`: prompts y las vistas de PSReadLine);
+    /// en las demas, la general. El prompt es el que dibuja oh-my-posh con la config de ahora
+    /// (`prompt_preview`, 150 ms despues del ultimo cambio); mientras no llega, uno parecido.
     pub(crate) fn sample_view(&mut self) -> bool {
         let (cols, rows) = (self.cols, self.rows);
         let shell = self.tab().shell.name.clone();
+        let cwd = self.tab().cwd();
         let cfg = self.cfg.clone();
         let pal = self.style.palette.clone();
+        let (grid_x, cell_w) = (self.grid[0] as f32, self.metrics().cell_w as f32);
         let Some(d) = self.drawer.as_mut().filter(|d| d.sample) else { return false };
-        if d.sample_emu.as_ref().is_none_or(|s| s.2 != cols || s.3 != rows) {
+        let shell_page = matches!(d.section, Section::Prompt | Section::PsReadLine) && d.search.text.trim().is_empty();
+        if d.sample_emu.as_ref().is_none_or(|s| s.2 != cols || s.3 != rows) || d.sample_shell != shell_page {
+            d.sample_shell = shell_page;
+            // Lo que se ve al lado del cajon: el prompt de la derecha y las listas van ahi.
+            let vis = if d.x0 < f32::MAX { (((d.x0 - grid_x) / cell_w).floor().max(20.0) as usize).min(cols) } else { cols };
+            let bytes = if shell_page {
+                let prof = d.prof.get_or_insert_with(|| prompt::Paths::from_env(Default::default()).athanor.as_deref().and_then(shell::sample::ProfileColors::read));
+                shell::sample::lines(&cfg, &pal, prof.as_ref(), d.prompt.as_ref(), vis)
+            } else {
+                sample::bytes(cols, d.prompt.as_ref().map(|p| p.primary.as_slice()))
+            };
+            prompt_job(d, &cfg, &pal, cwd, vis);
+            if d.prompt_job.is_some() {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), crate::TIMER_PREVIEW, PREVIEW_DELAY.as_millis() as u32, None);
+                }
+            }
+            let d = self.drawer.as_mut().unwrap();
             let (tx, _rx) = std::sync::mpsc::channel();
             let shared = std::sync::Arc::new(crate::emu::Shared::new(pal));
             let mut emu = crate::emu::Emu::new(cols, rows, crate::emu::Listener { tx, shared });
-            emu.feed(&sample::bytes(cols));
+            emu.feed(&bytes);
             let v = crate::view::ViewState { focused: false, cursor_on: true, link: None, search: None, highlighter: Some(crate::highlight::for_shell(&shell, &cfg)), hud: None, message: None, notice: None, hints: None };
             d.sample_emu = Some((emu, v, cols, rows));
         }
         true
     }
+}
+
+impl App {
+    /// Pasaron 150 ms sin cambios: se pide el prompt a oh-my-posh en otro hilo (despierta a la
+    /// ventana al terminar, `prompt_arrived`).
+    pub(crate) fn prompt_preview(&mut self) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(self.hwnd), crate::TIMER_PREVIEW);
+        }
+        let h = self.hwnd.0 as isize;
+        let Some(d) = self.drawer.as_mut() else { return };
+        let Some((json, cwd, cols)) = d.prompt_job.take() else { return };
+        let Some(dir) = shell::dir() else { return };
+        let done = move || unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(windows::Win32::Foundation::HWND(h as *mut _)), crate::WM_SETTINGS_WAKE, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+        };
+        // Pedir otro deja sin efecto el anterior (su resultado no tiene a quien llegar).
+        d.prompt_rx = Some(prompt::preview(json, prompt::Paths::from_env(dir), cwd, cols, done));
+    }
+
+    /// Llego el prompt de oh-my-posh: la muestra se arma de nuevo con el. Si fallo (no esta
+    /// instalado, tardo mas de 2 s), queda el parecido.
+    pub(crate) fn prompt_arrived(&mut self) {
+        let Some(d) = self.drawer.as_mut() else { return };
+        let Some(rx) = d.prompt_rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok(r) => {
+                d.prompt_rx = None;
+                if let Ok(r) = r {
+                    if d.prompt.as_ref() != Some(&r) {
+                        d.prompt = Some(r);
+                        d.sample_emu = None;
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => d.prompt_rx = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+}
+
+/// Lo que se espera sin cambios antes de pedir el prompt a oh-my-posh.
+const PREVIEW_DELAY: Duration = Duration::from_millis(150);
+
+/// Anota el prompt que habria que pedir para la muestra, si no es el mismo que el ultimo: la
+/// config de oh-my-posh que generaria la de ahora, la carpeta de la pestaña y el ancho.
+fn prompt_job(d: &mut Drawer, cfg: &Config, pal: &config::Palette, cwd: Option<String>, cols: usize) {
+    use std::hash::{Hash, Hasher};
+    let Some(dir) = shell::dir() else { return };
+    let paths = prompt::Paths::from_env(dir);
+    let Ok(base) = prompt::base(cfg, &paths) else { return };
+    let json = prompt::generate(cfg, pal, base);
+    let cwd = cwd.map(std::path::PathBuf::from).filter(|p| p.is_dir()).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(&json).unwrap_or_default().hash(&mut h);
+    cwd.hash(&mut h);
+    cols.hash(&mut h);
+    paths.palette().hash(&mut h);
+    let key = h.finish();
+    if key == d.prompt_key {
+        return;
+    }
+    d.prompt_key = key;
+    d.prompt_job = Some((json, cwd, cols.min(u16::MAX as usize) as u16));
+}
+
+/// Lo que lee una pagina de la shell de afuera de `etherm.toml`: el estado del bloque del perfil y,
+/// con la copia del prompt en uso, sus segmentos y su paleta.
+fn shell_info(cfg: &Config) -> rows::ShellInfo {
+    let mut info = rows::ShellInfo { hook: Some(shell::hook::profile_path().ok_or_else(|| "Could not find the Documents folder.".to_string()).and_then(|p| shell::hook::Profile::read(&p)).map(|p| p.status())), ..Default::default() };
+    if cfg.prompt.engine == crate::config::sections::shell::Engine::Custom {
+        if let Some(dir) = shell::dir() {
+            let paths = prompt::Paths::from_env(dir);
+            match prompt::customize(&paths).and_then(|c| prompt::PromptDoc::open(&c)) {
+                Ok(doc) => {
+                    info.palette = prompt::palette_colors(&doc.json, &paths.palette());
+                    info.segments = Some(Ok(doc.segments()));
+                }
+                Err(e) => info.segments = Some(Err(e)),
+            }
+        }
+    }
+    info
+}
+
+/// Un color de oh-my-posh que se puede escribir: vacio, `p:nombre`, `#rgb` / `#rrggbb` /
+/// `#rrggbbaa`, un nombre (`transparent`, `red`, `parentBackground`) o un numero de la paleta de 256.
+fn posh_color_ok(t: &str) -> bool {
+    let t = t.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if let Some(h) = t.strip_prefix('#') {
+        return matches!(h.len(), 3 | 6 | 8) && h.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some(k) = t.strip_prefix("p:") {
+        return !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.');
+    }
+    t.chars().all(|c| c.is_ascii_alphabetic()) || t.parse::<u8>().is_ok()
 }
 
 /// Copiar (`Some`) o pegar (`None`) para los campos de texto.
@@ -2020,6 +2419,16 @@ fn write_value(doc: &mut config::file::Doc, key: &str, old: Option<&Value>, new:
 mod tests {
     use super::*;
     use rows::Seg;
+
+    #[test]
+    fn posh_colors() {
+        for ok in ["", "p:accent", "#fff", "#12ABef", "#12345678", "transparent", "parentBackground", "202"] {
+            assert!(posh_color_ok(ok), "{ok}");
+        }
+        for bad in ["#12", "p:", "ansi:3", "#ggg", "1000", "red blue"] {
+            assert!(!posh_color_ok(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn hsl_roundtrip() {

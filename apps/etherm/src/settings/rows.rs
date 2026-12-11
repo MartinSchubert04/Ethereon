@@ -178,7 +178,75 @@ pub enum Btn {
     ImportWt,
     AddProfile,
     AddSend,
+    /// "Connect to my profile" / "Disconnect": el bloque del perfil de PowerShell (`shell::hook`).
+    Profile,
+    /// "Add a segment" a un bloque del prompt (su indice en la copia).
+    AddSegment(usize),
 }
+
+/// Un campo de un segmento del prompt (`shell::prompt::PromptDoc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SegField {
+    Template,
+    Foreground,
+    Background,
+    Style,
+    /// Subir, bajar o pasar al otro lado.
+    Order,
+}
+
+impl SegField {
+    /// El campo de oh-my-posh (`Order` no es uno).
+    pub fn key(self) -> &'static str {
+        match self {
+            SegField::Template => "template",
+            SegField::Foreground => "foreground",
+            SegField::Background => "background",
+            SegField::Style => "style",
+            SegField::Order => "",
+        }
+    }
+}
+
+/// Los estilos de un segmento de oh-my-posh, como los muestra el control.
+pub const SEG_STYLES: [(&str, &str); 3] = [("plain", "Plain"), ("powerline", "Powerline"), ("diamond", "Diamond")];
+
+/// Lo que las filas de las paginas de la shell leen de afuera de `etherm.toml`: el perfil de
+/// PowerShell (para "Connect to my profile") y la copia del prompt (sus segmentos). `None`: no se
+/// miro (otras secciones).
+#[derive(Default)]
+pub struct ShellInfo {
+    pub hook: Option<Result<crate::shell::hook::Status, String>>,
+    pub segments: Option<Result<Vec<crate::shell::prompt::Segment>, String>>,
+    /// Los colores de la paleta de la copia (`p:accent` -> rgb), para las muestras de color.
+    pub palette: Vec<(String, u32)>,
+}
+
+impl ShellInfo {
+    pub fn segment(&self, block: usize, index: usize) -> Option<&crate::shell::prompt::Segment> {
+        self.segments.as_ref()?.as_ref().ok()?.iter().find(|s| s.block == block && s.index == index)
+    }
+
+    /// El rgb de un color de oh-my-posh (`#rrggbb` o `p:nombre`), si se sabe.
+    pub fn color(&self, v: &str) -> Option<u32> {
+        if let Some(k) = v.strip_prefix("p:") {
+            return self.palette.iter().find(|(n, _)| n == k).map(|(_, c)| *c);
+        }
+        v.starts_with('#').then(|| crate::config::schemes::hex(v)).flatten()
+    }
+}
+
+/// Lo que dice el boton del perfil segun su estado.
+pub fn hook_label(st: crate::shell::hook::Status) -> (&'static str, &'static str) {
+    use crate::shell::hook::Status;
+    match st {
+        Status::Disconnected => ("Connect to my profile", "Not connected"),
+        Status::Connected => ("Disconnect from my profile", "Connected"),
+        Status::Outdated => ("Update the Etherm block in my profile", "Outdated"),
+    }
+}
+
+const HOOK_HELP: &str = "PSReadLine and prompt settings reach PowerShell through a marked block at the end of your PowerShell profile, which only does something inside Etherm. Etherm shows the change before writing it and keeps a dated copy of the profile next to it (.bak-etherm-<date>).";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RowKind {
@@ -197,6 +265,9 @@ pub enum RowKind {
     Button(Btn),
     /// Un texto (problemas de `[keys]`, "applies to new tabs").
     Note,
+    /// Un segmento de la copia del prompt: se despliega en sus campos.
+    Seg { block: usize, index: usize },
+    SegField { block: usize, index: usize, field: SegField },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -223,6 +294,8 @@ impl Row {
             RowKind::Send(c) => format!("send:{c}"),
             RowKind::Button(b) => format!("btn:{b:?}"),
             RowKind::Note => format!("note:{}", self.label),
+            RowKind::Seg { block, index } => format!("seg:{block}.{index}+"),
+            RowKind::SegField { block, index, field } => format!("seg:{block}.{index}.{field:?}"),
         }
     }
 
@@ -347,7 +420,7 @@ pub fn matches(q: &str, s: &Setting) -> bool {
 }
 
 /// Las filas de una opcion. `open`: los elementos desplegados (por id de su fila).
-fn rows_of(s: &'static Setting, cfg: &Config, keymap: &keys::Keymap, open: &HashSet<String>, out: &mut Vec<Row>) {
+fn rows_of(s: &'static Setting, cfg: &Config, keymap: &keys::Keymap, open: &HashSet<String>, shell: &ShellInfo, out: &mut Vec<Row>) {
     let page = s.key;
     match (page, s.kind) {
         // [keys]: una fila por accion y una por cada atajo que escribe texto.
@@ -443,7 +516,82 @@ fn rows_of(s: &'static Setting, cfg: &Config, keymap: &keys::Keymap, open: &Hash
             if s.key == "appearance.scheme" {
                 out.push(Row::new(RowKind::Button(Btn::ImportScheme), "Import a color scheme", "Windows Terminal JSON, iTerm2 .itermcolors, base16 YAML, Ghostty or Alacritty. You can also drop the file on the window.", 0));
             }
+            if s.key == "prompt.engine" {
+                segment_rows(cfg, open, shell, out);
+            }
         }
+    }
+}
+
+/// El nombre de un tipo de segmento: la etiqueta de su opcion de `[prompt.show]` si la tiene.
+pub fn segment_name(kind: &str) -> String {
+    if kind == "text" {
+        return "Text".into();
+    }
+    crate::shell::prompt::CATALOG
+        .iter()
+        .find(|k| k.kind == kind)
+        .and_then(|k| crate::config::file::lookup(&format!("prompt.show.{}", k.show)))
+        .map(|s| s.label.to_string())
+        .unwrap_or_else(|| kind.to_string())
+}
+
+/// La opcion de `[prompt.show]` de un tipo de segmento (si la tiene).
+pub fn segment_show(kind: &str) -> Option<&'static Setting> {
+    let k = crate::shell::prompt::CATALOG.iter().find(|k| k.kind == kind)?;
+    crate::config::file::lookup(&format!("prompt.show.{}", k.show))
+}
+
+/// La lista de segmentos de la copia del prompt (solo con `engine = "custom"`): un elemento por
+/// segmento, agrupados por lado, que se despliega en sus campos, y "Add a segment" en cada lado.
+fn segment_rows(cfg: &Config, open: &HashSet<String>, shell: &ShellInfo, out: &mut Vec<Row>) {
+    use crate::config::sections::shell::Engine;
+    if cfg.prompt.engine != Engine::Custom {
+        out.push(Row::new(RowKind::Note, "Segments", "Pick Etherm's copy above to add, remove, reorder and recolor the prompt's segments.", 1));
+        return;
+    }
+    let segs = match &shell.segments {
+        Some(Ok(s)) => s,
+        Some(Err(e)) => {
+            out.push(Row::new(RowKind::Note, format!("Segments: {e}"), "", 1));
+            return;
+        }
+        None => return,
+    };
+    let mut blocks: Vec<(usize, bool)> = Vec::new();
+    for s in segs {
+        if !blocks.iter().any(|(b, _)| *b == s.block) {
+            blocks.push((s.block, s.right));
+        }
+    }
+    for (k, (b, right)) in blocks.into_iter().enumerate() {
+        let side = if right { "Right prompt" } else { "Left prompt" };
+        let help = if k == 0 { "Enter opens one, Alt+Up / Alt+Down move it, Delete removes it. Saved to shell\\prompt.omp.json right away (Ctrl+Z does not undo these)." } else { "" };
+        out.push(Row::new(RowKind::Note, format!("{side} segments"), help, 1));
+        for s in segs.iter().filter(|s| s.block == b) {
+            let show = segment_show(&s.kind);
+            let hidden = show.is_some_and(|st| (st.get)(cfg) == Value::Bool(false));
+            let mut summary = s.template.replace('\n', " ");
+            if hidden {
+                summary = format!("hidden · {summary}");
+            }
+            let item = Row::new(RowKind::Seg { block: b, index: s.index }, segment_name(&s.kind), summary, 1);
+            let expanded = open.contains(&item.id());
+            out.push(item);
+            if !expanded {
+                continue;
+            }
+            if let Some(st) = show {
+                out.push(Row::new(RowKind::Edit { kind: Kind::Bool, target: Target::Setting(st) }, "Shown", st.help, 2));
+            }
+            let f = |field: SegField| RowKind::SegField { block: b, index: s.index, field };
+            out.push(Row::new(f(SegField::Template), "Template", "oh-my-posh template, like {{ .Path }} or <b>{{ .HEAD }}</b>. Empty: the segment's own.", 2));
+            out.push(Row::new(f(SegField::Foreground), "Text color", "A palette color (p:accent; Left / Right go through them), #rrggbb or transparent. Empty: the theme's.", 2));
+            out.push(Row::new(f(SegField::Background), "Background", "Like the text color. Empty: none.", 2));
+            out.push(Row::new(f(SegField::Style), "Style", "Plain text, or a powerline / diamond shape (they need a background).", 2));
+            out.push(Row::new(f(SegField::Order), "Move", "", 2));
+        }
+        out.push(Row::new(RowKind::Button(Btn::AddSegment(b)), format!("Add a segment to the {}", if right { "right" } else { "left" }), "", 1));
     }
 }
 
@@ -477,13 +625,16 @@ fn kind_of(v: &Value) -> Kind {
 }
 
 /// Las filas de lo que se ve: una seccion, o los resultados de la busqueda (agrupados por seccion).
-pub fn build(section: Section, query: &str, cfg: &Config, keymap: &keys::Keymap, open: &HashSet<String>) -> Vec<Row> {
+pub fn build(section: Section, query: &str, cfg: &Config, keymap: &keys::Keymap, open: &HashSet<String>, shell: &ShellInfo) -> Vec<Row> {
     let mut out = Vec::new();
     let q = query.trim();
     if q.is_empty() {
         out.push(Row::new(RowKind::Header(section), section.title(), "", 0));
+        if matches!(section, Section::Prompt | Section::PsReadLine) {
+            hook_row(shell, &mut out);
+        }
         for s in settings_of(section) {
-            rows_of(s, cfg, keymap, open, &mut out);
+            rows_of(s, cfg, keymap, open, shell, &mut out);
         }
         return out;
     }
@@ -491,21 +642,35 @@ pub fn build(section: Section, query: &str, cfg: &Config, keymap: &keys::Keymap,
         let found: Vec<&'static Setting> = settings_of(sec).filter(|s| matches(q, s)).collect();
         // Las acciones de la pagina Keys tambien se buscan por su nombre.
         let keys_hit: Vec<Action> = if sec == Section::Keys { keys::actions().filter(|a| q.split_whitespace().all(|w| word_hit(w, &format!("{} {}", a.label(), a.id())))).collect() } else { Vec::new() };
-        if found.is_empty() && keys_hit.is_empty() {
+        // El boton del perfil se busca por lo que dice (en la pagina Prompt).
+        let hook_hit = sec == Section::Prompt && q.split_whitespace().all(|w| word_hit(w, &format!("Connect disconnect to my PowerShell profile hook block {HOOK_HELP}")));
+        if found.is_empty() && keys_hit.is_empty() && !hook_hit {
             continue;
         }
         out.push(Row::new(RowKind::Header(sec), sec.title(), "", 0));
+        if hook_hit {
+            hook_row(shell, &mut out);
+        }
         for s in found {
             if s.key == "keys" {
                 continue;
             }
-            rows_of(s, cfg, keymap, open, &mut out);
+            rows_of(s, cfg, keymap, open, shell, &mut out);
         }
         for a in keys_hit {
             out.push(Row::new(RowKind::Binding(a.clone()), a.label(), "Enter records another shortcut, Delete removes the selected one.", 0));
         }
     }
     out
+}
+
+/// "Connect to my profile" (o "Disconnect"), con el estado del perfil; si no se pudo leer, el porque.
+fn hook_row(shell: &ShellInfo, out: &mut Vec<Row>) {
+    match &shell.hook {
+        Some(Ok(st)) => out.push(Row::new(RowKind::Button(Btn::Profile), hook_label(*st).0, HOOK_HELP, 0)),
+        Some(Err(e)) => out.push(Row::new(RowKind::Note, format!("PowerShell profile: {e}"), "", 0)),
+        None => {}
+    }
 }
 
 /// Un elemento nuevo para "+ Add" de una lista: los valores por defecto de sus campos, o una copia
@@ -572,7 +737,7 @@ mod tests {
     fn search_groups_by_section() {
         let cfg = Config::default();
         let km = keys::Keymap::new(&cfg);
-        let rows = build(Section::Appearance, "hotkey", &cfg, &km, &HashSet::new());
+        let rows = build(Section::Appearance, "hotkey", &cfg, &km, &HashSet::new(), &ShellInfo::default());
         assert!(rows.iter().all(|r| match &r.kind {
             RowKind::Header(s) => *s == Section::StartupHotkey,
             RowKind::Edit { target, .. } => target.setting().section == Section::StartupHotkey,
@@ -581,10 +746,47 @@ mod tests {
         assert!(rows.iter().any(|r| r.label == "Global hotkey"));
         // Cada seccion visible arma sus filas sin problemas.
         for sec in visible_sections() {
-            assert!(!build(sec, "", &cfg, &km, &HashSet::new()).is_empty());
+            assert!(!build(sec, "", &cfg, &km, &HashSet::new(), &ShellInfo::default()).is_empty());
         }
-        let keys = build(Section::Keys, "", &cfg, &km, &HashSet::new());
+        let keys = build(Section::Keys, "", &cfg, &km, &HashSet::new(), &ShellInfo::default());
         assert!(keys.iter().any(|r| r.kind == RowKind::Binding(Action::NewTab)));
+    }
+
+    /// Las paginas de la shell: el boton del perfil segun su estado, y con la copia del prompt
+    /// los segmentos por lado, desplegables en sus campos ("Shown" es la opcion de `[prompt.show]`).
+    #[test]
+    fn shell_pages() {
+        use crate::shell::hook::Status;
+        use crate::shell::prompt::Segment;
+        let mut cfg = Config::default();
+        let km = keys::Keymap::new(&cfg);
+        let seg = |block: usize, index: usize, right: bool, kind: &str| Segment { block, index, right, kind: kind.into(), template: "{{ .Path }}".into(), foreground: "p:fg".into(), background: String::new(), style: "plain".into() };
+        let info = ShellInfo { hook: Some(Ok(Status::Disconnected)), segments: Some(Ok(vec![seg(0, 0, false, "path"), seg(0, 1, false, "text"), seg(1, 0, true, "time")])), palette: vec![("fg".into(), 0x112233)] };
+        let rows = build(Section::Prompt, "", &cfg, &km, &HashSet::new(), &info);
+        assert_eq!(rows[1].kind, RowKind::Button(Btn::Profile));
+        assert_eq!(rows[1].label, "Connect to my profile");
+        // Con el tema, los segmentos no se editan (una nota lo dice).
+        assert!(!rows.iter().any(|r| matches!(r.kind, RowKind::Seg { .. })));
+        assert!(rows.iter().any(|r| r.kind == RowKind::Note && r.label == "Segments"));
+        cfg.prompt.engine = crate::config::sections::shell::Engine::Custom;
+        cfg.prompt_show.time = false;
+        let open: HashSet<String> = ["seg:0.0+".to_string()].into();
+        let rows = build(Section::Prompt, "", &cfg, &km, &open, &info);
+        let segs: Vec<&Row> = rows.iter().filter(|r| matches!(r.kind, RowKind::Seg { .. })).collect();
+        assert_eq!(segs.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["Folder", "Text", "Time"]);
+        assert!(segs[2].help.starts_with("hidden"));
+        let at = rows.iter().position(|r| r.id() == "seg:0.0+").unwrap();
+        assert_eq!(rows[at + 1].label, "Shown");
+        assert!(matches!(&rows[at + 1].kind, RowKind::Edit { target: Target::Setting(s), .. } if s.key == "prompt.show.path"));
+        assert_eq!(rows[at + 2].kind, RowKind::SegField { block: 0, index: 0, field: SegField::Template });
+        assert!(rows.iter().any(|r| r.kind == RowKind::Button(Btn::AddSegment(1))));
+        assert_eq!(info.color("p:fg"), Some(0x112233));
+        assert_eq!(info.color("#010203"), Some(0x010203));
+        assert_eq!(info.color("transparent"), None);
+        // Conectado: el boton desconecta; y se encuentra buscando.
+        let info = ShellInfo { hook: Some(Ok(Status::Connected)), ..Default::default() };
+        let rows = build(Section::Prompt, "connect profile", &cfg, &km, &HashSet::new(), &info);
+        assert!(rows.iter().any(|r| r.kind == RowKind::Button(Btn::Profile) && r.label == "Disconnect from my profile"), "{rows:?}");
     }
 
     /// Cada opcion del registro (las de todos los paquetes) tiene su fila en su seccion, y esa
@@ -600,7 +802,7 @@ mod tests {
             if matches!(s.key, "keys" | "profile") {
                 continue;
             }
-            let rows = build(s.section, "", &cfg, &km, &HashSet::new());
+            let rows = build(s.section, "", &cfg, &km, &HashSet::new(), &ShellInfo::default());
             let found = rows.iter().any(|r| match &r.kind {
                 RowKind::Edit { target, .. } | RowKind::Add(target) => std::ptr::eq(target.setting(), s),
                 _ => false,

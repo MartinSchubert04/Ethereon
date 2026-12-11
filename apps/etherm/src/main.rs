@@ -114,6 +114,8 @@ const TIMER_HOTKEY: usize = 5;
 const TIMER_SAVE: usize = 6;
 /// Animacion de settings o de la paleta al abrirse.
 const TIMER_ANIM: usize = 7;
+/// La muestra de settings pide el prompt a oh-my-posh (150 ms despues del ultimo cambio).
+const TIMER_PREVIEW: usize = 8;
 /// Lo maximo que se espera a que ConPTY termine un cuadro suyo antes de dibujar (ver
 /// `request_frame`); sus cuadros tardan hasta ~3.5 ms en llegar enteros aca.
 const PAINT_WAIT: Duration = Duration::from_millis(6);
@@ -1267,6 +1269,7 @@ impl App {
                 }
                 self.render();
             }
+            TIMER_PREVIEW => self.prompt_preview(),
             _ => {}
         }
     }
@@ -1799,6 +1802,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_SETTINGS_WAKE => with_app(|a| {
             a.palette_fonts();
             a.settings_fonts();
+            a.prompt_arrived();
             a.render();
         }),
         WM_TEST if test_mode() => with_app(|a| a.on_test(wp.0, lp.0)),
