@@ -75,6 +75,29 @@ pub fn builtins() -> impl Iterator<Item = &'static Builtin> {
     [&ETHEREON_NEOVIM, &DARK_PLUS].into_iter().chain(TERMSCHEMES.iter())
 }
 
+/// Todos los esquemas que se pueden elegir: id, nombre y colores. Los de adentro, las paletas de
+/// athanor (en vivo si esta `palettes.json`) y, con `config_dir`, los archivos de `schemes/`.
+pub fn catalog(config_dir: Option<&Path>) -> Vec<(String, String, Palette)> {
+    let mut out: Vec<(String, String, Palette)> = builtins().map(|b| (b.id.to_string(), b.name.to_string(), b.palette())).collect();
+    let athanor = std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join(".config").join("athanor"));
+    for b in ATHANOR.iter() {
+        let live = athanor.as_deref().and_then(|d| find(b.id, Some(d), None).ok());
+        out.push((b.id.to_string(), format!("athanor {}", b.name), live.unwrap_or_else(|| b.palette())));
+    }
+    if let Some(dir) = config_dir {
+        let mut files: Vec<_> = std::fs::read_dir(dir.join("schemes")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml")).collect();
+        files.sort();
+        for f in files {
+            let Some(id) = f.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+            let Ok(text) = std::fs::read_to_string(&f) else { continue };
+            let Ok(p) = parse_user(&text) else { continue };
+            let name = text.parse::<toml::Table>().ok().and_then(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_string)).unwrap_or_else(|| id.clone());
+            out.push((id, name, p));
+        }
+    }
+    out
+}
+
 pub fn hex(s: &str) -> Option<u32> {
     let h = s.trim().trim_start_matches('#');
     if !matches!(h.len(), 6 | 8) || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
