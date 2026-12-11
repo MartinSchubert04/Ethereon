@@ -33,6 +33,7 @@ for line in open(sys.argv[1], encoding="utf-8"):
 metrics = [
     ("a first frame", lambda r: r["marks"].get("first-present") if "marks" in r and "first-present" in r["marks"] else r.get("show")),
     ("window shown", lambda r: r.get("show")),
+    ("composed", lambda r: r.get("marks", {}).get("first-composed")),
     ("b splash", lambda r: r["marks"].get("splash-shown", r["seen"].get("splash"))),
     ("prompt", lambda r: r["marks"].get("prompt-shown", r["seen"].get("prompt"))),
     ("c prompt+key", lambda r: r["marks"].get("echo-shown", r["seen"].get("echo"))),
@@ -48,6 +49,7 @@ for name, rs in rows.items():
     for r in rs:
         for n in r["note"].split():
             notes[n] += 1
-        if name == "spare" and "handed-off" not in r["marks"]:
+        # El repuesto reinicia el archivo de fases al mostrarse: su marca es spare-go.
+        if name == "spare" and not {"handed-off", "spare-go"} & set(r.get("marks", {})):
             notes["no-spare"] += 1
     print(f"{name:<12} {len(rs):>3} " + " ".join(f"{c:>19}" for c in cells) + "  " + " ".join(f"{k}={v}" for k, v in notes.items()))
