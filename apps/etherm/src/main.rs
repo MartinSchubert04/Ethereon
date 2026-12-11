@@ -351,6 +351,8 @@ impl App {
         if let Some(e) = self.embed.as_mut() {
             if e.orphan || (!e.visible && e.drawn) {
                 e.stale = true;
+                // Titulo y campana igual le llegan a Ethereon.
+                self.after_output();
                 return;
             }
             e.drawn = true;
@@ -474,8 +476,11 @@ impl App {
         let t = &self.tabs[self.active];
         if t.shared.title_dirty.swap(false, Ordering::AcqRel) {
             let raw = t.shared.title.lock().unwrap().clone();
-            if let (Some(e), Some(title)) = (self.embed.as_ref(), raw.as_ref()) {
-                embed::emit(embed::Ev::Title { id: e.id, title: title.clone() });
+            if let (Some(e), Some(title)) = (self.embed.as_mut(), raw.as_ref()) {
+                if e.title.as_ref() != Some(title) {
+                    e.title = Some(title.clone());
+                    embed::emit(embed::Ev::Title { id: e.id, title: title.clone() });
+                }
             }
             let title = raw.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Etherm".into());
             unsafe {

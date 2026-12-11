@@ -399,8 +399,9 @@ pub struct Pane {
     pub orphan: bool,
     /// El proximo WM_SETFOCUS lo pidio Ethereon (`focus`): no se le avisa.
     pub quiet_focus: bool,
-    /// La ultima carpeta avisada (`cwd`).
+    /// La ultima carpeta avisada (`cwd`) y el ultimo titulo (`title`).
     pub cwd: Option<String>,
+    pub title: Option<String>,
 }
 
 /// Lo que el host recuerda de cada panel.
@@ -621,7 +622,7 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         look_profile: None,
         dropdown: false,
         comparing: false,
-        embed: Some(Pane { id, visible, drawn: false, stale: false, orphan: false, quiet_focus: false, cwd: None }),
+        embed: Some(Pane { id, visible, drawn: false, stale: false, orphan: false, quiet_focus: false, cwd: None, title: None }),
     };
     let app = Rc::new(RefCell::new(app));
     crate::set_app(hwnd, Some(app.clone()));

@@ -268,6 +268,18 @@ fn main() {
     t.pause(800);
     capture(a, &out.join("1-two-panes.png"));
 
+    // 1b. Settings de Etherm adentro del panel 2 (WM_APP+20: 1 abre, 4 cierra).
+    let pane2 = HWND(r2.1["hwnd"].as_u64().unwrap() as usize as *mut _);
+    unsafe {
+        let _ = PostMessageW(Some(pane2), WM_APP + 20, WPARAM(1), LPARAM(0));
+    }
+    t.pause(600);
+    capture(a, &out.join("1b-settings-in-pane.png"));
+    unsafe {
+        let _ = PostMessageW(Some(pane2), WM_APP + 20, WPARAM(4), LPARAM(0));
+    }
+    t.pause(200);
+
     // 2. Mover y agrandar el 2; un agujero en el 1 (como un menu de Ethereon encima).
     t.send(serde_json::json!({ "op": "bounds", "id": 2, "rect": [500, 300, 560, 330] }));
     t.send(serde_json::json!({ "op": "bounds", "id": 2, "rect": [540, 260, 520, 380] }));
@@ -280,6 +292,32 @@ fn main() {
     t.send(serde_json::json!({ "op": "holes", "id": 1, "rects": [] }));
     t.pause(400);
     capture(a, &out.join("3-hidden.png"));
+
+    // 3b. Atajos de Ethereon (`keys`): se mandan como en las pruebas de Etherm (WM_APP+20 con
+    // ETHERM_TEST=1: tecla y modificadores, sin teclas de verdad). Campana y codigos de salida.
+    let pane1 = HWND(r1.1["hwnd"].as_u64().unwrap() as usize as *mut _);
+    let key = |vk: usize, mods: usize| unsafe {
+        let _ = PostMessageW(Some(pane1), WM_APP + 20, WPARAM(3), LPARAM((vk | mods << 16) as isize));
+    };
+    key(0x54, 2); // Ctrl+T
+    key(0x27, 3); // Ctrl+Shift+Right
+    key(0x54, 3); // Ctrl+Shift+T: no es de Ethereon, va a la shell
+    let k1 = t.wait(2000, |v| v["ev"] == "key" && v["chord"] == "Ctrl+T");
+    let k2 = t.wait(2000, |v| v["ev"] == "key" && v["chord"] == "Ctrl+Shift+ArrowRight");
+    let k3 = t.wait(300, |v| v["ev"] == "key" && v["id"] == 1);
+    notes.push(format!("keys: Ctrl+T {}, Ctrl+Shift+Right {}, Ctrl+Shift+T not forwarded {}", k1.is_some(), k2.is_some(), k3.is_none()));
+    t.send(serde_json::json!({ "op": "input", "id": 2, "text": "[char]7\r" }));
+    let bell = t.wait(5000, ev("bell", 2));
+    notes.push(format!("bell from pane 2 (hidden): {}", bell.is_some()));
+    t.send(serde_json::json!({ "op": "open", "id": 3, "shell": "cmd", "rect": [20, 420, 400, 200], "visible": false }));
+    t.wait(10_000, ev("ready", 3));
+    t.send(serde_json::json!({ "op": "input", "id": 3, "text": "exit 3\r" }));
+    let ex = t.wait(5000, ev("exit", 3));
+    notes.push(format!("exit of pane 3: {}", ex.map(|e| e.1.to_string()).unwrap_or("NONE".into())));
+    t.send(serde_json::json!({ "op": "close", "id": 3 }));
+    t.send(serde_json::json!({ "op": "bounds", "id": 99, "rect": [0, 0, 1, 1] }));
+    let e99 = t.wait(2000, |v| v["ev"] == "error" && v["id"] == 99);
+    notes.push(format!("error for an unknown pane: {}", e99.map(|e| e.1.to_string()).unwrap_or("NONE".into())));
 
     // 4. Cuanto tarda un panel con el host andando: 10 seguidos (ocultos) y se cierran.
     let mut times = Vec::new();
