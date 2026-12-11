@@ -35,6 +35,6 @@ done, the reason is measured and written down, not assumed.
 | Step | State |
 |---|---|
 | 1 | Done |
-| A | Running |
+| A | Done, merged (splash.rs, sysinfo.rs; ~3 ms debug). Note: splash.ps1 has a `[Math]::Min(1, $x)` integer-overload bug that makes every day 12 h; copied on purpose so both agree |
 | B | Running |
 | C | Running |
