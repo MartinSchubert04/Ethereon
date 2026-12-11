@@ -187,6 +187,9 @@ pub struct Geom {
     pub s: f32,
     pub w: u32,
     pub h: u32,
+    /// Un panel de modo embed (embed.rs): sin barra, sin margen ni borde de panel; la ventana es
+    /// el panel entero y adentro solo va el relleno (`window.padding_*`).
+    pub bare: bool,
 }
 
 impl Geom {
@@ -200,11 +203,17 @@ impl Geom {
     }
 
     pub fn bar_height(&self) -> u32 {
+        if self.bare {
+            return 0;
+        }
         self.px(BAR) as u32
     }
 
     /// El panel de la terminal (con su borde), x0 y0 x1 y1.
     pub fn panel(&self) -> [f32; 4] {
+        if self.bare {
+            return [0.0, 0.0, self.w as f32, self.h as f32];
+        }
         let (pane, _) = pads();
         let m = self.px(pane);
         let top = self.px(BAR + pane);
@@ -215,7 +224,7 @@ impl Geom {
     pub fn grid(&self) -> [u32; 4] {
         let (_, pad) = pads();
         let p = self.panel();
-        let b = self.hair();
+        let b = if self.bare { 0.0 } else { self.hair() };
         let x0 = p[0] + b + self.px(pad[3]);
         let y0 = p[1] + b + self.px(pad[0]);
         let x1 = (p[2] - b - self.px(pad[1])).max(x0);

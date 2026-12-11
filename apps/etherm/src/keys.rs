@@ -280,7 +280,7 @@ pub fn key_name(vk: u16, id: bool) -> Option<String> {
     }
 }
 
-fn key_from(name: &str) -> Option<u16> {
+pub(crate) fn key_from(name: &str) -> Option<u16> {
     let b = name.as_bytes();
     if b.len() == 1 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) {
         return Some(b[0].to_ascii_uppercase() as u16);

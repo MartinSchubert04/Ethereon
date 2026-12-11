@@ -430,11 +430,6 @@ impl Prepared {
             ui,
         }
     }
-
-    /// Dibuja con WARP (Direct3D por software).
-    pub fn warp(&self) -> bool {
-        self.warp
-    }
 }
 
 /// Las letras compartidas de esta fuente y escala: las de otro panel o unas nuevas (que quedan en
