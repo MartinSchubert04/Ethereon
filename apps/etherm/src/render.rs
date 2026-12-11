@@ -204,8 +204,9 @@ struct Fonts {
     formats: [IDWriteTextFormat; 4],
     metrics: Metrics,
     aliased: bool,
-    /// Bloques y lineas de caja a mano (`glyphs.rs`), con lineas de `scale` pixeles por pixel CSS.
-    custom: bool,
+    /// Como xterm.js (`Style::xterm`): bloques y lineas de caja a mano (`glyphs.rs`, con lineas de
+    /// `scale` pixeles por pixel CSS) e imagenes suavizadas.
+    xterm: bool,
     scale: f32,
     /// Con xterm: parametros para dibujar la cobertura de ClearType tal cual (gamma 1, sin
     /// contraste); el gamma de Chromium lo pone el shader.
@@ -460,7 +461,7 @@ impl Renderer {
                 let x = (slot % self.atlas.cols) * m.cell_w;
                 let y = (slot / self.atlas.cols) * m.cell_h;
                 let mut chars = text.chars();
-                if let (true, false, Some(c), None) = (self.fonts.custom, wide, chars.next(), chars.next()) {
+                if let (true, false, Some(c), None) = (self.fonts.xterm, wide, chars.next(), chars.next()) {
                     if crate::glyphs::is_custom(c) {
                         if let Some(a) = crate::glyphs::draw(c, m.cell_w, m.cell_h, self.fonts.scale) {
                             custom.push((x, y, a));
@@ -554,7 +555,7 @@ impl Renderer {
             self.ctx.Map(cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map))?;
             std::ptr::copy_nonoverlapping(cells.as_ptr(), map.pData as *mut GpuCell, cells.len());
             self.ctx.Unmap(cbuf, 0);
-            let xterm = self.fonts.custom;
+            let xterm = self.fonts.xterm;
             let consts = Consts {
                 text: self.fonts.cleartype.is_some() as u32,
                 img_smooth: xterm as u32,
@@ -723,7 +724,7 @@ const JBM: [&[u8]; 2] = [include_bytes!("../fonts/JetBrainsMono-Regular-latin.wo
 const JBM_EXT: [&[u8]; 2] = [include_bytes!("../fonts/JetBrainsMono-Regular-latin-ext.woff2"), include_bytes!("../fonts/JetBrainsMono-Bold-latin-ext.woff2")];
 const SYMBOLS: &[u8] = include_bytes!("../../desktop/src/fonts/SymbolsNerdFontMono-Regular.ttf");
 
-pub struct Embedded {
+struct Embedded {
     /// JetBrains Mono (latin, regular y negrita) y Symbols Nerd Font Mono.
     main: IDWriteFontCollection,
     /// JetBrains Mono latin-ext: la misma familia en otra coleccion (en una sola, DirectWrite se
@@ -910,7 +911,7 @@ unsafe fn make_fonts(dw: &IDWriteFactory2, emb: Option<&Embedded>, style: &Style
         make(DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC)?,
     ];
     let cleartype = if style.xterm { dw.CreateCustomRenderingParams(1.0, 0.0, 0.0, 1.0, DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_GRID_FIT_MODE_DEFAULT).ok().and_then(|p| p.cast().ok()) } else { None };
-    Ok(Fonts { formats, metrics, aliased: style.aliased, custom: style.xterm, scale, cleartype })
+    Ok(Fonts { formats, metrics, aliased: style.aliased, xterm: style.xterm, scale, cleartype })
 }
 
 // --- Interfaz: barra de titulo, pestañas y el panel de la terminal ---

@@ -64,7 +64,8 @@ checks those files every 250 ms and reloads like Windows Terminal does.
 
 The fonts are embedded in the exe (JetBrains Mono latin and latin-ext, regular and bold, as woff2 from
 `@fontsource/jetbrains-mono`, OFL; Symbols Nerd Font Mono from `apps/desktop/src/fonts`, MIT), so
-nothing has to be installed. Loading them costs about 3 ms (once per renderer).
+nothing has to be installed. Loading them costs about 3.5 ms (once per renderer: 2 ms unpacking the
+four woff2, 1 ms building the collections; Symbols Nerd Font Mono is read in place, not copied).
 
 What makes it look like xterm.js in Chromium rather than like a native terminal:
 
