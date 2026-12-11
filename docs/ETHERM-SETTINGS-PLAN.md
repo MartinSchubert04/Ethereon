@@ -710,6 +710,76 @@ Per package:
 | C | Tests: user rules (group, case, shells filter), rule tester spans, hint labels (deterministic, nearest-first, no label is a prefix of another), link templates, delimiter/smart selection, paste sanitizer drops `ESC[201~`, executables are never opened. Captures: hints mode on the Sample |
 | D | Golden files: `etherm.ps1` from fixture TOMLs; default config → no `Set-PSReadLine*` lines; escaping cases; omp JSON roundtrip keeps unknown fields; preview runner timeout. With `bench/profile-etherm.ps1` + hook: prompt-on-screen delta ≤ 5 ms (`bench/series.ps1`); reapply chord at an idle prompt changes the PSReadLine colors in a capture; a busy tab gets it after its command ends |
 
+### 8.6 A1 handoff
+
+A1 is on `etherm-settings` (commits `Etherm settings A1: ...`). Behavior is the same as `etherm-v0.3.0`
+(G1/G2 captures identical; the only exception is the splash picture, which is random per launch). The
+`config` startup phase is ~0.05 ms: `load_all` runs on a thread from the top of `run()` and the window
+joins it right before the shell (`trace::mark("config-start")` / `"config"`).
+
+**What exists**
+
+| Where | API |
+|---|---|
+| `config/mod.rs` | `Config` (one field per table: `appearance font cursor window tabs titlebar terminal selection paste highlight highlight_groups highlight_tones links hints search keys hotkey startup profiles prompt psreadline`), `Palette`, `Style` (+ `font_differs`), `config_dir()` (`ETHERM_CONFIG_DIR` or `~/.config/etherm`), `load_all(prev) -> Loaded { cfg, style, issues, watch }` (a file with errors gives `prev` or defaults, plus the issues), `Loaded::message()`, `Watch::stamp()`, `load() -> (Config, Style)`, `diff(a, b) -> (Apply, Vec<&str>)`, `effective(cfg, profile)` (stub: returns `cfg`) |
+| `config/schema.rs` | `Value`, `Field` (bool, ints, f32/f64, String, `Vec<String>`, `Value`, `ColorRef`, `choice!` enums, `Auto<T>`), `Auto<T> { Preset, Set(T) }` (`"auto"` in TOML; `.or(preset)`, `.get()`), `choice!`, `Kind`, `Apply` (`PALETTE FONT GRID CHROME HIGHLIGHT KEYS WINDOW SHELL NEW_TABS HOTKEY RESTART`), `Section` (15 drawer sections), `Setting { key, section, label, help, kind, default, get, set, apply, since }`, `settings!` |
+| `config/sections/mod.rs` | `all()`: every `Setting`, in `--print-config` order |
+| `config/file.rs` | `FILE`, `lookup(key)`, `parse(text) -> (Config, Vec<Issue>)` (unknown key = warning, bad value or syntax = error, with line:col), `print_config(cfg, defaults)`, `Doc::{open, from_text, text, get, set, remove, save}` (`toml_edit`: keeps comments and unknown keys; setting a default removes the key; `save` writes `.tmp` + rename) |
+| `config/presets.rs` | `Env::from_env()`, `resolve(cfg, env) -> Resolved { style, athanor, scheme_file, problems }`; `auto` = v0.3.0's `load()` exactly |
+| `config/schemes.rs` | `builtins()` (51 from `termschemes.json` + Ethereon Neovim + Dark+ + `athanor:*`), `find(id, athanor_dir, config_dir)`, `parse_user` (`schemes/<id>.toml`), `ColorRef` (`fg bg cursor selection dim accent ansi:N #rrggbb #rrggbbaa`), `resolve_color` |
+| `keys.rs` | `Action` (+ `id`, `parse`, `anywhere`), `ACTIONS` (TOML ids), `Chord`, `Keymap::new(&cfg)` (defaults only today) / `find(vk, mods, anywhere)`, `App::run_action(&Action) -> bool` |
+| `overlay.rs` | `Frame`, `highlight`, `search`, `link`, `hints` (stub), `panels` (search bar, HUD, the config notice line, exit message) |
+| `hints.rs` | `Hints` (empty), `ViewState::hints` (always `None`) |
+| `shell/mod.rs` | `write(&Config) -> io::Result<()>`, `reapply(&Session)` (both no-ops) |
+| `highlight.rs` | `for_shell(shell_name, &Config) -> Highlighter`, `profile(shell_name)` |
+| `chrome.rs` | `Chrome::build(…, maximized, cfg: &Config, out)` (`cfg` unused yet) |
+| `main.rs` | `App { cfg, watch, stamp, notice, keymap, … }`, `reload_config` (250 ms timer), `App::apply(&old_cfg, style)`, `set_notice`; `--print-config [--defaults] [file]` (PowerShell does not redirect a GUI app's stdout: pass a file) |
+
+**Adding a setting.** One line in the section file you own; nothing shared changes:
+
+```rust
+// sections/appearance.rs, inside `pub struct Cursor in cursor, section Cursor { … }`
+shape: CursorShape = CursorShape::Block, Kind::Choice(CursorShape::CHOICES), apply CHROME,
+    "Shape", "Block, bar or underline.";
+```
+
+Read it where it's used (`self.cfg.cursor.shape`, or `cfg` passed down). The registry test covers
+label/help/TOML path/roundtrip for every entry automatically; `--print-config` and the drawer pick it up.
+A new table: a `pub struct X in x [as "a.b"], section S { }` block in your file plus one field line in
+`Config` (`config/mod.rs`). Lists and maps (`[[highlight.rule]]`, `[keys]`, `[profile.<name>]`) are one
+setting holding a `Value` (`Kind::List` / `Kind::Map`): a key that matches a setting takes the whole
+subtree. Root-level keys use `as ""` (key = field name). Settings carried by `Style` (palette, fonts,
+size, cell metrics) go through `presets::resolve`; everything else is read from `Config` directly.
+
+**Apply.** On reload `App::apply` computes `diff(old, new)` and does each step once: a `Style` change
+→ palettes, caption, menus and `set_font()` if `font_differs`; `KEYS` → `Keymap::new`; `HIGHLIGHT` →
+rebuild highlighters of tabs that have one on; `SHELL` → `shell::write` + `shell::reapply` per tab;
+`GRID` → `fit_grid`; `GRID | CHROME | HIGHLIGHT` → render. `WINDOW`, `HOTKEY`, `NEW_TABS`, `RESTART`:
+no-op hooks (A2/B fill them).
+
+**Ownership after A1** (§8.2 plus the new files): A2 `main.rs`, `keys.rs`, `ui.rs`, `config/{mod,schema,file,presets,schemes,schemes_gen}.rs`,
+`config/sections/{mod,window}.rs`, `scripts/gen-schemes.py`; B `render.rs`, `view.rs`, `chrome.rs`,
+`os.rs`, `sections/appearance.rs` (adds `Style` fields and lines in `presets::resolve`: append-only,
+A2 reviews); C `overlay.rs`, `links.rs`, `hints.rs`, `search.rs`, `select.rs`, `paste.rs`, `bell.rs`,
+`highlight.rs`, `marks.rs`, `emu.rs`, `sections/terminal.rs` (new `Action`s appended to `keys.rs`);
+D `shell/*`, `sections/shell.rs`.
+
+**Hooks per package**
+
+- **B**: `chrome.build(…, &self.cfg, …)` is already called every frame; `view::build` gets the
+  palette and `ViewState`; cursor style/blink live in `view.rs`/`main.rs` (`TIMER_BLINK`: ask A2 for
+  the one-line hook). Window cols/rows are already `Auto` settings in `[window]` (`apply RESTART`).
+- **C**: `overlay::hints` is called after `link` and before the cursor; `highlight::for_shell` is the
+  only place highlighters are built (startup thread, new tab, toggle, reload). Bell: `App::on_bell`.
+  Selection: `select_press/drag/release`, `right_click`, `copy`. Paste: `App::paste`. Search:
+  `search_open/close/key/char/paste`. Wheel lines and key → search wiring are in `main.rs`: ask A2.
+- **D**: fill `shell::write` / `shell::reapply`; they already run on any `apply SHELL` change.
+- **A2**: profiles via `config::effective`; `Keymap::new` reads `[keys]`; the drawer reads
+  `sections::all()` and writes through `file::Doc` (the watcher then reloads like any edit).
+
+**Testing.** `ETHERM_CONFIG_DIR=<temp dir>` for every test window (never the user's folder).
+`etherm --print-config --defaults <dir>\etherm.toml` gives the all-defaults file for G2.
+
 ## 9. Sources
 
 Windows Terminal 1.24/1.25 release posts (devblogs.microsoft.com/commandline), Ghostty config reference

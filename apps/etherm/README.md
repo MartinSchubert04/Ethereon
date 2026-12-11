@@ -70,8 +70,11 @@ splash check for `Etherm` to pick the athanor theme and show the engraving with 
 
 ## Style
 
-Read from `~/.config/athanor` (`theme`, `palette`, `palettes.json`), the files `theme` writes. Etherm
-checks those files every 250 ms and reloads like Windows Terminal does.
+Read from `~/.config/athanor` (`theme`, `palette`, `palettes.json`), the files `theme` writes, unless
+`~/.config/etherm/etherm.toml` says otherwise (`etherm --print-config --defaults <file>` writes the
+commented reference; `ETHERM_CONFIG_DIR` points elsewhere, which tests use). Etherm checks those files
+every 250 ms and reloads like Windows Terminal does; a mistake in `etherm.toml` keeps the previous
+settings and shows `etherm.toml:line:col: ...` at the bottom of the grid.
 
 - **athanor theme (default)**: the terminal looks like Ethereon's with its Neovim theme
   (`[data-theme="neovim"]` in `apps/desktop/src/styles/themes.css`, xterm.js options in
@@ -117,7 +120,7 @@ Windows Terminal reads them too and Ethereon ignores them, so nothing changes th
 
 - a thin line in the left margin at each prompt: gray while there is no result (the current prompt,
   a running command, an empty line), green when the command ended with 0, red otherwise. The colors
-  are the palette's (`dim`, ANSI green, ANSI red; `Palette::mark` in `config.rs`);
+  are the palette's (`dim`, ANSI green, ANSI red; `Palette::mark` in `config/mod.rs`);
 - the same marks on the scrollbar while it is visible;
 - Ctrl Up / Ctrl Down to jump between prompts, and a click on a mark to select its command's output.
 
@@ -158,7 +161,10 @@ mouse leave tracking is off there, so hover can be tested with posted `WM_MOUSEM
 
 | File | What it does |
 |---|---|
-| `main.rs` | Window (frameless, hit-testing), message loop, tabs, keyboard, mouse, selection, search, zoom, timers |
+| `main.rs` | Window (frameless, hit-testing), message loop, tabs, mouse, zoom, timers, applying a reloaded config (`App::apply`) |
+| `keys.rs` | Shortcuts: `Action`, the default keymap and running an action |
+| `search.rs`, `select.rs`, `paste.rs`, `bell.rs` | Search bar, mouse selection and copy, paste, the bell |
+| `links.rs` | Links under the mouse: OSC 8 and URLs in the text |
 | `chrome.rs` | Title bar, tabs and the terminal panel: layout, colors, drawing (as quads) and what is under the mouse |
 | `session.rs` | One tab: its shell, emulation, view state and folder name |
 | `pty.rs` | Shell resolution, ConPTY, reader / writer / exit threads |
@@ -166,12 +172,15 @@ mouse leave tracking is off there, so hover can be tested with posted `WM_MOUSEM
 | `marks.rs` | Prompt marks in the window: margin lines, scrollbar marks, jump to prompt, select a command's output |
 | `tabdrag.rs` | Dragging tabs to reorder them |
 | `sixel.rs` | Sixel decoder |
-| `view.rs` | Grid -> GPU cells: colors, glyphs, selection, cursor, highlighting, search matches, panels |
+| `view.rs` | Grid -> GPU cells: colors, glyphs, selection, cursor |
+| `overlay.rs` | What goes on top of the cells: highlighting, search matches, link underline, search bar, HUD, config notice |
 | `glyphs.rs` | Box drawing, block elements and shades drawn by hand, with xterm's definitions |
-| `render.rs` | Direct3D 11 + DirectWrite: embedded fonts, glyph atlas, one pixel shader for the whole window, and a second pass of rounded rectangles plus an atlas of the bar's texts and icons |
+| `render.rs` | Direct3D 11 + DirectWrite: embedded fonts, glyph atlas, one pixel shader for the whole window |
+| `ui.rs` | The second pass: rounded rectangles plus an atlas of the bar's texts and icons |
 | `highlight.rs` | Output highlighting rules (same as Ethereon's `highlight.ts`) |
 | `input.rs` | Keys and mouse -> VT sequences |
-| `config.rs` | The style (Ethereon's Neovim terminal, the old athanor look, Dark+) |
+| `config/` | `etherm.toml`: the registry of settings (`schema.rs`, one file per area in `sections/`), reading and surgical writing (`file.rs`), presets that keep today's look (`presets.rs`: Ethereon's Neovim terminal, the old athanor look, Dark+) and color schemes (`schemes.rs`, `schemes_gen.rs` from `scripts/gen-schemes.py`) |
+| `shell/` | What Etherm hands the shell (PSReadLine, prompt); empty for now |
 | `splash.rs` | athanor's splash, native: a port of `~/.config/athanor/splash.ps1` (Windows Terminal branch) that produces the same VT bytes |
 | `sysinfo.rs` | The splash's system data with direct Win32 calls (registry, memory, disk, uptime, the shell's file version) |
 

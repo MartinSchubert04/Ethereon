@@ -35,6 +35,9 @@ pub struct ViewState {
     pub message: Option<String>,
     /// Un problema de la config (`etherm.toml:3:7: ...`), abajo a la izquierda.
     pub notice: Option<String>,
+    /// El modo pistas abierto (hints.rs, paquete C).
+    #[allow(dead_code)]
+    pub hints: Option<crate::hints::Hints>,
 }
 
 pub(crate) fn mix(a: u32, b: u32, t: f32) -> u32 {

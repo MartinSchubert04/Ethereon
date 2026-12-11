@@ -24,6 +24,7 @@ mod config;
 mod emu;
 mod glyphs;
 mod highlight;
+mod hints;
 mod hotkey;
 mod input;
 mod keys;
@@ -570,6 +571,7 @@ impl App {
             hud: None,
             message: None,
             notice: self.notice.clone(),
+            hints: None,
         }
     }
 
@@ -1737,7 +1739,7 @@ fn run() -> Result<(), String> {
     // 2. La shell de la primera pestaña: avisa a la ventana cuando exista (Target).
     let target = Target::later();
     let notice = loaded.message();
-    let v = ViewState { focused: true, cursor_on: true, link: None, search: None, highlighter: None, hud: None, message: None, notice: notice.clone() };
+    let v = ViewState { focused: true, cursor_on: true, link: None, search: None, highlighter: None, hud: None, message: None, notice: notice.clone(), hints: None };
     let mut first = Session::spawn(0, shell.clone(), cwd.as_deref(), cols, rows, style.palette.clone(), v, target.clone(), WM_WAKE, WM_EXIT, Some(Box::new(move || splash.wait())))?;
     trace::mark("shell-started");
     // 3. Direct3D, DirectWrite y los atlas, con la escala del monitor principal (donde abre la ventana).
