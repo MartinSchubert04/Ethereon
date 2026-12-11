@@ -101,6 +101,10 @@ pub struct Config {
     pub links: terminal::Links,
     pub hints: terminal::Hints,
     pub search: terminal::Search,
+    // Paquete C: campana, duracion de los comandos y disparadores.
+    pub bell: terminal::Bell,
+    pub commands: terminal::Commands,
+    pub triggers: terminal::Triggers,
     pub keys: window::Keys,
     pub hotkey: window::Hotkey,
     pub startup: window::Startup,

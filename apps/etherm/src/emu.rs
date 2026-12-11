@@ -14,13 +14,21 @@
 //!   grilla, igual que las imagenes: un caracter de ancho cero (plano 16, privado) en la primera
 //!   celda que se escribe despues de `A`. Asi se desplaza, pasa al historial, se acomoda al cambiar
 //!   el ancho y se borra con `Clear-Host` sin seguimiento aparte. `D` le pone el resultado (bien o
-//!   mal) a la marca del prompt anterior.
+//!   mal) a la marca del prompt anterior. Con `C` antes de `D` (oh-my-posh lo manda al apretar
+//!   Enter) tambien se sabe cuanto tardo: la duracion y el codigo van en una tabla y la marca lleva
+//!   otro caracter de ancho cero con su numero (`STAMP_BASE`), asi la duracion viaja con el prompt
+//!   (overlay.rs la muestra al costado si `[commands] show_time` lo pide).
+//!
+//! Lo que dice la config (`Options`: historial, separadores de palabras, OSC 52, disparadores)
+//! esta en una copia global que lee cada `Emu` nueva; `App::output_apply` la cambia y se la pasa a
+//! las abiertas. Los disparadores (`[[triggers.rule]]`) miran las lineas nuevas en el hilo que lee la
+//! shell y avisan a la ventana por `Shared::events`: nunca ejecutan nada.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::index::{Column, Line};
@@ -29,8 +37,101 @@ use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Color, Handler, NamedColor, Processor, Rgb, StdSyncHandler};
 use alacritty_terminal::grid::Dimensions;
 
+use crate::config::sections::terminal::{has_capitals, Case, CmdInfo, HintAction, Osc52};
 use crate::config::Palette;
 use crate::sixel;
+
+/// Lo de la config que usa la emulacion. Se arma una vez por cambio (`set_options`).
+#[derive(Debug)]
+pub struct Options {
+    pub scrollback: usize,
+    pub delimiters: String,
+    pub osc52: bool,
+    pub show_time: CmdInfo,
+    pub min_time: Duration,
+    /// Disparadores prendidos: expresion y acciones (`trig::*`), y todas juntas.
+    pub triggers: Vec<(regex::Regex, u8)>,
+    pub trigger_set: Option<regex::RegexSet>,
+    /// `[links]` (links.rs los lee al pasar el mouse, sin la config a mano).
+    pub links: bool,
+    pub link_paths: bool,
+    pub link_rules: Vec<(regex::Regex, String)>,
+    pub editor: String,
+    /// `[hints] action` (para la barra del modo pistas).
+    pub hint_action: HintAction,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            scrollback: 10_000,
+            delimiters: alacritty_terminal::term::SEMANTIC_ESCAPE_CHARS.to_string(),
+            osc52: true,
+            show_time: CmdInfo::Off,
+            min_time: Duration::ZERO,
+            triggers: Vec::new(),
+            trigger_set: None,
+            links: true,
+            link_paths: false,
+            link_rules: Vec::new(),
+            editor: String::new(),
+            hint_action: HintAction::Copy,
+        }
+    }
+}
+
+impl Options {
+    pub fn from_config(cfg: &crate::config::Config) -> Options {
+        let list: Vec<&crate::config::sections::terminal::Trigger> = cfg.triggers.rule.0.iter().filter(|t| t.enabled).collect();
+        // El conjunto no ve el caso con que se compilo cada una: va en la fuente.
+        let srcs: Vec<String> = list
+            .iter()
+            .map(|t| {
+                let ci = match t.case {
+                    Case::Smart => !has_capitals(&t.regex),
+                    Case::Sensitive => false,
+                    Case::Insensitive => true,
+                };
+                if ci { format!("(?i:{})", t.regex) } else { t.regex.clone() }
+            })
+            .collect();
+        Options {
+            scrollback: cfg.terminal.scrollback,
+            delimiters: cfg.selection.word_delimiters.clone(),
+            osc52: cfg.terminal.osc52 == Osc52::Write,
+            show_time: cfg.commands.show_time,
+            min_time: Duration::from_secs_f32(cfg.commands.min_time_s.clamp(0.0, 1e6)),
+            triggers: list.iter().map(|t| (t.re.clone(), t.action)).collect(),
+            trigger_set: if srcs.is_empty() { None } else { regex::RegexSet::new(&srcs).ok() },
+            links: cfg.links.enabled,
+            link_paths: cfg.links.paths,
+            link_rules: cfg.links.rule.0.iter().filter(|r| r.enabled).map(|r| (r.re.clone(), r.url.clone())).collect(),
+            editor: cfg.links.editor.clone(),
+            hint_action: cfg.hints.action,
+        }
+    }
+}
+
+static OPTIONS: Mutex<Option<Arc<Options>>> = Mutex::new(None);
+
+/// Las opciones de ahora (las que toma cada `Emu` nueva).
+pub fn options() -> Arc<Options> {
+    OPTIONS.lock().unwrap().get_or_insert_with(Default::default).clone()
+}
+
+/// Cambia las opciones (al arrancar y al recargar la config).
+pub fn set_options(cfg: &crate::config::Config) -> Arc<Options> {
+    let o = Arc::new(Options::from_config(cfg));
+    *OPTIONS.lock().unwrap() = Some(o.clone());
+    o
+}
+
+/// Avisos del hilo de la shell a la ventana, en `Shared::events`.
+pub mod ev {
+    /// Termino un comando con duracion conocida (`Shared::done`).
+    pub const DONE: u8 = 16;
+    // 1..8: acciones de disparadores (`config::sections::terminal::trig`).
+}
 
 /// Primer caracter de las celdas de imagen (plano 16, uso privado: ninguna fuente lo usa).
 pub const IMAGE_BASE: u32 = 0x100000;
@@ -48,6 +149,10 @@ pub struct Shared {
     pub clipboard: Mutex<Option<String>>,
     pub palette: Mutex<Palette>,
     pub size: Mutex<WindowSize>,
+    /// Disparadores que coincidieron y comandos terminados (`ev::*` y `trig::*`).
+    pub events: AtomicU8,
+    /// El ultimo comando terminado: codigo y duracion.
+    pub done: Mutex<Option<(i64, Duration)>>,
 }
 
 impl Shared {
@@ -59,6 +164,8 @@ impl Shared {
             clipboard: Mutex::new(None),
             palette: Mutex::new(palette),
             size: Mutex::new(WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 }),
+            events: AtomicU8::new(0),
+            done: Mutex::new(None),
         }
     }
 }
@@ -91,7 +198,8 @@ impl EventListener for Listener {
             }
             Event::Bell => self.shared.bell.store(true, Ordering::Release),
             // Solo copiar (OSC 52): pegar desde una secuencia dejaria que un programa lea el portapapeles.
-            Event::ClipboardStore(_, s) => *self.shared.clipboard.lock().unwrap() = Some(s),
+            // `[terminal] osc52 = "off"` tampoco deja copiar.
+            Event::ClipboardStore(_, s) if options().osc52 => *self.shared.clipboard.lock().unwrap() = Some(s),
             Event::ColorRequest(i, fmt) => {
                 let p = self.shared.palette.lock().unwrap().clone();
                 let c = match i {
@@ -167,6 +275,10 @@ struct Scan {
 const MARK_BASE: u32 = 0x10FFF0;
 /// La que `A` deja en la plantilla del cursor hasta que se escribe la primera celda del prompt.
 const MARK_FRESH: char = '\u{10FFF3}';
+/// Numero de la duracion de un comando (`Emu::timing`), otro caracter de ancho cero en la celda de
+/// la marca. 4096 numeros que se reusan: los mas viejos ya salieron del historial.
+const STAMP_BASE: u32 = 0x10E000;
+const STAMPS: u32 = 4096;
 
 /// Una marca de prompt y como termino su comando.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,9 +295,40 @@ impl Mark {
     }
 }
 
-/// Si el caracter es una marca de prompt (para sacarlas del texto que se dibuja).
+/// Si el caracter es una marca de prompt o su numero de duracion (para sacarlos del texto que se
+/// dibuja).
 pub fn is_mark_char(c: char) -> bool {
-    (MARK_BASE..=MARK_FRESH as u32).contains(&(c as u32))
+    let c = c as u32;
+    (MARK_BASE..=MARK_FRESH as u32).contains(&c) || (STAMP_BASE..STAMP_BASE + STAMPS).contains(&c)
+}
+
+/// El numero de duracion de la celda (si su comando termino con `C` y `D`).
+pub fn cell_stamp(cell: &Cell) -> Option<u16> {
+    cell.extra.as_ref()?;
+    cell.zerowidth()?.iter().find_map(|&c| (c as u32).checked_sub(STAMP_BASE).filter(|n| *n < STAMPS).map(|n| n as u16))
+}
+
+/// Cuanto tardo un comando y su codigo de salida.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Timing {
+    pub took: Duration,
+    pub code: i64,
+}
+
+/// Duracion corta para mostrar: 340 ms, 2.3 s, 4m 05s, 1h 02m.
+pub fn format_duration(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else if ms < 60_000 {
+        format!("{:.1} s", d.as_secs_f64())
+    } else if ms < 3_600_000 {
+        let s = d.as_secs();
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        let m = d.as_secs() / 60;
+        format!("{}h {:02}m", m / 60, m % 60)
+    }
 }
 
 /// La marca de prompt de la celda, si tiene.
@@ -204,14 +347,15 @@ fn has_fresh(cell: &Cell) -> bool {
 }
 
 /// Cambia la marca de la celda (None la saca) y deja el resto de lo que tenia (otros caracteres de
-/// ancho cero, color de subrayado, enlace).
-fn set_cell_mark(cell: &mut Cell, mark: Option<char>) {
+/// ancho cero, color de subrayado, enlace). `stamp`: el numero de duracion que va con la marca.
+fn set_cell_mark(cell: &mut Cell, mark: Option<char>, stamp: Option<u16>) {
     let zw: Vec<char> = cell.zerowidth().unwrap_or(&[]).iter().copied().filter(|c| !is_mark_char(*c)).collect();
     let (ul, link) = (cell.underline_color(), cell.hyperlink());
     cell.extra = None;
     cell.set_underline_color(ul);
     cell.set_hyperlink(link);
-    for c in zw.into_iter().chain(mark) {
+    let stamp = stamp.and_then(|n| char::from_u32(STAMP_BASE + n as u32));
+    for c in zw.into_iter().chain(mark).chain(stamp) {
         cell.push_zerowidth(c);
     }
 }
@@ -232,6 +376,18 @@ pub struct Emu {
     marks: ((u64, usize, usize, usize), Vec<(i32, Mark)>),
     /// Las marcas de las filas que se ven en el ultimo cuadro (fila, marca); las anota view.rs.
     pub visible_marks: Vec<(usize, Mark)>,
+    /// Lo que dice la config (ver `Options`).
+    pub opts: Arc<Options>,
+    shared: Arc<Shared>,
+    /// Comandos: cuando empezo el que corre (OSC 133;C), las duraciones por numero y el ultimo.
+    cmd_start: Option<Instant>,
+    timings: Vec<Option<Timing>>,
+    next_stamp: u16,
+    pub last_stamp: Option<u16>,
+    /// Disparadores: lineas ya vistas (por su texto) y cuando sono cada uno.
+    seen: Vec<u64>,
+    seen_at: usize,
+    fired: Vec<Option<Instant>>,
 }
 
 /// Tamano de la grilla para `Term::new` y `resize`.
@@ -256,7 +412,9 @@ const SIXEL_MAX: usize = 64 << 20;
 
 impl Emu {
     pub fn new(cols: usize, rows: usize, listener: Listener) -> Self {
-        let config = Config { scrolling_history: 10_000, ..Config::default() };
+        let opts = options();
+        let config = Config { scrolling_history: opts.scrollback, semantic_escape_chars: opts.delimiters.clone(), ..Config::default() };
+        let shared = listener.shared.clone();
         Self {
             term: Term::new(config, &Size { cols, rows }, listener),
             parser: Processor::new(),
@@ -267,7 +425,30 @@ impl Emu {
             feeds: 0,
             marks: ((u64::MAX, 0, 0, 0), Vec::new()),
             visible_marks: Vec::new(),
+            opts,
+            shared,
+            cmd_start: None,
+            timings: vec![None; STAMPS as usize],
+            next_stamp: 0,
+            last_stamp: None,
+            seen: vec![0; 256],
+            seen_at: 0,
+            fired: Vec::new(),
         }
+    }
+
+    /// Opciones nuevas: el historial y los separadores de palabras van a la grilla si cambiaron.
+    pub fn configure(&mut self, o: Arc<Options>) {
+        if o.scrollback != self.opts.scrollback || o.delimiters != self.opts.delimiters {
+            self.term.set_options(Config { scrolling_history: o.scrollback, semantic_escape_chars: o.delimiters.clone(), ..Config::default() });
+        }
+        self.fired.clear();
+        self.opts = o;
+    }
+
+    /// La duracion de un comando por su numero (`cell_stamp`).
+    pub fn timing(&self, stamp: u16) -> Option<Timing> {
+        self.timings.get(stamp as usize).copied().flatten()
     }
 
     /// Las marcas de prompt de toda la grilla (historial incluido), de arriba hacia abajo: (linea,
@@ -329,6 +510,85 @@ impl Emu {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        let mut cmd = Cmd { start: self.cmd_start, next: self.next_stamp, done: Vec::new() };
+        self.feed_inner(bytes, &mut cmd);
+        self.cmd_start = cmd.start;
+        self.next_stamp = cmd.next;
+        // Comandos que terminaron: su duracion (la marca ya lleva el numero) y el aviso.
+        for (code, took, stamp) in cmd.done {
+            if let Some(n) = stamp {
+                self.timings[n as usize] = Some(Timing { took, code });
+                self.last_stamp = Some(n);
+            }
+            *self.shared.done.lock().unwrap() = Some((code, took));
+            self.shared.events.fetch_or(ev::DONE, Ordering::AcqRel);
+        }
+        if self.opts.trigger_set.is_some() {
+            self.check_triggers(bytes);
+        }
+    }
+
+    /// Las lineas que se completaron con estos bytes contra los disparadores. Solo con alguno
+    /// configurado; la pantalla alternativa (htop, vim) no cuenta.
+    fn check_triggers(&mut self, bytes: &[u8]) {
+        let Some(set) = self.opts.trigger_set.as_ref() else { return };
+        if self.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) {
+            return;
+        }
+        let n = bytes.iter().filter(|&&b| b == b'\n').count() as i32;
+        if n == 0 {
+            return;
+        }
+        let g = self.term.grid();
+        let cur = g.cursor.point.line.0;
+        let top = (cur - n).max(g.topmost_line().0);
+        let cols = g.columns();
+        let mut bits = 0u8;
+        let mut text = String::new();
+        let now = Instant::now();
+        if self.fired.len() != self.opts.triggers.len() {
+            self.fired = vec![None; self.opts.triggers.len()];
+        }
+        for l in top..cur {
+            let row = &g[Line(l)];
+            text.clear();
+            for c in 0..cols {
+                let cell = &row[Column(c)];
+                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    text.push(if cell.c == '\0' { ' ' } else { cell.c });
+                }
+            }
+            let t = text.trim_end();
+            if t.is_empty() {
+                continue;
+            }
+            // Una linea igual a una reciente (ConPTY redibuja) no vuelve a disparar.
+            let h = {
+                use std::hash::{Hash, Hasher};
+                let mut s = std::collections::hash_map::DefaultHasher::new();
+                t.hash(&mut s);
+                s.finish() | 1
+            };
+            if self.seen.contains(&h) {
+                continue;
+            }
+            self.seen[self.seen_at] = h;
+            self.seen_at = (self.seen_at + 1) % self.seen.len();
+            for i in set.matches(t).iter() {
+                // Cada disparador, como mucho uno cada 2 s.
+                if self.fired[i].is_some_and(|f| now - f < Duration::from_secs(2)) {
+                    continue;
+                }
+                self.fired[i] = Some(now);
+                bits |= self.opts.triggers[i].1;
+            }
+        }
+        if bits != 0 {
+            self.shared.events.fetch_or(bits, Ordering::AcqRel);
+        }
+    }
+
+    fn feed_inner(&mut self, bytes: &[u8], cmd: &mut Cmd) {
         let Emu { term, parser, scan, images, cwd, marking, feeds, .. } = self;
         *feeds += 1;
         let n = bytes.len();
@@ -475,7 +735,7 @@ impl Emu {
                             if rest[off] == 0x07 {
                                 parser.advance(term, &bytes[start..i]);
                                 start = i;
-                                osc(term, cwd, marking, &scan.osc);
+                                osc(term, cwd, marking, cmd, &scan.osc);
                                 scan.st = St::Ground;
                             } else {
                                 scan.st = St::OscEsc;
@@ -489,7 +749,7 @@ impl Emu {
                     }
                     parser.advance(term, &bytes[start..i]);
                     start = i;
-                    osc(term, cwd, marking, &scan.osc);
+                    osc(term, cwd, marking, cmd, &scan.osc);
                     scan.st = St::Ground;
                 }
             }
@@ -516,7 +776,7 @@ fn settle(term: &mut Term<Listener>, marking: &mut bool, force: bool) {
         for c in 0..cols {
             let cell = &mut g[Line(l)][Column(c)];
             if has_fresh(cell) {
-                set_cell_mark(cell, first.then_some(Mark::Prompt.char()));
+                set_cell_mark(cell, first.then_some(Mark::Prompt.char()), None);
                 first = false;
             }
         }
@@ -524,17 +784,18 @@ fn settle(term: &mut Term<Listener>, marking: &mut bool, force: bool) {
     if first && !force {
         return;
     }
-    set_cell_mark(&mut g.cursor.template, None);
+    set_cell_mark(&mut g.cursor.template, None, None);
     // Un ESC 7 en medio del prompt tambien guardo la plantilla con la marca.
     if has_fresh(&g.saved_cursor.template) {
-        set_cell_mark(&mut g.saved_cursor.template, None);
+        set_cell_mark(&mut g.saved_cursor.template, None, None);
     }
     *marking = false;
 }
 
-/// OSC 133;D con codigo: el resultado va en la marca del prompt anterior (la ultima de la grilla).
-/// Si esa ya tiene resultado (por ejemplo, `Clear-Host` borro el prompt de este comando), nada.
-fn finish(term: &mut Term<Listener>, ok: bool) {
+/// OSC 133;D con codigo: el resultado (y el numero de su duracion) va en la marca del prompt
+/// anterior (la ultima de la grilla). Si esa ya tiene resultado (por ejemplo, `Clear-Host` borro el
+/// prompt de este comando), nada. `true` si la puso.
+fn finish(term: &mut Term<Listener>, ok: bool, stamp: Option<u16>) -> bool {
     let g = term.grid_mut();
     let cols = g.columns();
     let mut l = g.cursor.point.line.0;
@@ -543,18 +804,29 @@ fn finish(term: &mut Term<Listener>, ok: bool) {
             let cell = &mut g[Line(l)][Column(c)];
             if let Some(m) = cell_mark(cell) {
                 if m == Mark::Prompt {
-                    set_cell_mark(cell, Some(if ok { Mark::Ok } else { Mark::Err }.char()));
+                    set_cell_mark(cell, Some(if ok { Mark::Ok } else { Mark::Err }.char()), stamp);
+                    return true;
                 }
-                return;
+                return false;
             }
         }
         l -= 1;
     }
+    false
+}
+
+/// El comando que corre (de `C` a `D`), mientras se procesan unos bytes.
+struct Cmd {
+    start: Option<Instant>,
+    /// El numero de duracion que sigue.
+    next: u16,
+    /// Los que terminaron: codigo, duracion y el numero que quedo en su marca.
+    done: Vec<(i64, Duration, Option<u16>)>,
 }
 
 /// OSC 133: marcas de la shell (ver el comentario de arriba). Otros campos (`133;A;cl=m`,
 /// `133;D;0;aid=...`) se ignoran.
-fn osc133(term: &mut Term<Listener>, marking: &mut bool, rest: &str) {
+fn osc133(term: &mut Term<Listener>, marking: &mut bool, cmd: &mut Cmd, rest: &str) {
     let mut parts = rest.split(';');
     let kind = parts.next().unwrap_or("");
     if *marking {
@@ -562,12 +834,22 @@ fn osc133(term: &mut Term<Listener>, marking: &mut bool, rest: &str) {
     }
     match kind {
         "A" => {
-            set_cell_mark(&mut term.grid_mut().cursor.template, Some(MARK_FRESH));
+            set_cell_mark(&mut term.grid_mut().cursor.template, Some(MARK_FRESH), None);
             *marking = true;
+            cmd.start = None;
         }
+        "C" => cmd.start = Some(Instant::now()),
         "D" => {
+            let took = cmd.start.take().map(|s| s.elapsed());
             if let Some(code) = parts.next().and_then(|c| c.trim().parse::<i64>().ok()) {
-                finish(term, code == 0);
+                let stamp = took.map(|_| cmd.next);
+                let placed = finish(term, code == 0, stamp);
+                if let Some(t) = took {
+                    if placed {
+                        cmd.next = ((cmd.next as u32 + 1) % STAMPS) as u16;
+                    }
+                    cmd.done.push((code, t, stamp.filter(|_| placed)));
+                }
             }
         }
         _ => {}
@@ -576,10 +858,10 @@ fn osc133(term: &mut Term<Listener>, marking: &mut bool, rest: &str) {
 
 /// OSC 7 (`file://host/C:/ruta`) y OSC 9;9 (`"C:\ruta"`): la carpeta actual de la shell. OSC 133:
 /// marcas de prompt.
-fn osc(term: &mut Term<Listener>, cwd: &mut Option<String>, marking: &mut bool, body: &[u8]) {
+fn osc(term: &mut Term<Listener>, cwd: &mut Option<String>, marking: &mut bool, cmd: &mut Cmd, body: &[u8]) {
     let s = String::from_utf8_lossy(body);
     if let Some(rest) = s.strip_prefix("133;") {
-        osc133(term, marking, rest);
+        osc133(term, marking, cmd, rest);
     } else if let Some(url) = s.strip_prefix("7;") {
         let path = url.strip_prefix("file://").unwrap_or(url);
         let path = path.find('/').map(|i| &path[i..]).unwrap_or(path);
@@ -599,7 +881,7 @@ fn osc(term: &mut Term<Listener>, cwd: &mut Option<String>, marking: &mut bool, 
     }
 }
 
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -666,6 +948,17 @@ pub fn image_cell(c: char, fg: &Color) -> Option<(u32, u32, u32)> {
     let id = ((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | rgb.b as u32;
     let t = v - IMAGE_BASE;
     Some((id, t >> 8, t & 0xFF))
+}
+
+impl crate::App {
+    /// La config cambio: las opciones nuevas para las pestañas que estan y las que vengan (hook de
+    /// main.rs, `App::apply`).
+    pub(crate) fn output_apply(&mut self) {
+        let o = set_options(&self.cfg);
+        for t in &self.tabs {
+            t.emu.lock().unwrap().configure(o.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -808,6 +1101,60 @@ mod tests {
         assert!(cell(6).flags.contains(Flags::UNDERCURL));
         assert_eq!(cell(7).underline_color(), Some(Color::Indexed(33)));
         assert_eq!(cell(8).underline_color(), None);
+    }
+
+    /// OSC 133;C y D: la duracion y el codigo quedan en la marca del prompt, viajan con ella y la
+    /// ventana se entera.
+    #[test]
+    fn command_timings() {
+        let (mut e, _rx) = emu();
+        e.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07sleep 1\r\n\x1b]133;C\x07");
+        std::thread::sleep(Duration::from_millis(20));
+        // D y el prompt nuevo en la misma lectura.
+        e.feed(b"done\r\n\x1b]133;D;3\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        let cell = e.term.grid()[Line(0)][Column(0)].clone();
+        assert_eq!(cell_mark(&cell), Some(Mark::Err));
+        let n = cell_stamp(&cell).expect("numero de duracion");
+        let t = e.timing(n).unwrap();
+        assert_eq!(t.code, 3);
+        assert!(t.took >= Duration::from_millis(20));
+        assert_eq!(e.last_stamp, Some(n));
+        assert_eq!(e.shared.events.swap(0, Ordering::AcqRel), ev::DONE);
+        assert_eq!(e.shared.done.lock().unwrap().unwrap().0, 3);
+        // El prompt nuevo no tiene numero, y el texto no cambia.
+        assert!(cell_stamp(&e.term.grid()[Line(2)][Column(0)]).is_none());
+        assert_eq!(text(&e, 0), "$ sleep 1");
+        // Sin C (Enter en una linea vacia): resultado sin duracion.
+        e.feed(b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        let cell = e.term.grid()[Line(2)][Column(0)].clone();
+        assert_eq!(cell_mark(&cell), Some(Mark::Ok));
+        assert!(cell_stamp(&cell).is_none());
+        assert_eq!(format_duration(Duration::from_millis(340)), "340 ms");
+        assert_eq!(format_duration(Duration::from_millis(2340)), "2.3 s");
+        assert_eq!(format_duration(Duration::from_secs(245)), "4m 05s");
+        assert_eq!(format_duration(Duration::from_secs(3720)), "1h 02m");
+    }
+
+    #[test]
+    fn triggers_fire_once_per_line() {
+        let (mut e, _rx) = emu();
+        let (cfg, issues) = crate::config::file::parse("[[triggers.rule]]\nregex = 'BUILD FAILED'\naction = ['taskbar', 'sound']\n[terminal]\nscrollback = 50\n");
+        assert!(issues.is_empty(), "{issues:?}");
+        e.configure(Arc::new(Options::from_config(&cfg)));
+        e.feed(b"compiling\r\nBUILD FA");
+        assert_eq!(e.shared.events.swap(0, Ordering::AcqRel), 0);
+        // La linea se completa en la lectura siguiente.
+        e.feed(b"ILED\r\nmore\r\n");
+        use crate::config::sections::terminal::trig;
+        assert_eq!(e.shared.events.swap(0, Ordering::AcqRel), trig::TASKBAR | trig::SOUND);
+        // Otra igual enseguida: no (2 s entre avisos).
+        e.feed(b"x\r\nBUILD FAILED again\r\n");
+        assert_eq!(e.shared.events.swap(0, Ordering::AcqRel), 0);
+        // El historial nuevo vale para la grilla.
+        for i in 0..200 {
+            e.feed(format!("line {i}\r\n").as_bytes());
+        }
+        assert_eq!(e.term.grid().history_size(), 50);
     }
 
     #[test]

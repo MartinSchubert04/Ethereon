@@ -1,20 +1,64 @@
 //! Busqueda en la pestaña (Ctrl+Shift+F): la barra arriba a la derecha (overlay.rs la dibuja),
 //! desde lo mas reciente hacia arriba; Enter la anterior, Shift+Enter la siguiente, Esc cierra.
 //! Mientras esta abierta, el teclado escribe en ella.
+//!
+//! `[search]`: expresiones regulares (Alt+R las prende o apaga en la barra), mayusculas (Alt+C:
+//! smart, sensible, sin distinguir) y marcar todas las coincidencias o solo la elegida. Por
+//! defecto, como siempre: texto literal, smart (sin mayusculas no distingue) y todas marcadas.
+
+use std::cell::Cell;
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Boundary, Direction, Point, Side};
 use alacritty_terminal::term::search::RegexSearch;
 
+use crate::config::sections::terminal::{has_capitals, SearchCase};
 use crate::input::{self, Mods};
 use crate::view::Search;
 use crate::App;
 
+/// Como busca la barra abierta (una ventana por proceso: una barra a la vez que importa).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mode {
+    pub regex: bool,
+    pub case: SearchCase,
+    pub all: bool,
+}
+
+thread_local! {
+    static MODE: Cell<Mode> = const { Cell::new(Mode { regex: false, case: SearchCase::Smart, all: true }) };
+}
+
+/// El modo de la busqueda de ahora.
+pub fn mode() -> Mode {
+    MODE.with(|m| m.get())
+}
+
+/// La expresion para `RegexSearch` (que ya es "smart": sin mayusculas no distingue). Texto literal
+/// y smart: lo de siempre, escapado y nada mas.
+pub fn pattern(query: &str, m: Mode) -> String {
+    let body = if m.regex { query.to_string() } else { regex::escape(query) };
+    let ci = match m.case {
+        SearchCase::Smart if !m.regex => return body,
+        SearchCase::Smart => !has_capitals(query),
+        SearchCase::Sensitive => false,
+        SearchCase::Insensitive => true,
+    };
+    format!("{}{body}", if ci { "(?i)" } else { "(?-i)" })
+}
+
 impl App {
     pub(crate) fn search_open(&mut self) {
+        let s = &self.cfg.search;
+        let m = Mode { regex: s.regex, case: s.case, all: s.highlight_all };
         let t = self.tab_mut();
         if t.v.search.is_none() {
+            MODE.with(|c| c.set(m));
             t.v.search = Some(Search { query: String::new(), regex: None, current: None, found: true });
+            // La busqueda y las pistas no van juntas.
+            if matches!(t.v.hints, Some(crate::hints::Hints::Labels { .. })) {
+                t.v.hints = None;
+            }
         }
         self.render();
     }
@@ -29,7 +73,7 @@ impl App {
         let t = self.tab_mut();
         let Some(s) = t.v.search.as_mut() else { return };
         s.current = None;
-        s.regex = if s.query.is_empty() { None } else { RegexSearch::new(&regex::escape(&s.query)).ok() };
+        s.regex = if s.query.is_empty() { None } else { RegexSearch::new(&pattern(&s.query, mode())).ok() };
         s.found = true;
         if s.regex.is_some() {
             let emu = t.emu.lock().unwrap();
@@ -82,6 +126,20 @@ impl App {
                 self.search_update();
             }
             0x72 /* F3 */ => self.search_next(!m.shift),
+            // Alt+R: expresiones regulares; Alt+C: mayusculas (smart, sensible, sin distinguir).
+            0x52 if m.alt && !m.ctrl => {
+                MODE.with(|c| c.set(Mode { regex: !mode().regex, ..mode() }));
+                self.search_update();
+            }
+            0x43 if m.alt && !m.ctrl => {
+                let case = match mode().case {
+                    SearchCase::Smart => SearchCase::Sensitive,
+                    SearchCase::Sensitive => SearchCase::Insensitive,
+                    SearchCase::Insensitive => SearchCase::Smart,
+                };
+                MODE.with(|c| c.set(Mode { case, ..mode() }));
+                self.search_update();
+            }
             0x56 if m.ctrl => self.paste(),
             0x46 if m.ctrl && m.shift => self.search_close(),
             _ => return !(0x20..0x70).contains(&vk) || m.ctrl,
@@ -105,5 +163,23 @@ impl App {
         s.query.push_str(text.lines().next().unwrap_or(""));
         self.search_update();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns() {
+        let m = Mode { regex: false, case: SearchCase::Smart, all: true };
+        // Lo de siempre: escapado y nada mas.
+        assert_eq!(pattern("a.b(", m), r"a\.b\(");
+        assert_eq!(pattern("Err", Mode { case: SearchCase::Insensitive, ..m }), "(?i)Err");
+        assert_eq!(pattern("err", Mode { case: SearchCase::Sensitive, ..m }), "(?-i)err");
+        let r = Mode { regex: true, ..m };
+        assert_eq!(pattern(r"\d+\S", r), r"(?i)\d+\S");
+        assert_eq!(pattern(r"Fail\w*", r), r"(?-i)Fail\w*");
+        assert!(RegexSearch::new(&pattern("(oops", r)).is_err());
     }
 }

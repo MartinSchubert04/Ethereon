@@ -380,13 +380,11 @@ impl App {
                 let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
             }
         }
-        let bell = t.shared.bell.swap(false, Ordering::AcqRel);
         if let Some(text) = t.shared.clipboard.lock().unwrap().take() {
             os::copy(self.hwnd, &text);
         }
-        if bell {
-            self.on_bell();
-        }
+        // Paquete C: campana, disparadores y comandos terminados (bell.rs).
+        self.output_events(self.active);
     }
 
     /// Salida de una pestaña: la activa se dibuja; las de atras solo se atienden.
@@ -398,11 +396,11 @@ impl App {
             return;
         }
         let t = &self.tabs[i];
-        // La campana de una pestaña de atras no destella la ventana.
-        t.shared.bell.store(false, Ordering::Release);
         if let Some(text) = t.shared.clipboard.lock().unwrap().take() {
             os::copy(self.hwnd, &text);
         }
+        // Paquete C: la campana de una pestaña de atras no destella la ventana (bell.rs).
+        self.output_events(i);
     }
 
     fn on_size(&mut self) {
@@ -472,6 +470,8 @@ impl App {
     /// cambie la config (`theme` de athanor con el preset `auto`).
     fn apply(&mut self, old: &Config, style: Style) {
         let (bits, _keys) = config::diff(old, &self.cfg);
+        // Paquete C: historial, separadores, OSC 52, disparadores, enlaces (emu.rs).
+        self.output_apply();
         if style != self.base {
             let font_changed = style.font_differs(&self.base);
             self.base = style.clone();
@@ -738,6 +738,10 @@ impl App {
             }
             return true;
         }
+        // Paquete C: modo pistas y pegado por confirmar (hints.rs).
+        if self.modal_key(vk, m) {
+            return true;
+        }
         if self.tab().v.search.is_some() {
             return self.search_key(vk, m);
         }
@@ -951,14 +955,17 @@ impl App {
             return;
         }
         self.mouse.wheel += delta;
-        let notches = self.mouse.wheel / 40; // 120 = una muesca = 3 lineas
+        // 120 = una muesca = `[terminal] wheel_lines` lineas (3; paquete C).
+        let per = self.cfg.terminal.wheel_lines.max(1) as i32;
+        let step = (120 / per).max(1);
+        let notches = self.mouse.wheel / step;
         if notches == 0 {
             return;
         }
-        self.mouse.wheel -= notches * 40;
+        self.mouse.wheel -= notches * step;
         let (col, row, _) = self.cell_at(x, y);
         if let Some(mode) = self.reporting() {
-            for _ in 0..notches.unsigned_abs().div_ceil(3) {
+            for _ in 0..notches.unsigned_abs().div_ceil(per as u32) {
                 self.report(if notches > 0 { 64 } else { 65 }, col, row, true, false, mode);
             }
             return;
@@ -1726,6 +1733,7 @@ fn run() -> Result<(), String> {
     let shell = pty::resolve(&args)?;
     trace::mark("config-start");
     let loaded = loaded(&mut loading);
+    emu::set_options(&loaded.cfg); // paquete C (emu.rs)
     let style = loaded.style.clone();
     trace::mark("config");
     let (cols, rows) = (style.cols as usize, style.rows as usize);

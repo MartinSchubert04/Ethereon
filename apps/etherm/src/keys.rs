@@ -47,6 +47,8 @@ pub enum Action {
     /// Manda este texto a la shell (como `sendInput` de Windows Terminal).
     #[allow(dead_code)]
     Send(String),
+    /// Modo pistas (hints.rs, paquete C): etiquetas para copiar URLs, rutas, IPs sin el mouse.
+    Hints,
 }
 
 #[allow(dead_code)]
@@ -74,7 +76,7 @@ impl Action {
 }
 
 /// Las acciones sin parametro y su nombre.
-const ACTIONS: [(&str, Action); 23] = [
+const ACTIONS: [(&str, Action); 24] = [
     ("new_tab", Action::NewTab),
     ("close_tab", Action::CloseTab),
     ("next_tab", Action::NextTab),
@@ -98,6 +100,7 @@ const ACTIONS: [(&str, Action); 23] = [
     ("scroll_page_down", Action::ScrollPageDown),
     ("scroll_top", Action::ScrollTop),
     ("scroll_bottom", Action::ScrollBottom),
+    ("hints", Action::Hints),
 ];
 
 /// Una combinacion. `None` en Shift o Alt: da lo mismo (como las de siempre: Ctrl+V pega con o sin
@@ -168,6 +171,8 @@ fn defaults() -> Vec<Binding> {
         // Shift PgUp / PgDn, sin Ctrl.
         b(input::VK_PRIOR, false, Some(true), None, Action::ScrollPageUp),
         b(input::VK_NEXT, false, Some(true), None, Action::ScrollPageDown),
+        // Paquete C: Ctrl Shift Space, modo pistas (como Quick Select de WezTerm).
+        ctrl(input::VK_SPACE, Some(true), Action::Hints),
     ]);
     v
 }
@@ -203,13 +208,11 @@ impl App {
             Action::Find => self.search_open(),
             Action::NewWindow => self.new_window(),
             Action::ToggleHighlight => {
-                let h = match self.tab().v.highlighter {
-                    Some(_) => None,
-                    None => Some(crate::highlight::for_shell(&self.tab().shell.name, &self.cfg)),
-                };
-                self.tab_mut().v.highlighter = h;
+                let t = &mut self.tabs[self.active];
+                crate::highlight::toggle(&mut t.v.highlighter, &t.shell.name, &self.cfg);
                 self.render();
             }
+            Action::Hints => self.hints_open(),
             Action::ToggleHud => {
                 self.toggle_hud();
                 self.render();
