@@ -1649,7 +1649,16 @@ fn main() {
     std::process::exit(0);
 }
 
+/// La config que se leyo en otro hilo (o, si no se pudo crear el hilo, ahora).
+fn loaded(h: &mut Option<std::thread::JoinHandle<config::Loaded>>) -> config::Loaded {
+    h.take().and_then(|h| h.join().ok()).unwrap_or_else(|| config::load_all(None))
+}
+
 fn run() -> Result<(), String> {
+    // La config se lee en otro hilo mientras arranca el resto (~0.5 ms de archivos: etherm.toml y
+    // los de athanor); la ventana la espera recien al usarla. Si el arranque termina antes (el
+    // repuesto toma el pedido, --print-config), el hilo se descarta con el proceso.
+    let mut loading = std::thread::Builder::new().name("config".into()).spawn(|| config::load_all(None)).ok();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
@@ -1672,7 +1681,7 @@ fn run() -> Result<(), String> {
     // la salida de una app de ventana (`> archivo` queda vacio): por eso el archivo.
     if let Some(i) = args.iter().position(|a| a == "--print-config") {
         let defaults = args.iter().any(|a| a == "--defaults");
-        let cfg = if defaults { Config::default() } else { config::load_all(None).cfg };
+        let cfg = if defaults { Config::default() } else { loaded(&mut loading).cfg };
         let text = config::file::print_config(&cfg, defaults);
         return match args.iter().skip(i + 1).find(|a| *a != "--defaults") {
             Some(path) => std::fs::write(path, text).map_err(|e| format!("{path}: {e}")),
@@ -1714,7 +1723,7 @@ fn run() -> Result<(), String> {
     }
     let shell = pty::resolve(&args)?;
     trace::mark("config-start");
-    let loaded = config::load_all(None);
+    let loaded = loaded(&mut loading);
     let style = loaded.style.clone();
     trace::mark("config");
     let (cols, rows) = (style.cols as usize, style.rows as usize);
