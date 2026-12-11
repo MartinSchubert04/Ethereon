@@ -111,7 +111,7 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
     let content = term.renderable_content();
     let offset = content.display_offset as i32;
     let res = Resolver { pal, colors: content.colors };
-    let blank = GpuCell { glyph: 0, fg: pal.fg, bg: pal.bg, flags: 0 };
+    let blank = GpuCell { glyph: 0, fg: pal.fg, bg: pal.bg, flags: 0, ul: 0 };
     out.clear();
     out.resize(cols * rows, blank);
     // Por celda: si la letra es la de por defecto (se puede resaltar) y el caracter (para el texto).
@@ -146,7 +146,14 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
             std::mem::swap(&mut fg, &mut bg);
         }
         let default_colors = matches!(cell.fg, Color::Named(NamedColor::Foreground)) && matches!(cell.bg, Color::Named(NamedColor::Background)) && !f.intersects(Flags::INVERSE | Flags::DIM);
-        let mut g = GpuCell { glyph: 0, fg, bg, flags: 0 };
+        let mut g = GpuCell { glyph: 0, fg, bg, flags: 0, ul: 0 };
+        // Color de subrayado propio (SGR 58), como las terminales modernas; SGR 59 lo saca.
+        if f.intersects(Flags::ALL_UNDERLINES) {
+            if let Some(c) = cell.underline_color() {
+                g.ul = res.color(c, false);
+                g.flags |= flag::UL_COLOR;
+            }
+        }
         if f.contains(Flags::UNDERLINE) {
             g.flags |= flag::UNDERLINE;
         }
@@ -368,7 +375,7 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
 fn fill(out: &mut [GpuCell], cols: usize, row: usize, col: usize, n: usize, fg: u32, bg: u32, _r: &mut Renderer) {
     for c in col..(col + n).min(cols) {
         if let Some(cell) = out.get_mut(row * cols + c) {
-            *cell = GpuCell { glyph: 0, fg, bg, flags: 0 };
+            *cell = GpuCell { glyph: 0, fg, bg, flags: 0, ul: 0 };
         }
     }
 }
@@ -382,7 +389,7 @@ fn put(out: &mut [GpuCell], cols: usize, row: usize, col: usize, s: &str, fg: u3
         }
         let glyph = if ch == ' ' { 0 } else { r.glyph(ch.encode_utf8(&mut buf), 0, false) };
         if let Some(cell) = out.get_mut(row * cols + c) {
-            *cell = GpuCell { glyph, fg, bg, flags: 0 };
+            *cell = GpuCell { glyph, fg, bg, flags: 0, ul: 0 };
         }
     }
 }

@@ -792,6 +792,24 @@ mod tests {
         assert!(!has_fresh(&e.term.grid().cursor.template));
     }
 
+    /// Lo que view.rs le pasa al shader: estilo de subrayado (SGR 4:x) y su color (SGR 58 / 59).
+    #[test]
+    fn underline_styles_and_colors() {
+        let (mut e, _rx) = emu();
+        e.feed(b"\x1b[4:1ma\x1b[4:2mb\x1b[4:3mc\x1b[4:4md\x1b[4:5me\x1b[4:0mf");
+        e.feed(b"\x1b[58;2;255;80;80;4:3mg\x1b[58:5:33mh\x1b[59mi\x1b[0m");
+        let cell = |c: usize| e.term.grid()[Line(0)][Column(c)].clone();
+        let styles = [Flags::UNDERLINE, Flags::DOUBLE_UNDERLINE, Flags::UNDERCURL, Flags::DOTTED_UNDERLINE, Flags::DASHED_UNDERLINE];
+        for (i, f) in styles.iter().enumerate() {
+            assert!(cell(i).flags.contains(*f), "celda {i}");
+        }
+        assert!(!cell(5).flags.intersects(Flags::ALL_UNDERLINES));
+        assert_eq!(cell(6).underline_color(), Some(Color::Spec(Rgb { r: 255, g: 80, b: 80 })));
+        assert!(cell(6).flags.contains(Flags::UNDERCURL));
+        assert_eq!(cell(7).underline_color(), Some(Color::Indexed(33)));
+        assert_eq!(cell(8).underline_color(), None);
+    }
+
     #[test]
     fn answers_cursor_position() {
         let (mut e, rx) = emu();
