@@ -859,7 +859,8 @@ impl App {
                     Kind::Int { .. } | Kind::Float { .. } if enter => self.start_edit(i),
                     Kind::Color if enter || space => self.open_color(i),
                     Kind::Combo if enter || space => self.start_record(i, Recording::Hotkey),
-                    Kind::Text | Kind::Path | Kind::Regex | Kind::FontList | Kind::Features | Kind::Color if enter => self.start_edit(i),
+                    Kind::Features if enter || space => self.open_list(i),
+                    Kind::Text | Kind::Path | Kind::Regex | Kind::FontList | Kind::Color if enter => self.start_edit(i),
                     _ => return true,
                 }
             }
@@ -1543,6 +1544,15 @@ impl App {
                 }
                 out
             }
+            Kind::Features => {
+                // Casillas con las caracteristicas de una letra que trae la fuente que se ve (la tabla
+                // GSUB); la ultima abre el texto (para apagar una, `-calt`, o una que no esta).
+                let fam = self.style.fonts.first().cloned().unwrap_or_else(|| "JetBrains Mono".into());
+                let mut out: Vec<PopItem> = crate::render::font_features(&fam).into_iter().map(|(tag, desc)| item(Value::Str(tag.clone()), desc, tag)).collect();
+                let label = if out.is_empty() { format!("{fam} has none of its own: edit as text") } else { "Edit as text".to_string() };
+                out.push(PopItem { value: None, label, hint: "zero, -calt".into(), face: Face::Regular, swatch: None });
+                out
+            }
             Kind::Text if target.setting().key == "profiles.default" => {
                 let cfg = self.base_cfg();
                 crate::pty::profiles(&cfg).into_iter().map(|p| item(Value::Str(p.id.clone()), p.name, p.id)).collect()
@@ -1552,6 +1562,23 @@ impl App {
                 item(v, l, hint)
             }).collect(),
         }
+    }
+
+    /// Marca o desmarca una caracteristica de `font.features` (una apagada, `-tag`, se saca).
+    fn feature_toggle(&mut self, row: usize, tag: &str) {
+        let Some(RowKind::Edit { target, .. }) = self.drawer.as_ref().and_then(|d| d.rows.get(row)).map(|r| r.kind.clone()) else { return };
+        let mut list: Vec<String> = match self.row_value(&target) {
+            Some(Value::List(l)) => l.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            _ => Vec::new(),
+        };
+        match list.iter().position(|t| t.trim_start_matches(['-', '+']) == tag) {
+            Some(p) => {
+                list.remove(p);
+            }
+            None => list.push(tag.to_string()),
+        }
+        let v = (!list.is_empty()).then(|| Value::List(list.into_iter().map(Value::Str).collect()));
+        self.set_row("", &target, v);
     }
 
     fn open_list(&mut self, row: usize) {
@@ -1607,7 +1634,34 @@ impl App {
         let hwnd = self.hwnd;
         let d = self.drawer.as_mut().unwrap();
         match d.popup.as_mut().unwrap() {
-            Popup::List { row, items, sel, scroll, filter, before, .. } => {
+            Popup::List { row, items, sel, filter, .. } => {
+                // `font.features`: casillas. Enter marca o desmarca sin cerrar (se guarda enseguida);
+                // Esc cierra sin volver atras.
+                if matches!(d.rows.get(*row).map(|r| &r.kind), Some(RowKind::Edit { kind: Kind::Features, .. })) {
+                    match vk {
+                        input::VK_ESCAPE if filter.text.is_empty() => {
+                            d.popup = None;
+                            self.render();
+                            return true;
+                        }
+                        input::VK_RETURN => {
+                            let (row, v) = (*row, items.get(*sel).map(|i| i.value.clone()));
+                            match v {
+                                Some(Some(Value::Str(tag))) => self.feature_toggle(row, &tag),
+                                Some(None) => {
+                                    d.popup = None;
+                                    self.start_edit(row);
+                                }
+                                _ => {}
+                            }
+                            self.render();
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+                let d = self.drawer.as_mut().unwrap();
+                let Some(Popup::List { row, items, sel, scroll, filter, before, .. }) = d.popup.as_mut() else { return true };
                 let vis = Self::filtered(items, &filter.text);
                 let pos = vis.iter().position(|i| i == sel).unwrap_or(0);
                 let n = vis.len();
@@ -1995,7 +2049,8 @@ impl App {
                     Some(RowKind::Edit { kind: Kind::Bool, .. }) => {
                         self.row_action_key(input::VK_SPACE, Mods::default());
                     }
-                    Some(RowKind::Edit { kind: Kind::Text | Kind::Path | Kind::Regex | Kind::FontList | Kind::Features | Kind::Int { .. } | Kind::Float { .. }, ref target }) if target.setting().key != "profiles.default" => self.start_edit(i),
+                    Some(RowKind::Edit { kind: Kind::Features, .. }) => self.open_list(i),
+                    Some(RowKind::Edit { kind: Kind::Text | Kind::Path | Kind::Regex | Kind::FontList | Kind::Int { .. } | Kind::Float { .. }, ref target }) if target.setting().key != "profiles.default" => self.start_edit(i),
                     Some(RowKind::Send(_)) => self.start_edit(i),
                     Some(RowKind::SegField { field: SegField::Template | SegField::Foreground | SegField::Background, .. }) => self.start_edit(i),
                     Some(RowKind::Binding(_)) => {

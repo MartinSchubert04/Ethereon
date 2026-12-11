@@ -1136,6 +1136,7 @@ fn draw_popup(d: &mut Drawer, p: &mut Pen, r: &mut Renderer, th: &Theme, cx: &Ct
                 Some(RowKind::Edit { target, .. }) => d.edits_value(target, cx.cfg),
                 _ => None,
             };
+            let features = matches!(d.rows.get(*row).map(|r| &r.kind), Some(RowKind::Edit { kind: Kind::Features, .. }));
             for &k in vis_idx.iter().skip(*scroll).take(10) {
                 let it = &items[k];
                 let on = k == *sel;
@@ -1152,7 +1153,12 @@ fn draw_popup(d: &mut Drawer, p: &mut Pen, r: &mut Renderer, th: &Theme, cx: &Ct
                 if hw > 0.0 {
                     p.text_right(r, &it.hint, FS_SM, &Face::Regular, px + pw - 28.0, y + ih / 2.0, OPAQUE | th.c.text3);
                 }
-                let is_cur = it.value == cur || (it.value.is_none() && cur.is_none());
+                // `font.features`: la marca de cada casilla prendida (la de texto no lleva).
+                let is_cur = if features {
+                    matches!((&it.value, &cur), (Some(Value::Str(t)), Some(Value::List(l))) if l.iter().any(|v| v.as_str() == Some(t.as_str())))
+                } else {
+                    it.value == cur || (it.value.is_none() && cur.is_none())
+                };
                 if is_cur {
                     p.icon(r, Icon::Check, 13.0, px + pw - 16.0, y + ih / 2.0, OPAQUE | th.c.accent);
                 }
@@ -1220,10 +1226,11 @@ fn draw_popup(d: &mut Drawer, p: &mut Pen, r: &mut Renderer, th: &Theme, cx: &Ct
 }
 
 impl Drawer {
-    /// El valor de una fila en la config que se ve (para la marca de la lista).
+    /// El valor de una fila en la config que se ve (para la marca de la lista; una que muestra cada
+    /// opcion al recorrerla, el de antes de abrirla).
     fn edits_value(&self, target: &Target, cfg: &Config) -> Option<Value> {
         match self.popup.as_ref() {
-            Some(Popup::List { before, .. }) => target.get(before),
+            Some(Popup::List { before, preview: true, .. }) => target.get(before),
             _ => target.get(cfg),
         }
     }

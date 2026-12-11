@@ -822,7 +822,6 @@ unsafe fn localized(n: &IDWriteLocalizedStrings) -> Option<String> {
 /// Las caracteristicas OpenType de una sola letra que trae la familia (tabla GSUB): etiqueta y
 /// descripcion, para las casillas de settings (`font.features`). Las de ligaduras y contexto no
 /// se ofrecen (el atlas dibuja letra por letra).
-#[allow(dead_code)]
 pub fn font_features(family: &str) -> Vec<(String, String)> {
     unsafe { features_of(family) }.unwrap_or_default()
 }
