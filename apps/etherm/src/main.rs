@@ -27,6 +27,7 @@ mod session;
 mod sixel;
 mod splash;
 mod sysinfo;
+mod trace;
 mod view;
 
 use std::cell::RefCell;
@@ -43,7 +44,7 @@ use alacritty_terminal::term::TermMode;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
 use windows::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
 use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -55,7 +56,7 @@ use chrome::{Chrome, Geom, Hit};
 use config::Style;
 use emu::Size;
 use render::{Consts, GpuCell, Quad, Renderer};
-use session::Session;
+use session::{Session, Target};
 use view::{Link, Search, ViewState};
 
 /// Salida nueva de una pestaña (wparam = su id).
@@ -142,14 +143,22 @@ struct App {
 }
 
 /// Duracion de un refresco del monitor (DWM); 60 Hz si no se puede saber.
-fn refresh_interval() -> Duration {
-    let mut info = DWM_TIMING_INFO { cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
-    let hz = unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info) }
-        .ok()
-        .filter(|_| info.rateRefresh.uiDenominator != 0)
-        .map(|_| info.rateRefresh.uiNumerator as f64 / info.rateRefresh.uiDenominator as f64)
-        .filter(|hz| *hz >= 24.0)
-        .unwrap_or(60.0);
+/// Duracion de un refresco del monitor de la ventana, segun su modo de video (180 Hz aca). No se
+/// usa la frecuencia que informa DWM: con refresco dinamico (en bateria) baja a 30 Hz cuando nada
+/// se mueve y la ventana quedaba dibujando a 30 cuadros para siempre. 60 Hz si no se puede saber.
+fn refresh_interval(hwnd: HWND) -> Duration {
+    use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY};
+    let hz = unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFOEXW { monitorInfo: MONITORINFO { cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32, ..Default::default() }, ..Default::default() };
+        let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        let ok = GetMonitorInfoW(mon, &mut mi.monitorInfo).as_bool() && EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool();
+        if ok && dm.dmDisplayFrequency >= 24 {
+            dm.dmDisplayFrequency as f64
+        } else {
+            60.0
+        }
+    };
     Duration::from_secs_f64(1.0 / hz)
 }
 
@@ -226,7 +235,9 @@ impl App {
             let t = &mut self.tabs[self.active];
             let mut emu = t.emu.lock().unwrap();
             emu.tick();
+            trace::mark_once("build-start");
             view::build(&mut emu, &mut self.renderer, &mut t.v, &pal, &mut self.cells);
+            trace::frame_built();
             if self.renderer.atlas_full {
                 // Mas glifos distintos de los que entran: se vacia el atlas y se arma de nuevo.
                 self.renderer.clear_glyphs();
@@ -278,7 +289,11 @@ impl App {
             self.quads.push(Quad { rect: [x, top, x + w, top + len], fill, radius: w / 2.0, ..Default::default() });
         }
 
-        if let Err(e) = self.renderer.draw(&self.cells, &consts, &self.quads) {
+        let drawn = self.renderer.draw(&self.cells, &consts, &self.quads);
+        if drawn.is_ok() {
+            trace::frame_presented();
+        }
+        if let Err(e) = drawn {
             // La GPU se reinicio (driver actualizado, escritorio remoto): renderer nuevo.
             if let Ok(r) = Renderer::new(self.hwnd, &scaled(&self.style, self.zoom), self.dpi) {
                 self.renderer = r;
@@ -321,6 +336,9 @@ impl App {
 
     /// Salida de una pestaña: la activa se dibuja; las de atras solo se atienden.
     fn on_wake(&mut self, id: usize) {
+        if trace::has_fed() {
+            trace::mark(&format!("wake-{}-{}-{}-{}", self.last_frame.elapsed().as_micros(), self.interval.as_micros(), self.frame_pending, self.in_modal));
+        }
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         self.tabs[i].wake.store(false, Ordering::Release);
         if i == self.active {
@@ -490,7 +508,7 @@ impl App {
         let cwd = self.tabs.get(self.active).and_then(|t| t.cwd()).map(PathBuf::from);
         let v = self.view_state(&shell);
         self.next_id += 1;
-        match Session::spawn(self.next_id, shell, cwd.as_deref(), self.cols, self.rows, self.style.palette.clone(), v, self.hwnd, WM_WAKE, WM_EXIT, None) {
+        match Session::spawn(self.next_id, shell, cwd.as_deref(), self.cols, self.rows, self.style.palette.clone(), v, Target::new(self.hwnd), WM_WAKE, WM_EXIT, None) {
             Ok(t) => {
                 let m = self.metrics();
                 *t.shared.size.lock().unwrap() = alacritty_terminal::event::WindowSize { num_lines: self.rows as u16, num_cols: self.cols as u16, cell_width: m.cell_w as u16, cell_height: m.cell_h as u16 };
@@ -1200,7 +1218,12 @@ impl App {
         }
         let t = &mut self.tabs[i];
         t.exited = Some(code);
-        t.v.message = Some(format!("{} exited with code {}. Enter or Esc closes the tab.", t.shell.name, code as i32));
+        t.v.message = Some(if code == pty::SPAWN_FAILED {
+            let e = pty::ERROR.lock().unwrap().clone().unwrap_or_default();
+            format!("{e} Enter or Esc closes the tab.")
+        } else {
+            format!("{} exited with code {}. Enter or Esc closes the tab.", t.shell.name, code as i32)
+        });
         self.render();
     }
 
@@ -1327,7 +1350,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_ENTERSIZEMOVE => with_app(|a| a.in_modal = true),
         WM_EXITSIZEMOVE => with_app(|a| {
             a.in_modal = false;
-            a.interval = refresh_interval();
+            a.interval = refresh_interval(hwnd);
         }),
         WM_EXIT => with_app(|a| a.on_exit(lp.0 as usize, wp.0 as u32)),
         WM_RESIZE_LATER => with_app(|a| a.on_size()),
@@ -1505,6 +1528,7 @@ unsafe fn window_dpi(hwnd: HWND) -> u32 {
 }
 
 fn main() {
+    trace::mark("main");
     if let Err(e) = run() {
         // En modo prueba, sin cuadro de dialogo (se activaria).
         if test_mode() {
@@ -1522,6 +1546,8 @@ fn run() -> Result<(), String> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
     }
+    // Etherm tampoco: en bateria Windows le baja la velocidad a lo que no esta en primer plano.
+    pty::full_speed(std::process::id());
     // etherm [shell] [--cwd carpeta]
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut cwd: Option<PathBuf> = None;
@@ -1535,15 +1561,37 @@ fn run() -> Result<(), String> {
     let hud = args.iter().position(|a| a == "--hud").map(|i| args.remove(i)).is_some();
     let shell = pty::resolve(&args)?;
     let style = config::load();
-    // Splash de athanor: se arma en otro hilo mientras se crea la ventana (ver splash.rs).
+    trace::mark("config");
+    let (cols, rows) = (style.cols as usize, style.rows as usize);
+
+    // El arranque en paralelo (docs/etherm-perf.md): lo mas lento es la shell (PowerShell tarda
+    // en tener prompt) y despues Direct3D, asi que van primero y en otros hilos; la ventana se
+    // crea mientras tanto y el primer cuadro sale apenas esta el renderer.
+    // 1. Splash de athanor en otro hilo (ver splash.rs); la shell lo espera para abrir debajo.
     let cwd = splash::start_dir(&shell, cwd);
     let splash = splash::start(&shell, cwd.as_deref(), style.cols, style.rows);
+    // 2. La shell de la primera pestaña: avisa a la ventana cuando exista (Target).
+    let target = Target::later();
+    let v = ViewState { focused: true, cursor_on: true, link: None, search: None, highlighter: None, hud: None, message: None };
+    let mut first = Session::spawn(0, shell.clone(), cwd.as_deref(), cols, rows, style.palette.clone(), v, target.clone(), WM_WAKE, WM_EXIT, Some(Box::new(move || splash.wait())))?;
+    trace::mark("shell-started");
+    // 3. Direct3D, DirectWrite y los atlas, con la escala del monitor principal (donde abre la ventana).
+    let dpi0 = primary_dpi();
+    let style2 = style.clone();
+    let prep = std::thread::Builder::new().name("renderer".into()).spawn(move || Renderer::prepare(&style2, dpi0)).map_err(|e| e.to_string())?;
+    // 4. El resaltado compila sus expresiones regulares en otro hilo.
+    let prof = profile(&shell);
+    let hl = std::thread::spawn(move || highlight::Highlighter::new(prof));
 
     let hwnd = unsafe { create_window(&style)? };
+    trace::mark("window-created");
     let dpi = unsafe { window_dpi(hwnd) };
-    let renderer = Renderer::new(hwnd, &style, dpi).map_err(|e| format!("Could not start Direct3D: {e}"))?;
+    let mut renderer = prep.join().map_err(|_| "Could not start Direct3D.".to_string())?.and_then(|p| p.attach(hwnd)).map_err(|e| format!("Could not start Direct3D: {e}"))?;
+    if dpi != dpi0 {
+        let _ = renderer.set_font(&style, dpi);
+    }
+    trace::mark("renderer");
     let m = renderer.metrics();
-    let (cols, rows) = (style.cols as usize, style.rows as usize);
 
     // Ventana del tamano de la grilla inicial (como initialCols / initialRows de Windows
     // Terminal), con la barra y el panel alrededor. Sin marco: el tamaño de la ventana es el del
@@ -1557,19 +1605,10 @@ fn run() -> Result<(), String> {
         os::caption(hwnd, style.palette.bg, style.palette.fg, style.palette.light);
         os::dark_menus(!style.palette.light);
     }
-
-    let v = ViewState {
-        focused: true,
-        cursor_on: true,
-        link: None,
-        search: None,
-        highlighter: Some(highlight::Highlighter::new(profile(&shell))),
-        hud: None,
-        message: None,
-    };
-    // El splash entra en la grilla de la primera pestaña antes que la shell: ConPTY hereda el
-    // cursor (debajo del grabado). Las pestañas nuevas abren solo la shell.
-    let first = Session::spawn(0, shell.clone(), cwd.as_deref(), cols, rows, style.palette.clone(), v, hwnd, WM_WAKE, WM_EXIT, splash.wait())?;
+    first.v.highlighter = hl.join().ok();
+    // El primer cuadro ya con el splash adentro.
+    first.pty.wait_pre(1000);
+    target.set(hwnd);
 
     let app = App {
         hwnd,
@@ -1598,10 +1637,11 @@ fn run() -> Result<(), String> {
         frame_timer: unsafe { CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map_err(|e| e.to_string())?,
         frame_pending: false,
         last_frame: Instant::now(),
-        interval: refresh_interval(),
+        interval: refresh_interval(hwnd),
         in_modal: false,
     };
     let frame_timer = app.frame_timer;
+    trace::mark("app-ready");
     APP.with(|a| *a.borrow_mut() = Some(app));
 
     unsafe {
@@ -1613,6 +1653,7 @@ fn run() -> Result<(), String> {
         } else {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
+        trace::mark("window-shown");
         let fg = GetForegroundWindow() == hwnd;
         with_app(|a| {
             a.focused = fg;
@@ -1652,6 +1693,21 @@ fn run() -> Result<(), String> {
                 DispatchMessageW(&msg);
             }
         }
+    }
+}
+
+/// Escala del monitor principal, donde Windows abre la ventana (CW_USEDEFAULT).
+fn primary_dpi() -> u32 {
+    if let Some(d) = test_mode().then(|| std::env::var("ETHERM_DPI").ok()).flatten().and_then(|v| v.parse::<u32>().ok()) {
+        return d.max(96);
+    }
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let (mut x, mut y) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+        x.max(96)
     }
 }
 

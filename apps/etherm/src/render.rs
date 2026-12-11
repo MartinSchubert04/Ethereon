@@ -77,114 +77,7 @@ pub struct Consts {
     pub _pad: u32,
 }
 
-const SHADER: &str = r#"
-struct Cell { uint glyph; uint fg; uint bg; uint flags; };
-StructuredBuffer<Cell> cells : register(t0);
-Texture2D<float4> atlas : register(t1);
-Texture2D<float4> images : register(t2);
-cbuffer Consts : register(b0) {
-    uint2 cellSize; uint2 origin;
-    uint2 grid; uint atlasCols; uint bgColor;
-    uint2 imgCell; uint2 underline;
-    uint cursorColor; uint scrollColor; float flash; uint textMode;
-    float4 scroll;
-    uint imgSmooth; float2 imgOffset; uint pad1;
-};
-
-float3 rgb(uint c) { return float3((c >> 16) & 255, (c >> 8) & 255, c & 255) / 255.0; }
-
-// Como Skia (Chromium) dibuja una mascara A8 sobre transparente (SkMaskGamma): luminancia de la
-// letra (SkComputeLuminance, cuantizada a 3 bits), el fondo supuesto es su opuesto, y la cobertura
-// se corrige para que la mezcla en sRGB de lo que daria mezclar en luz lineal (con contraste).
-// Gamma y contraste ajustados contra la captura de Ethereon (texto ambar, crema y gris).
-static const float TEXT_GAMMA = 2.3;
-static const float TEXT_CONTRAST = 1.5;
-float skia(float a, uint c) {
-    uint l = (((c >> 16) & 255) * 54 + ((c >> 8) & 255) * 183 + (c & 255) * 19) >> 8;
-    uint b = l >> 5;
-    float src = ((b << 5) | (b << 2) | (b >> 1)) / 255.0;
-    float dst = 1 - src;
-    // pow(0, y) puede dar NaN en la GPU.
-    float linSrc = pow(max(src, 1e-6), TEXT_GAMMA);
-    float linDst = pow(max(dst, 1e-6), TEXT_GAMMA);
-    float sa = a + (1 - a) * TEXT_CONTRAST * linDst * a;
-    if (abs(src - dst) < 1.0 / 256) return sa;
-    float o = pow(max(linSrc * sa + (1 - sa) * linDst, 1e-6), 1 / TEXT_GAMMA);
-    return saturate((o - dst) / (src - dst));
-}
-
-float4 vs(uint id : SV_VertexID) : SV_Position {
-    float2 uv = float2((id << 1) & 2, id & 2);
-    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
-}
-
-float4 ps(float4 pos : SV_Position) : SV_Target {
-    int2 p = int2(pos.xy) - int2(origin);
-    float3 col = rgb(bgColor);
-    if (p.x >= 0 && p.y >= 0) {
-        uint2 cp = uint2(p) / cellSize;
-        if (cp.x < grid.x && cp.y < grid.y) {
-            uint2 ic = uint2(p) % cellSize;
-            Cell c = cells[cp.y * grid.x + cp.x];
-            col = rgb(c.bg);
-            float3 fg = rgb(c.fg);
-            if (c.flags & 128) {
-                uint2 org = uint2(c.glyph & 0xffff, c.glyph >> 16);
-                float4 px;
-                if (imgSmooth == 1) {
-                    // Como el addon de imagenes de xterm: la imagen estirada al tamaño de la celda con
-                    // suavizado (bilineal), en una capa corrida una fraccion de pixel respecto de la
-                    // grilla. Los vecinos pueden ser de la celda de al lado (la imagen esta entera en
-                    // el atlas) o del margen transparente que la rodea.
-                    float2 s = ((float2)ic + 0.5 + imgOffset) * (float2)imgCell / (float2)cellSize - 0.5;
-                    int2 p0 = (int2)org + (int2)floor(s);
-                    float2 f = s - floor(s);
-                    float4 a = images.Load(int3(p0, 0));
-                    float4 b = images.Load(int3(p0 + int2(1, 0), 0));
-                    float4 d = images.Load(int3(p0 + int2(0, 1), 0));
-                    float4 e = images.Load(int3(p0 + int2(1, 1), 0));
-                    px = lerp(lerp(a, b, f.x), lerp(d, e, f.x), f.y);
-                } else {
-                    px = images.Load(int3(org + (ic * imgCell) / cellSize, 0));
-                }
-                col = col * (1 - px.a) + px.rgb;
-            } else if (c.glyph != 0) {
-                uint2 a = uint2(c.glyph % atlasCols, c.glyph / atlasCols) * cellSize + ic;
-                float4 t = atlas.Load(int3(a, 0));
-                // Mascara: el promedio de los canales (ClearType o gris premultiplicado).
-                if (c.flags & 64) col = col * (1 - t.a) + t.rgb;
-                else {
-                    float a = (t.r + t.g + t.b) / 3;
-                    // Solo el texto de ClearType (casillero opaco); los bloques y lineas de
-                    // caja (alfa = cobertura) van sin corregir, como los rectangulos del canvas.
-                    if (textMode == 1 && t.a > 0.999) a = skia(a, c.fg);
-                    col = lerp(col, fg, a);
-                }
-            }
-            uint ul = underline.x;
-            uint th = max(underline.y, 1);
-            bool onLine = ic.y >= ul && ic.y < ul + th;
-            uint gx = cp.x * cellSize.x + ic.x;
-            if ((c.flags & 1) && onLine) col = fg;
-            if ((c.flags & 2) && (onLine || (ic.y + 2 * th >= ul && ic.y + th < ul))) col = fg;
-            if (c.flags & 4) {
-                float wave = ul + th - (sin(gx * 6.2831853 / cellSize.x) * 0.5 + 0.5) * th * 2.0;
-                if (abs((float)ic.y - wave) < th * 0.75) col = fg;
-            }
-            if ((c.flags & 8) && onLine && ((gx / (th * 2)) % 2 == 0)) col = fg;
-            if ((c.flags & 16) && onLine && ((gx / max(cellSize.x / 2, 1)) % 2 == 0)) col = fg;
-            if ((c.flags & 32) && ic.y >= cellSize.y / 2 - th / 2 && ic.y < cellSize.y / 2 - th / 2 + th) col = fg;
-            uint cw = max(th, 1);
-            if ((c.flags & 256) && (ic.x < cw || ic.x >= cellSize.x - cw || ic.y < cw || ic.y >= cellSize.y - cw)) col = rgb(cursorColor);
-            if ((c.flags & 512) && ic.x < max(cw * 2, 2)) col = rgb(cursorColor);
-            if ((c.flags & 1024) && ic.y >= cellSize.y - max(cw * 2, 2)) col = rgb(cursorColor);
-        }
-    }
-    if (scroll.w > 0 && pos.x >= scroll.x && pos.y >= scroll.y && pos.y < scroll.z) col = lerp(col, rgb(scrollColor), scroll.w);
-    col = lerp(col, float3(1, 1, 1), flash);
-    return float4(col, 1);
-}
-"#;
+const SHADER: &str = include_str!("shaders/cells.hlsl");
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -260,25 +153,30 @@ pub struct Renderer {
     ui: Ui,
 }
 
-impl Renderer {
-    pub fn new(hwnd: HWND, style: &Style, dpi: u32) -> Result<Self> {
+/// Un renderer sin ventana todavia (ver `Renderer::prepare`).
+pub struct Prepared {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    factory: IDXGIFactory2,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    consts: ID3D11Buffer,
+    d2d: ID2D1DeviceContext,
+    brush: ID2D1SolidColorBrush,
+    dwrite: IDWriteFactory2,
+    embedded: Option<Embedded>,
+    fonts: Fonts,
+    atlas: Atlas,
+    ui: Ui,
+}
+
+// Se arma en un hilo y se usa en el de la ventana, nunca en los dos a la vez.
+unsafe impl Send for Prepared {}
+
+impl Prepared {
+    /// La cadena de intercambio de la ventana: lo unico del renderer que necesita el HWND.
+    pub fn attach(self, hwnd: HWND) -> Result<Renderer> {
         unsafe {
-            let mut device = None;
-            let mut ctx = None;
-            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
-            let hw = D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, Some(&levels), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx));
-            if hw.is_err() {
-                // Sin GPU usable (escritorio remoto viejo, VM): WARP, por software.
-                D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), flags, Some(&levels), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))?;
-            }
-            let device: ID3D11Device = device.unwrap();
-            let ctx: ID3D11DeviceContext = ctx.unwrap();
-            let dxgi_device: IDXGIDevice1 = device.cast()?;
-            // Un cuadro en cola como mucho: menos latencia entre la tecla y la pantalla.
-            dxgi_device.SetMaximumFrameLatency(1)?;
-            let adapter = dxgi_device.GetAdapter()?;
-            let factory: IDXGIFactory2 = adapter.GetParent()?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -289,38 +187,24 @@ impl Renderer {
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 ..Default::default()
             };
-            let swap = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?;
-            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-
-            let (vs, ps) = shaders(&device)?;
-            let consts = buffer(&device, std::mem::size_of::<Consts>() as u32, D3D11_BIND_CONSTANT_BUFFER, 0, 0)?;
-
-            let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
-            let d2d = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            d2d.SetDpi(96.0, 96.0);
-            let brush = d2d.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
-            let dwrite: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let embedded = embedded(&dwrite);
-            let fonts = make_fonts(&dwrite, embedded.as_ref(), style, dpi)?;
-            let atlas = make_atlas(&device, &d2d, fonts.metrics)?;
-            let ui = Ui::new(&device, &d2d, embedded.as_ref().map(|e| e.main.clone()))?;
-
-            let r = Self {
-                device,
-                ctx,
+            let swap = self.factory.CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None)?;
+            let _ = self.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            crate::trace::mark("swapchain");
+            let r = Renderer {
+                device: self.device,
+                ctx: self.ctx,
                 swap,
                 rtv: None,
-                vs,
-                ps,
-                consts,
+                vs: self.vs,
+                ps: self.ps,
+                consts: self.consts,
                 cells: None,
-                d2d,
-                brush,
-                dwrite,
-                embedded,
-                fonts,
-                atlas,
+                d2d: self.d2d,
+                brush: self.brush,
+                dwrite: self.dwrite,
+                embedded: self.embedded,
+                fonts: self.fonts,
+                atlas: self.atlas,
                 images: None,
                 ascii: vec![0; 128 * 4],
                 glyphs: HashMap::new(),
@@ -329,10 +213,61 @@ impl Renderer {
                 width: 0,
                 height: 0,
                 atlas_full: false,
-                ui,
+                ui: self.ui,
             };
             r.apply_aa();
             Ok(r)
+        }
+    }
+}
+
+impl Renderer {
+    pub fn new(hwnd: HWND, style: &Style, dpi: u32) -> Result<Self> {
+        Self::prepare(style, dpi)?.attach(hwnd)
+    }
+
+    /// Todo lo que no necesita la ventana (dispositivo, shaders, fuentes, atlas): se arma en otro
+    /// hilo mientras se crea la ventana (ver `run` en main.rs).
+    pub fn prepare(style: &Style, dpi: u32) -> Result<Prepared> {
+        unsafe {
+            let mut device = None;
+            let mut ctx = None;
+            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+            let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
+            let hw = D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, Some(&levels), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx));
+            if hw.is_err() {
+                // Sin GPU usable (escritorio remoto viejo, VM): WARP, por software.
+                D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), flags, Some(&levels), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))?;
+            }
+            crate::trace::mark("d3d-device");
+            let device: ID3D11Device = device.unwrap();
+            let ctx: ID3D11DeviceContext = ctx.unwrap();
+            let dxgi_device: IDXGIDevice1 = device.cast()?;
+            // Un cuadro en cola como mucho: menos latencia entre la tecla y la pantalla.
+            dxgi_device.SetMaximumFrameLatency(1)?;
+            let adapter = dxgi_device.GetAdapter()?;
+            let factory: IDXGIFactory2 = adapter.GetParent()?;
+
+            let (vs, ps) = shaders(&device)?;
+            let consts = buffer(&device, std::mem::size_of::<Consts>() as u32, D3D11_BIND_CONSTANT_BUFFER, 0, 0)?;
+            crate::trace::mark("shaders");
+
+            let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
+            let d2d = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            d2d.SetDpi(96.0, 96.0);
+            let brush = d2d.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
+            let dwrite: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            crate::trace::mark("d2d");
+            let embedded = embedded(&dwrite);
+            crate::trace::mark("embedded-fonts");
+            let fonts = make_fonts(&dwrite, embedded.as_ref(), style, dpi)?;
+            crate::trace::mark("fonts");
+            let atlas = make_atlas(&device, &d2d, fonts.metrics)?;
+            crate::trace::mark("atlas");
+            let ui = Ui::new(&device, &d2d, embedded.as_ref().map(|e| e.main.clone()))?;
+            crate::trace::mark("ui-atlas");
+            Ok(Prepared { device, ctx, factory, vs, ps, consts, d2d, brush, dwrite, embedded, fonts, atlas, ui })
         }
     }
 
@@ -533,8 +468,10 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, cells: &[GpuCell], consts: &Consts, quads: &[Quad]) -> Result<()> {
+        crate::trace::mark_once("draw-start");
         self.rasterize()?;
         self.ui_rasterize()?;
+        crate::trace::mark_once("raster");
         unsafe {
             if self.rtv.is_none() {
                 let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
@@ -617,6 +554,22 @@ unsafe fn buffer(device: &ID3D11Device, size: u32, bind: D3D11_BIND_FLAG, misc: 
     Ok(b.unwrap())
 }
 
+/// Los shaders compilados por build.rs (vacios si alli no se pudo: se compilan al arrancar, ~35 ms).
+const CELLS_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cells_vs.cso"));
+const CELLS_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cells_ps.cso"));
+const UI_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui_vs.cso"));
+const UI_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui_ps.cso"));
+
+/// El bytecode ya compilado o, si no hay, compilado ahora.
+unsafe fn bytecode(pre: &[u8], src: &str, entry: &str, target: &str) -> Result<Vec<u8>> {
+    if pre.is_empty() {
+        compile_src(src, entry, target)
+    } else {
+        Ok(pre.to_vec())
+    }
+}
+
+#[allow(dead_code)]
 unsafe fn compile(entry: &str, target: &str) -> Result<Vec<u8>> {
     compile_src(SHADER, entry, target)
 }
@@ -653,8 +606,8 @@ unsafe fn compile_src(src: &str, entry: &str, target: &str) -> Result<Vec<u8>> {
 const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
 
 unsafe fn shaders(device: &ID3D11Device) -> Result<(ID3D11VertexShader, ID3D11PixelShader)> {
-    let vsb = compile("vs", "vs_4_0")?;
-    let psb = compile("ps", "ps_4_0")?;
+    let vsb = bytecode(CELLS_VS, SHADER, "vs", "vs_4_0")?;
+    let psb = bytecode(CELLS_PS, SHADER, "ps", "ps_4_0")?;
     let mut vs = None;
     let mut ps = None;
     device.CreateVertexShader(&vsb, None, Some(&mut vs))?;
@@ -978,49 +931,7 @@ enum UiDraw {
     Icon(Icon, f32),
 }
 
-const UI_SHADER: &str = r#"
-struct Quad { float4 rect; uint fill; uint border; float radius; float bw; float2 uv; uint tint; uint pad; };
-StructuredBuffer<Quad> quads : register(t0);
-Texture2D<float4> ui : register(t1);
-cbuffer C : register(b0) { float2 screen; float2 pad0; };
-struct V { float4 pos : SV_Position; nointerpolation uint id : QUAD; };
-
-V qvs(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
-    Quad q = quads[iid];
-    float2 c = float2(vid & 1, vid >> 1);
-    float2 p = lerp(q.rect.xy, q.rect.zw, c);
-    V o;
-    o.pos = float4(p / screen * float2(2, -2) + float2(-1, 1), 0, 1);
-    o.id = iid;
-    return o;
-}
-
-// Premultiplicado.
-float4 argb(uint c) {
-    float a = (c >> 24) / 255.0;
-    return float4(float3((c >> 16) & 255, (c >> 8) & 255, c & 255) / 255.0 * a, a);
-}
-
-float4 qps(V i) : SV_Target {
-    Quad q = quads[i.id];
-    float2 p = i.pos.xy;
-    float2 h = (q.rect.zw - q.rect.xy) * 0.5;
-    float2 e = abs(p - (q.rect.xy + h)) - h + q.radius;
-    float d = length(max(e, 0)) + min(max(e.x, e.y), 0) - q.radius;
-    float cov = saturate(0.5 - d);
-    float4 col = argb(q.fill) * cov;
-    if (q.bw > 0) {
-        float4 b = argb(q.border) * (cov - saturate(0.5 - (d + q.bw)));
-        col = b + col * (1 - b.a);
-    }
-    if ((q.tint >> 24) != 0) {
-        float a = ui.Load(int3(int2(q.uv + p - q.rect.xy), 0)).a;
-        float4 t = argb(q.tint) * a;
-        col = t + col * (1 - t.a);
-    }
-    return col;
-}
-"#;
+const UI_SHADER: &str = include_str!("shaders/ui.hlsl");
 
 /// La fuente de la barra de Ethereon (tema neovim): JetBrains Mono en negrita (la pestaña pide
 /// peso 560 y el navegador, que solo tiene 400 y 700, usa 700). Va adentro del exe (`Embedded`).
@@ -1050,8 +961,8 @@ struct Ui {
 impl Ui {
     /// `collection`: las fuentes del exe (sin ellas, la barra usa una monoespaciada del sistema).
     unsafe fn new(device: &ID3D11Device, d2d: &ID2D1DeviceContext, collection: Option<IDWriteFontCollection>) -> Result<Self> {
-        let vsb = compile_src(UI_SHADER, "qvs", "vs_4_0")?;
-        let psb = compile_src(UI_SHADER, "qps", "ps_4_0")?;
+        let vsb = bytecode(UI_VS, UI_SHADER, "qvs", "vs_4_0")?;
+        let psb = bytecode(UI_PS, UI_SHADER, "qps", "ps_4_0")?;
         let mut vs = None;
         let mut ps = None;
         device.CreateVertexShader(&vsb, None, Some(&mut vs))?;

@@ -98,6 +98,11 @@ pub fn fed<L>(term: &Term<L>) {
     });
 }
 
+/// Hay un texto esperado en la grilla que todavia no salio en un cuadro (para depurar el ritmo).
+pub fn has_fed() -> bool {
+    get().is_some_and(|t| !t.fed.lock().unwrap().is_empty())
+}
+
 /// La ventana armo un cuadro con la grilla de ahora (se llama con la emulacion tomada).
 pub fn frame_built() {
     let Some(t) = get() else { return };

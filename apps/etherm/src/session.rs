@@ -7,7 +7,7 @@
 //! varias no la hace parpadear.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -58,21 +58,59 @@ fn hwnd_of(h: isize) -> HWND {
     HWND(h as *mut _)
 }
 
+/// A que ventana avisan los hilos de la shell. La primera pestaña se abre antes que la ventana
+/// (para que la shell arranque en paralelo): hasta que la ventana existe, los avisos se guardan.
+#[derive(Clone)]
+pub struct Target(Arc<(AtomicIsize, Mutex<Vec<(u32, WPARAM, LPARAM)>>)>);
+
+impl Target {
+    pub fn new(hwnd: HWND) -> Self {
+        Self(Arc::new((AtomicIsize::new(hwnd.0 as isize), Mutex::new(Vec::new()))))
+    }
+
+    /// Para una ventana que todavia no existe.
+    pub fn later() -> Self {
+        Self::new(HWND(std::ptr::null_mut()))
+    }
+
+    pub fn post(&self, msg: u32, w: WPARAM, l: LPARAM) {
+        let mut missed = self.0 .1.lock().unwrap();
+        let h = self.0 .0.load(Ordering::Acquire);
+        if h == 0 {
+            missed.push((msg, w, l));
+        } else {
+            drop(missed);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd_of(h)), msg, w, l);
+            }
+        }
+    }
+
+    /// La ventana ya existe: se le mandan los avisos que llegaron antes.
+    pub fn set(&self, hwnd: HWND) {
+        let mut missed = self.0 .1.lock().unwrap();
+        self.0 .0.store(hwnd.0 as isize, Ordering::Release);
+        for (m, w, l) in missed.drain(..) {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), m, w, l);
+            }
+        }
+    }
+}
+
 impl Session {
     /// Abre la shell en `cwd` (o en la carpeta del usuario) con una grilla de `cols` x `rows`.
     /// La salida avisa a la ventana con `wake_msg` (wparam = id) y el fin de la shell con
     /// `exit_msg` (wparam = codigo, lparam = id). `pre`: bytes que entran en la grilla antes que
-    /// la shell (el splash de la primera pestaña; ConPTY hereda el cursor, debajo de el).
+    /// la shell (el splash de la primera pestaña; ConPTY hereda el cursor, debajo de el). La
+    /// consola se abre en otro hilo: esto vuelve enseguida.
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn(id: usize, shell: pty::Shell, cwd: Option<&Path>, cols: usize, rows: usize, palette: Palette, v: ViewState, hwnd: HWND, wake_msg: u32, exit_msg: u32, pre: Option<Vec<u8>>) -> Result<Session, String> {
+    pub fn spawn(id: usize, shell: pty::Shell, cwd: Option<&Path>, cols: usize, rows: usize, palette: Palette, v: ViewState, target: Target, wake_msg: u32, exit_msg: u32, pre: Option<pty::Pre>) -> Result<Session, String> {
         let shared = Arc::new(Shared::new(palette));
         let (tx, rx) = std::sync::mpsc::channel();
         let emu = Arc::new(Mutex::new(Emu::new(cols, rows, Listener { tx: tx.clone(), shared: shared.clone() })));
-        if let Some(bytes) = pre {
-            emu.lock().unwrap().feed(&bytes);
-        }
         let wake = Arc::new(AtomicBool::new(false));
-        let h = hwnd.0 as isize;
+        let (t1, t2) = (target.clone(), target);
         let w1 = wake.clone();
         let pty = pty::spawn(
             &shell,
@@ -85,16 +123,13 @@ impl Session {
             pty::Wake {
                 output: Box::new(move || {
                     if !w1.swap(true, Ordering::AcqRel) {
-                        unsafe {
-                            let _ = PostMessageW(Some(hwnd_of(h)), wake_msg, WPARAM(id), LPARAM(0));
-                        }
+                        t1.post(wake_msg, WPARAM(id), LPARAM(0));
                     }
                 }),
-                exit: Box::new(move |code| unsafe {
-                    let _ = PostMessageW(Some(hwnd_of(h)), exit_msg, WPARAM(code as usize), LPARAM(id as isize));
-                }),
+                exit: Box::new(move |code| t2.post(exit_msg, WPARAM(code as usize), LPARAM(id as isize))),
             },
-        )?;
+            pre,
+        );
         // Como Ethereon: la pestaña nace con el nombre de la carpeta donde arranca.
         let start = cwd.filter(|d| d.is_dir()).map(|d| d.to_string_lossy().into_owned()).or_else(|| std::env::var("USERPROFILE").ok());
         let label = match (&start, shell.name.as_str()) {

@@ -156,6 +156,17 @@ fn processes() -> Vec<Proc> {
     out
 }
 
+/// Sin EcoQoS: Windows no le baja la velocidad aunque no tenga una ventana a la vista.
+fn no_throttle(pid: u32) {
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SET_INFORMATION, false, pid) {
+            let st = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED, StateMask: 0 };
+            let _ = SetProcessInformation(h, ProcessPowerThrottling, &st as *const _ as *const _, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
 fn kill(pid: u32) {
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
@@ -219,6 +230,40 @@ fn screen_text(h: HANDLE, buf: &mut Vec<u16>) -> Option<String> {
     }
 }
 
+/// Entorno nuevo del usuario (registro), sin lo que heredo este proceso.
+fn fresh_env() -> Vec<(String, String)> {
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+    let mut out = Vec::new();
+    unsafe {
+        let mut tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+            return out;
+        }
+        let mut block = std::ptr::null_mut();
+        if CreateEnvironmentBlock(&mut block, Some(tok), false).is_ok() {
+            let mut p = block as *const u16;
+            loop {
+                let mut n = 0;
+                while *p.add(n) != 0 {
+                    n += 1;
+                }
+                if n == 0 {
+                    break;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+                if let Some((k, v)) = s.split_once('=').filter(|(k, _)| !k.is_empty()) {
+                    out.push((k.to_string(), v.to_string()));
+                }
+                p = p.add(n + 1);
+            }
+            let _ = DestroyEnvironmentBlock(block);
+        }
+        let _ = CloseHandle(tok);
+    }
+    out
+}
+
 struct Args {
     name: String,
     runs: usize,
@@ -234,6 +279,11 @@ struct Args {
     show: u16,
     watch: Vec<(String, String)>,
     env: Vec<(String, String)>,
+    unset: Vec<String>,
+    /// El entorno de una sesion nueva del usuario (como el que arma Windows Terminal), no el del arnes.
+    clean_env: bool,
+    /// Sacarle a la shell el recorte de velocidad de Windows para procesos en segundo plano (EcoQoS).
+    no_throttle: bool,
     /// La shell puede existir antes de lanzar (Etherm residente con una shell precargada).
     old_shell: bool,
 }
@@ -254,6 +304,9 @@ fn parse() -> Args {
         show: SW_SHOWMINNOACTIVE.0 as u16,
         watch: Vec::new(),
         env: Vec::new(),
+        unset: Vec::new(),
+        clean_env: false,
+        no_throttle: false,
         old_shell: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -284,8 +337,17 @@ fn parse() -> Args {
                 let (k, val) = s.split_once('=').expect("--env K=V");
                 a.env.push((k.into(), val.into()));
             }
+            "--unset" => a.unset.push(v(i)),
             "--key" => {
                 a.key = true;
+                step = 1;
+            }
+            "--no-throttle" => {
+                a.no_throttle = true;
+                step = 1;
+            }
+            "--clean-env" => {
+                a.clean_env = true;
                 step = 1;
             }
             "--old-shell" => {
@@ -362,6 +424,15 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
     FORCED_MIN.store(0, Ordering::Release);
     let before: HashSet<u32> = processes().iter().map(|p| p.pid).collect();
 
+    if a.clean_env {
+        let fresh = fresh_env();
+        for (k, _) in std::env::vars_os() {
+            std::env::remove_var(k);
+        }
+        for (k, v) in fresh {
+            std::env::set_var(k, v);
+        }
+    }
     let trace = std::env::temp_dir().join(format!("startbench-{}-{idx}.trace", std::process::id()));
     let _ = std::fs::remove_file(&trace);
     std::env::set_var("ETHERM_STARTUP_TRACE", &trace);
@@ -372,6 +443,9 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
     // El entorno del arnes trae NO_COLOR y TERM: la shell no los tendria abierta a mano (y oh-my-posh cambia con ellos).
     std::env::remove_var("NO_COLOR");
     std::env::remove_var("TERM");
+    for k in &a.unset {
+        std::env::remove_var(k);
+    }
     for (k, v) in &a.env {
         std::env::set_var(k, v);
     }
@@ -410,6 +484,9 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
         }) {
             r.shell = Some(ms(qpc()));
             shell = Some(p.pid);
+            if a.no_throttle {
+                no_throttle(p.pid);
+            }
             break;
         }
         std::thread::sleep(Duration::from_millis(1));

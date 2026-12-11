@@ -1,15 +1,15 @@
 //! La shell en una ConPTY. Usa el `conpty.dll` + `OpenConsole.exe` de Windows Terminal que van
 //! al lado de `etherm.exe` (los copia build.rs): el ConPTY de Windows descarta Sixel.
 //!
-//! Tres hilos: el lector (bytes de la shell -> emulacion, y avisa a la ventana), el escritor
+//! La consola se abre en otro hilo (`spawn` vuelve enseguida). Despues, tres hilos: el lector (bytes de la shell -> emulacion, y avisa a la ventana), el escritor
 //! (teclas y respuestas -> shell, asi la ventana nunca se traba si la shell no lee) y el que espera
 //! que la shell termine.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
@@ -64,11 +64,21 @@ pub fn resolve(args: &[String]) -> Result<Shell, String> {
 }
 
 pub struct Pty {
-    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    inner: Arc<Inner>,
     pub tx: Sender<Vec<u8>>,
-    child: Mutex<Box<dyn Child + Send + Sync>>,
     /// Bytes que llegaron de la shell (para el panel de rendimiento).
     pub received: Arc<AtomicU64>,
+}
+
+/// Lo que llena el hilo que abre la consola cuando termina (la ventana ya puede estar usando el
+/// `Pty`: lo que escribe espera en el canal y el tamaño se aplica al abrir).
+struct Inner {
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
+    size: Mutex<PtySize>,
+    closed: AtomicBool,
+    /// Los bytes previos (el splash) ya estan en la grilla.
+    pre_done: (Mutex<bool>, Condvar),
 }
 
 pub struct Wake {
@@ -77,19 +87,69 @@ pub struct Wake {
     pub exit: Box<dyn Fn(u32) + Send>,
 }
 
-pub fn spawn(
-    shell: &Shell,
-    cwd: Option<&Path>,
-    cols: u16,
-    rows: u16,
-    emu: Arc<Mutex<Emu>>,
-    tx: Sender<Vec<u8>>,
-    rx: Receiver<Vec<u8>>,
-    wake: Wake,
-) -> Result<Pty, String> {
-    let pair = native_pty_system()
-        .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
-        .map_err(|e| format!("Could not create the console: {e}"))?;
+/// Bytes que entran en la grilla antes que la shell (el splash), cuando esten listos.
+pub type Pre = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
+
+/// Codigo de salida con el que avisa `exit` si la shell no pudo arrancar.
+pub const SPAWN_FAILED: u32 = u32::MAX;
+
+/// Abre la shell en otro hilo y vuelve enseguida: crear la ConPTY y el proceso tarda decenas de
+/// milisegundos (mas si un antivirus mira cada proceso nuevo) y la ventana no tiene por que
+/// esperarlo. Antes de abrir la consola mete `pre` en la grilla: ConPTY hereda el cursor.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn(shell: &Shell, cwd: Option<&Path>, cols: u16, rows: u16, emu: Arc<Mutex<Emu>>, tx: Sender<Vec<u8>>, rx: Receiver<Vec<u8>>, wake: Wake, pre: Option<Pre>) -> Pty {
+    let inner = Arc::new(Inner {
+        master: Mutex::new(None),
+        child: Mutex::new(None),
+        size: Mutex::new(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }),
+        closed: AtomicBool::new(false),
+        pre_done: (Mutex::new(false), Condvar::new()),
+    });
+    let received = Arc::new(AtomicU64::new(0));
+    let (inner2, got, shell, cwd) = (inner.clone(), received.clone(), shell.clone(), cwd.map(Path::to_path_buf));
+    let started = std::thread::Builder::new().name("pty-spawn".into()).spawn(move || {
+        if let Some(pre) = pre {
+            if let Some(bytes) = pre() {
+                crate::trace::mark("splash-ready");
+                let mut e = emu.lock().unwrap();
+                e.feed(&bytes);
+                crate::trace::fed(&e.term);
+            }
+        }
+        {
+            let (m, cv) = &inner2.pre_done;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let exit = wake.exit;
+        if let Err(e) = open(&shell, cwd.as_deref(), &inner2, emu, got, rx, wake.output) {
+            *ERROR.lock().unwrap() = Some(e);
+            exit(SPAWN_FAILED);
+            return;
+        }
+        let pid = inner2.child.lock().unwrap().as_ref().and_then(|c| c.process_id());
+        std::thread::Builder::new()
+            .name("pty-wait".into())
+            .spawn(move || {
+                let code = pid.and_then(wait_pid).unwrap_or(0);
+                exit(code);
+            })
+            .ok();
+    });
+    if started.is_err() {
+        let (m, cv) = &inner.pre_done;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    Pty { inner, tx, received }
+}
+
+/// Por que no arranco la ultima shell que fallo (para el mensaje de la pestaña).
+pub static ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn open(shell: &Shell, cwd: Option<&Path>, inner: &Inner, emu: Arc<Mutex<Emu>>, got: Arc<AtomicU64>, rx: Receiver<Vec<u8>>, output: Box<dyn Fn() + Send>) -> Result<(), String> {
+    let size = *inner.size.lock().unwrap();
+    let pair = native_pty_system().openpty(size).map_err(|e| format!("Could not create the console: {e}"))?;
     let mut cmd = CommandBuilder::new(&shell.program);
     cmd.args(&shell.args);
     let home = env_path("USERPROFILE");
@@ -108,14 +168,14 @@ pub fn spawn(
     }
     crate::trace::mark("conpty-created");
     let child = pair.slave.spawn_command(cmd).map_err(|e| format!("Could not start {}: {e}", shell.program.display()))?;
+    if let Some(pid) = child.process_id() {
+        full_speed(pid);
+    }
     crate::trace::mark("shell-process");
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
 
-    let received = Arc::new(AtomicU64::new(0));
-    let got = received.clone();
-    let output = wake.output;
     // ETHERM_TRACE=archivo guarda todo lo que manda la shell, tal cual (para depurar la emulacion).
     let mut trace = std::env::var_os("ETHERM_TRACE").and_then(|p| std::fs::File::create(p).ok());
     std::thread::Builder::new()
@@ -161,22 +221,42 @@ pub fn spawn(
         })
         .map_err(|e| e.to_string())?;
 
-    let pty = Pty { master: Mutex::new(Some(pair.master)), tx, child: Mutex::new(child), received };
-    pty.watch(wake.exit);
-    Ok(pty)
+    *inner.child.lock().unwrap() = Some(child);
+    // Si mientras se abria la ventana cambio de tamaño o se cerro, se aplica ahora.
+    let now = *inner.size.lock().unwrap();
+    if now != size {
+        let _ = pair.master.resize(now);
+    }
+    *inner.master.lock().unwrap() = Some(pair.master);
+    if inner.closed.load(Ordering::Acquire) {
+        if let Some(c) = inner.child.lock().unwrap().as_mut() {
+            let _ = c.kill();
+        }
+        inner.master.lock().unwrap().take();
+    }
+    Ok(())
+}
+
+/// Que Windows no le baje la velocidad a la shell (EcoQoS): no tiene ventana propia y, sin esto, en
+/// bateria la trata como trabajo de fondo y arranca hasta 3 veces mas lento (docs/etherm-perf.md).
+pub fn full_speed(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION};
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SET_INFORMATION, false, pid) {
+            let st = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED, StateMask: 0 };
+            let _ = SetProcessInformation(h, ProcessPowerThrottling, &st as *const _ as *const _, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+            let _ = CloseHandle(h);
+        }
+    }
 }
 
 impl Pty {
-    fn watch(&self, exit: Box<dyn Fn(u32) + Send>) {
-        // Se espera el proceso por su id: `Child::wait` tomaria el Mutex hasta que la shell termine.
-        let pid = self.child.lock().unwrap().process_id();
-        std::thread::Builder::new()
-            .name("pty-wait".into())
-            .spawn(move || {
-                let code = pid.and_then(wait_pid).unwrap_or(0);
-                exit(code);
-            })
-            .ok();
+    /// Espera (hasta `ms`) a que los bytes previos esten en la grilla.
+    pub fn wait_pre(&self, ms: u64) {
+        let (m, cv) = &self.inner.pre_done;
+        let g = m.lock().unwrap();
+        let _ = cv.wait_timeout_while(g, std::time::Duration::from_millis(ms), |done| !*done);
     }
 
     pub fn write(&self, bytes: &[u8]) {
@@ -184,15 +264,20 @@ impl Pty {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
-        if let Some(m) = self.master.lock().unwrap().as_ref() {
-            let _ = m.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
+        *self.inner.size.lock().unwrap() = size;
+        if let Some(m) = self.inner.master.lock().unwrap().as_ref() {
+            let _ = m.resize(size);
         }
     }
 
     /// Cierra la consola: el lector recibe fin de archivo y termina.
     pub fn close(&self) {
-        let _ = self.child.lock().unwrap().kill();
-        self.master.lock().unwrap().take();
+        self.inner.closed.store(true, Ordering::Release);
+        if let Some(c) = self.inner.child.lock().unwrap().as_mut() {
+            let _ = c.kill();
+        }
+        self.inner.master.lock().unwrap().take();
     }
 }
 
