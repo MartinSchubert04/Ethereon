@@ -390,6 +390,9 @@ pub struct Emu {
     seen: Vec<u64>,
     seen_at: usize,
     fired: Vec<Option<Instant>>,
+    /// Paquete D (`shell::reapply`): PowerShell espera un comando (llego OSC 133;B y despues ni A, C
+    /// ni D; `App::write` lo baja al mandar Enter).
+    pub at_prompt: bool,
 }
 
 /// Tamano de la grilla para `Term::new` y `resize`.
@@ -437,6 +440,7 @@ impl Emu {
             seen: vec![0; 256],
             seen_at: 0,
             fired: Vec::new(),
+            at_prompt: false,
         }
     }
 
@@ -608,7 +612,7 @@ impl Emu {
     }
 
     fn feed_inner(&mut self, bytes: &[u8], cmd: &mut Cmd) {
-        let Emu { term, parser, scan, images, cwd, marking, feeds, .. } = self;
+        let Emu { term, parser, scan, images, cwd, marking, feeds, at_prompt, .. } = self;
         *feeds += 1;
         let n = bytes.len();
         let mut start = 0usize; // comienzo de lo que todavia no se le paso al parser
@@ -755,6 +759,7 @@ impl Emu {
                                 parser.advance(term, &bytes[start..i]);
                                 start = i;
                                 osc(term, cwd, marking, cmd, &scan.osc);
+                                prompt_state(at_prompt, &scan.osc);
                                 scan.st = St::Ground;
                             } else {
                                 scan.st = St::OscEsc;
@@ -769,6 +774,7 @@ impl Emu {
                     parser.advance(term, &bytes[start..i]);
                     start = i;
                     osc(term, cwd, marking, cmd, &scan.osc);
+                    prompt_state(at_prompt, &scan.osc);
                     scan.st = St::Ground;
                 }
             }
@@ -920,6 +926,15 @@ fn osc133(term: &mut Term<Listener>, marking: &mut bool, cmd: &mut Cmd, rest: &s
                 }
             }
         }
+        _ => {}
+    }
+}
+
+/// Paquete D: si la shell quedo esperando un comando (ver `Emu::at_prompt`).
+fn prompt_state(at: &mut bool, body: &[u8]) {
+    match body.strip_prefix(b"133;").and_then(|r| r.first()) {
+        Some(b'B') => *at = true,
+        Some(b'A' | b'C' | b'D') => *at = false,
         _ => {}
     }
 }

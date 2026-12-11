@@ -844,7 +844,7 @@ tab folder delay (`session.rs`, not B's), bell / running badges (need hooks in `
   `App::apply`; `os::backdrop(hwnd, true)` after `os::caption`; in `apply`, `WINDOW` →
   `renderer.set_translucent` + `os::backdrop`, `CHROME` → `restart_blink`; `BLINK_MS` replaced by
   `view::blink_ms()`; `chrome::Tab::of(t, &cfg)` in `render`; `view::scrollbar(auto)` for the bar
-  (marks on the bar kept the automatic rule; on `etherm-settings`, after C, they follow the bar: see §8.10); `WM_SETTINGCHANGE` reloads when `scheme_light` is set.
+  (marks on the bar kept the automatic rule; on `etherm-settings`, after C, they follow the bar: see §8.11); `WM_SETTINGCHANGE` reloads when `scheme_light` is set.
 - `emu.rs` (C): field `term_opts` and `Emu::set_cursor_default(style)` (changes `Term`'s default
   cursor without touching other options).
 - `config/mod.rs` / `presets.rs` (A2, append-only): `Style::font_x` and its `font_differs` line; the
@@ -882,9 +882,37 @@ random splash picture); every extra starts off.
 - Test-only: in debug builds with `ETHERM_TEST=1`, F24 opens hints and F23 a sample paste prompt
   (Ctrl can't be posted).
 
-### 8.10 Integration on `etherm-settings` (A2 + B + C)
+### 8.10 Package D status (branch `etherm-set-d`)
 
-Merged in that order (`git merge --no-ff`), each with `cargo test -p etherm` and a debug build
+Done: everything in D's row except the drawer widgets, which are A2's.
+
+- Settings (`sections/shell.rs`): `[prompt]` (engine, transient, newline, right, symbol, path_style,
+  time_format, git_fetch_status, console_title), `[prompt.show]` (20 segments), `[prompt.colors]` (9),
+  `[psreadline]` (prediction_source, prediction_view, prediction_key, edit_mode, vi_indicator, bell,
+  show_tooltips, completion_query_items, word_delimiters, history_*), `[psreadline.colors]` (19 tokens),
+  `[psreadline.recipes]` (8). Every one is `auto` = what the profile does; `Config` gained
+  `prompt_show`, `prompt_colors`, `psreadline_colors`, `psreadline_recipes`.
+- Writer (`shell::write`, `shell::sync` at startup), golden files in `apps/etherm/shell/golden/`
+  (`ETHERM_BLESS=1 cargo test -p etherm shell` rewrites them), generated scripts parsed by pwsh in a test.
+- Reapply: `Emu::at_prompt` (OSC 133 B/A/C/D, cleared by Enter in `App::write`) + `shell::poll` from
+  `on_wake` for tabs that were busy.
+- Profile block: `shell::hook::run(connect, yes, owner_hwnd)` (dialog with the diff, backup, write);
+  `Profile::read(path)?.status()` gives Connected / Outdated / Disconnected for the button's label.
+- Prompt editor model: `shell::prompt::PromptDoc` (`open`, `segments`, `set`, `remove`, `move_to`,
+  `add`, `save`) over `~/.config/etherm/shell/prompt.omp.json`; `prompt::preview(json, paths, cwd, width)`
+  renders on a thread (2 s limit) for a debounced preview.
+- Sample: `shell::sample(cfg, pal, cwd, cols)` (VT bytes; `sample::lines` with a prompt already rendered) and
+  `etherm --shell-sample <file>`.
+
+Pending for A2's drawer: the PSReadLine and Prompt pages are the generic rows from the registry; still to
+wire are (1) a "Connect to my profile" / "Disconnect" button calling `shell::hook::run(.., false,
+Some(hwnd))` with the label from `status()`, (2) the segment list of the Prompt page on `PromptDoc`
+(A2's list editor; reorder, left/right, template/colors per segment), (3) the Sample pane fed by
+`sample::lines` + `prompt::preview` (150 ms debounce).
+
+### 8.11 Integration on `etherm-settings` (A2 + B + C + D)
+
+Merged in that order (`git merge --no-ff`; D last), each with `cargo test -p etherm` and a debug build
 without warnings. What the merges changed beyond putting both sides together:
 
 - `main.rs`: A2's `on_key_with` carries C's `modal_key` (after the exited check, before search);
@@ -907,6 +935,10 @@ without warnings. What the merges changed beyond putting both sides together:
   is a comma-separated text row in the drawer (no checklist yet).
 - Triggers stay at `[[triggers.rule]]` (C's choice while root keys were broken); A2's macro fix
   would allow a root `[[trigger]]`, but moving it changes the file format C documented.
+- D: `apply` adds `SHELL` when the style changes and D's options depend on it, before A2's
+  `sync_style` overwrites `base`; `Emu::at_prompt` sits with B's and C's fields and `prompt_state`
+  runs after C's `osc(…, cmd, …)` in both OSC endings of `feed_inner` (C split `feed`). D's drawer
+  pieces (Connect button, segment editor, Sample prompt pane) are still to be built (§8.10).
 
 ## 9. Sources
 

@@ -13,7 +13,8 @@ alacritty_terminal = { version = "0.26", default-features = false }
 portable-pty = "0.9"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order: el prompt de oh-my-posh (shell/prompt.rs) se reescribe con las claves en su orden.
+serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 # etherm.toml: `toml` lee (rapido, con posiciones), `toml_edit` escribe sin tocar los comentarios.
 toml = "1.1"
