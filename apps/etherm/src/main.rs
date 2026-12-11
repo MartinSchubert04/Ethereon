@@ -74,6 +74,8 @@ const WM_SPARE: u32 = WM_APP + 5;
 /// contesta con `WM_TAKE_HOTKEY` (ver hotkey.rs).
 const WM_GIVE_HOTKEY: u32 = WM_APP + 6;
 const WM_TAKE_HOTKEY: u32 = WM_APP + 7;
+/// El renderer de la placa de video esta listo (ver `switch_gpu`).
+const WM_GPU_READY: u32 = WM_APP + 8;
 /// WM_MOUSELEAVE (no esta en el crate de windows).
 const WM_MOUSELEAVE_: u32 = 0x02A3;
 const TIMER_BLINK: usize = 1;
@@ -1180,12 +1182,8 @@ impl App {
                 }
             }
             TIMER_TICK => {
-                if self.renderer.warp && !self.in_modal {
-                    let ready = GPU.lock().unwrap().take();
-                    if let Some(p) = ready {
-                        self.switch_gpu(p);
-                    }
-                }
+                // Si avisaron durante un movimiento o cambio de tamaño (WM_GPU_READY lo deja).
+                self.try_gpu();
                 let mut dirty = self.tab().emu.lock().unwrap().tick();
                 // Las pestañas siguen la carpeta de su shell.
                 for t in &mut self.tabs {
@@ -1219,6 +1217,15 @@ impl App {
 
     /// De WARP a la placa de video (ver `run`): mismo cuadro, otro dispositivo. Si no se puede, se
     /// sigue con WARP.
+    fn try_gpu(&mut self) {
+        if self.renderer.warp && !self.in_modal {
+            let ready = GPU.lock().unwrap().take();
+            if let Some(p) = ready {
+                self.switch_gpu(p);
+            }
+        }
+    }
+
     fn switch_gpu(&mut self, p: render::Prepared) {
         trace::mark("gpu-switch");
         if self.renderer.adopt(p, self.hwnd).is_err() {
@@ -1332,6 +1339,9 @@ impl App {
         // sigue teniendo esta ventana hasta que el nuevo lo pida (WM_GIVE_HOTKEY).
         std::thread::spawn(|| {
             spare::retire();
+            // El siguiente arranca 400 ms despues: su proceso, su ConPTY y su pwsh compitiendo con
+            // la primera tecla demoraban el eco (atajo + tecla: 20 -> 16 ms de mediana).
+            std::thread::sleep(Duration::from_millis(400));
             spare::spawn_next();
         });
     }
@@ -1573,6 +1583,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_SPARE => with_app(|a| a.on_spare()),
         WM_HOTKEY if wp.0 == hotkey::ID as usize => with_app(|a| a.on_hotkey()),
         WM_GIVE_HOTKEY => with_app(|a| a.give_hotkey(HWND(wp.0 as *mut _))),
+        WM_GPU_READY => with_app(|a| a.try_gpu()),
         WM_TAKE_HOTKEY => with_app(|a| a.take_hotkey()),
         WM_SHOW_MENU => {
             // Debajo del boton, alineado con su borde izquierdo.
@@ -1904,6 +1915,7 @@ fn run() -> Result<(), String> {
     // ETHERM_WARP=1: WARP siempre. ETHERM_WARP=0: la placa de video desde el principio.
     let warp_env = std::env::var("ETHERM_WARP").ok();
     let kind = if resident || warp_env.is_some() { render::Kind::Gpu } else { render::Kind::Warp };
+    let gpu_target = target.clone();
     let prep = std::thread::Builder::new()
         .name("renderer".into())
         .spawn(move || {
@@ -1915,6 +1927,7 @@ fn run() -> Result<(), String> {
                     if let Ok(p) = Renderer::prepare(&style2, dpi0, render::Kind::Gpu) {
                         trace::mark("gpu-prepared");
                         *GPU.lock().unwrap() = Some(p);
+                        gpu_target.post(WM_GPU_READY, WPARAM(0), LPARAM(0));
                     }
                 });
             }
