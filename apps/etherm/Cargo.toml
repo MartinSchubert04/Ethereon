@@ -61,7 +61,8 @@ windows = { version = "0.61", features = [
 ] }
 windows-numerics = "0.2"
 
-# Solo para examples/startbench.rs (la medicion de arranque).
+# Solo para los ejemplos: examples/startbench.rs (la medicion de arranque) y examples/embedtest.rs
+# (PrintWindow).
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.61", features = [
   "Win32_Storage_FileSystem",
@@ -72,6 +73,7 @@ windows = { version = "0.61", features = [
   "Win32_System_SystemInformation",
   "Win32_UI_Accessibility",
   "Win32_System_StationsAndDesktops",
+  "Win32_Storage_Xps",
 ] }
 
 [build-dependencies]

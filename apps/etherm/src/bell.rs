@@ -37,6 +37,10 @@ impl App {
     /// Campana de la pestaña que se ve (lo de siempre, mas el sonido si se pidio).
     pub(crate) fn on_bell(&mut self) {
         let b = self.cfg.bell.clone();
+        // Panel de embed: Ethereon se entera (su pestaña); el destello y el sonido, como siempre.
+        if let Some(e) = self.embed.as_ref() {
+            crate::embed::emit(crate::embed::Ev::Bell { id: e.id });
+        }
         if b.flash {
             self.flash();
         }
@@ -57,7 +61,8 @@ impl App {
 
     /// El boton de la barra de tareas parpadea si la ventana no tiene el foco.
     fn flash_taskbar(&self) {
-        if !self.focused {
+        // La barra de tareas de un panel de embed es la de Ethereon: avisa con `bell`.
+        if !self.focused && self.embed.is_none() {
             let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: self.hwnd, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 3, dwTimeout: 0 };
             unsafe {
                 let _ = FlashWindowEx(&info);
@@ -117,6 +122,9 @@ impl App {
     /// Parpadea el boton de la barra de tareas hasta que se vuelva a la ventana; con la ventana
     /// al frente (un aviso de una pestaña de atras), unas veces.
     fn flash_taskbar_always(&self) {
+        if self.embed.is_some() {
+            return;
+        }
         let (flags, count) = if self.focused { (FLASHW_TRAY, 2) } else { (FLASHW_TRAY | FLASHW_TIMERNOFG, 3) };
         let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: self.hwnd, dwFlags: flags, uCount: count, dwTimeout: 0 };
         unsafe {

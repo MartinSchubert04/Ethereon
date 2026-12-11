@@ -22,6 +22,7 @@
 mod bell;
 mod chrome;
 mod config;
+mod embed;
 mod emu;
 mod glyphs;
 mod highlight;
@@ -102,6 +103,8 @@ const WM_SETTINGS_WAKE: u32 = WM_APP + 9;
 const WM_TEST: u32 = WM_APP + 20;
 /// WM_MOUSELEAVE (no esta en el crate de windows).
 const WM_MOUSELEAVE_: u32 = 0x02A3;
+/// WM_DPICHANGED_AFTERPARENT: a las ventanas hijas, cuando su ventana de arriba cambio de escala.
+const WM_DPICHANGED_AFTERPARENT_: u32 = 0x02E3;
 const TIMER_BLINK: usize = 1;
 const TIMER_TICK: usize = 2;
 /// Fin del destello de la campana (bell.rs).
@@ -121,16 +124,38 @@ const TIMER_PREVIEW: usize = 8;
 const PAINT_WAIT: Duration = Duration::from_millis(6);
 
 thread_local! {
-    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Las ventanas de este hilo y su app: una en una ventana comun, una por panel en modo embed
+    /// (embed.rs). Cada app en su RefCell: un mensaje para un panel mientras otro esta ocupado se
+    /// atiende igual.
+    static APPS: RefCell<Vec<(isize, std::rc::Rc<RefCell<App>>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// El renderer de la placa de video, cuando termina de prepararse (ver `run` y `switch_gpu`).
 static GPU: std::sync::Mutex<Option<render::Prepared>> = std::sync::Mutex::new(None);
 
-/// Corre `f` con la app si no esta ocupada (un mensaje que llega mientras la app atiende otro,
-/// por ejemplo WM_SIZE adentro de SetWindowPos, se atiende con el comportamiento por defecto).
-fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+/// La app de la ventana `hwnd`.
+fn app_of(hwnd: HWND) -> Option<std::rc::Rc<RefCell<App>>> {
+    APPS.with(|a| a.borrow().iter().find(|(h, _)| *h == hwnd.0 as isize).map(|(_, a)| a.clone()))
+}
+
+/// Anota la app de una ventana (o la saca, con `None`).
+fn set_app(hwnd: HWND, app: Option<std::rc::Rc<RefCell<App>>>) {
+    APPS.with(|a| {
+        let mut a = a.borrow_mut();
+        a.retain(|(h, _)| *h != hwnd.0 as isize);
+        if let Some(app) = app {
+            a.push((hwnd.0 as isize, app));
+        }
+    });
+}
+
+/// Corre `f` con la app de la ventana si no esta ocupada (un mensaje que llega mientras la app
+/// atiende otro, por ejemplo WM_SIZE adentro de SetWindowPos, se atiende con el comportamiento
+/// por defecto).
+fn with_app_for<R>(hwnd: HWND, f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    let app = app_of(hwnd)?;
+    let mut g = app.try_borrow_mut().ok()?;
+    Some(f(&mut g))
 }
 
 #[derive(Default)]
@@ -225,6 +250,9 @@ struct App {
     dropdown: bool,
     /// Manteniendo F2 (o el boton) en settings: se ve como antes de abrirlo.
     comparing: bool,
+    /// Es un panel de modo embed (embed.rs): una sola pestaña, sin barra ni marco, adentro de una
+    /// ventana de Ethereon.
+    embed: Option<embed::Pane>,
 }
 
 /// Duracion de un refresco del monitor de la ventana, segun su modo de video; 60 Hz si no se puede
@@ -281,7 +309,7 @@ impl App {
     }
 
     fn geom(&self) -> Geom {
-        Geom { s: self.dpi as f32 / 96.0, w: self.renderer.width, h: self.renderer.height }
+        Geom { s: self.dpi as f32 / 96.0, w: self.renderer.width, h: self.renderer.height, bare: self.embed.is_some() }
     }
 
     /// Salida nueva: se dibuja ahora o en el proximo refresco. Si ConPTY esta a mitad de un cuadro
@@ -317,6 +345,18 @@ impl App {
         self.frame_pending = false;
         if unsafe { IsIconic(self.hwnd) }.as_bool() {
             return;
+        }
+        // Un panel oculto (otra pestaña de Ethereon) o sin ventana no se dibuja: queda pendiente
+        // para cuando se vea. El primer cuadro si (`ready` es "abierto y dibujado").
+        if let Some(e) = self.embed.as_mut() {
+            if e.orphan || (!e.visible && e.drawn) {
+                e.stale = true;
+                // Titulo y campana igual le llegan a Ethereon.
+                self.after_output();
+                return;
+            }
+            e.drawn = true;
+            e.stale = false;
         }
         let pal = self.style.palette.clone();
         // "Sample" de settings: la grilla muestra la muestra en vez de la pestaña.
@@ -372,8 +412,13 @@ impl App {
         let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
         for attempt in 0..2 {
             // Paquete B: la pestaña con lo que usan sus extras (titulo, logo, puntos).
-            let tabs: Vec<chrome::Tab> = self.tabs.iter().map(|t| chrome::Tab::of(t, &self.cfg)).collect();
-            self.chrome.build(&mut self.renderer, &colors, g, &tabs, self.active, maximized, &self.cfg, &mut self.quads);
+            if self.embed.is_some() {
+                // Panel de embed: sin barra ni panel, la barra y las pestañas son las de Ethereon.
+                self.quads.clear();
+            } else {
+                let tabs: Vec<chrome::Tab> = self.tabs.iter().map(|t| chrome::Tab::of(t, &self.cfg)).collect();
+                self.chrome.build(&mut self.renderer, &colors, g, &tabs, self.active, maximized, &self.cfg, &mut self.quads);
+            }
 
             // Barra de desplazamiento, adentro del panel; antes, las marcas de prompt (marks.rs).
             // Paquete B: `window.scrollbar` (auto: esto). Las marcas van en la barra siempre que se
@@ -406,7 +451,10 @@ impl App {
         if drawn.is_ok() {
             trace::frame_presented();
         }
-        if let Err(e) = drawn {
+        if let (Err(e), true) = (&drawn, self.embed.is_some()) {
+            // Panel de embed: el dispositivo es de todos los paneles (pendiente: rehacerlo).
+            eprintln!("render: {e}");
+        } else if let Err(e) = drawn {
             // La GPU se reinicio (driver actualizado, escritorio remoto): renderer nuevo.
             if let Ok(r) = Renderer::new(self.hwnd, &scaled(&self.style, self.zoom), self.dpi) {
                 self.renderer = r;
@@ -427,7 +475,14 @@ impl App {
     fn after_output(&mut self) {
         let t = &self.tabs[self.active];
         if t.shared.title_dirty.swap(false, Ordering::AcqRel) {
-            let title = t.shared.title.lock().unwrap().clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Etherm".into());
+            let raw = t.shared.title.lock().unwrap().clone();
+            if let (Some(e), Some(title)) = (self.embed.as_mut(), raw.as_ref()) {
+                if e.title.as_ref() != Some(title) {
+                    e.title = Some(title.clone());
+                    embed::emit(embed::Ev::Title { id: e.id, title: title.clone() });
+                }
+            }
+            let title = raw.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Etherm".into());
             unsafe {
                 let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
             }
@@ -447,6 +502,7 @@ impl App {
         shell::poll(&self.tabs[i]);
         if i == self.active {
             self.request_frame();
+            self.embed_cwd();
             return;
         }
         let t = &self.tabs[i];
@@ -575,7 +631,7 @@ impl App {
         // NEW_TABS y RESTART: valen para lo que se abra despues (settings lo dice en la fila).
         // Paquete B: opacidad y fondo de la ventana (otra cadena de intercambio si hace falta) y el
         // parpadeo del cursor.
-        if bits.has(Apply::WINDOW) {
+        if bits.has(Apply::WINDOW) && self.embed.is_none() {
             let _ = self.renderer.set_translucent(self.hwnd);
             os::backdrop(self.hwnd, false);
         }
@@ -648,7 +704,9 @@ impl App {
         let font_changed = want.font_differs(&self.style);
         self.style = want;
         let p = &self.style.palette;
-        os::caption(self.hwnd, p.bg, p.fg, p.light);
+        if self.embed.is_none() {
+            os::caption(self.hwnd, p.bg, p.fg, p.light);
+        }
         os::dark_menus(!p.light);
         if font_changed {
             self.set_font();
@@ -723,6 +781,10 @@ impl App {
     }
 
     fn new_window(&self) {
+        // Un panel de embed no abre ventanas ni pestañas: eso es de Ethereon.
+        if self.embed.is_some() {
+            return;
+        }
         let Ok(exe) = std::env::current_exe() else { return };
         let mut cmd = std::process::Command::new(exe);
         cmd.args(&self.args);
@@ -751,6 +813,9 @@ impl App {
     /// Pestaña nueva a la derecha de la activa, con `shell` (la de la linea de comandos si no se
     /// dice) en la carpeta de la activa.
     fn new_tab(&mut self, shell: Option<pty::Shell>) {
+        if self.embed.is_some() {
+            return;
+        }
         let shell = shell.unwrap_or_else(|| self.shell.clone());
         // La carpeta del perfil, o la de la pestaña de la que se abre.
         let cwd = shell.cwd.clone().or_else(|| self.tabs.get(self.active).and_then(|t| t.cwd()).map(PathBuf::from));
@@ -822,7 +887,8 @@ impl App {
 
     /// Cierra la pestaña `i` (y su shell); la ultima cierra la ventana.
     fn close_tab(&mut self, i: usize) {
-        if i >= self.tabs.len() {
+        // El panel lo cierra Ethereon (`close`).
+        if i >= self.tabs.len() || self.embed.is_some() {
             return;
         }
         let t = self.tabs.remove(i);
@@ -933,6 +999,16 @@ impl App {
 
     /// `on_key` con los modificadores dados (las pruebas los mandan en `WM_TEST`).
     fn on_key_with(&mut self, vk: u16, m: input::Mods, ag: bool) -> bool {
+        // Panel de embed: los atajos de Ethereon (`keys`) son de Ethereon, salvo que settings este
+        // grabando un atajo.
+        if let Some(id) = self.embed.as_ref().map(|e| e.id) {
+            if !ag && !self.drawer.as_ref().is_some_and(|d| d.record.is_some()) {
+                if let Some(chord) = embed::forwarded(vk, m) {
+                    embed::emit(embed::Ev::Key { id, chord });
+                    return true;
+                }
+            }
+        }
         // F2 apretada en settings: como estaba antes de abrirlo (hasta soltarla).
         if vk == input::VK_F1 + 1 && self.drawer.as_ref().is_some_and(|d| d.focused) && !m.ctrl && !m.alt {
             self.compare(true);
@@ -949,7 +1025,7 @@ impl App {
             }
         }
         if self.tab().exited.is_some() {
-            if vk == input::VK_RETURN || vk == input::VK_ESCAPE {
+            if (vk == input::VK_RETURN || vk == input::VK_ESCAPE) && self.embed.is_none() {
                 self.close_tab(self.active);
             }
             return true;
@@ -1263,6 +1339,8 @@ impl App {
             TIMER_TICK => {
                 // Si avisaron durante un movimiento o cambio de tamaño (WM_GPU_READY lo deja).
                 self.try_gpu();
+                // Un panel no recibe WM_DPICHANGED: se mira aca (y con cada `bounds`).
+                self.embed_dpi();
                 let mut dirty = self.tab().emu.lock().unwrap().tick();
                 // Las pestañas siguen la carpeta de su shell.
                 for t in &mut self.tabs {
@@ -1596,6 +1674,21 @@ impl App {
     /// aviso hasta Enter o Esc.
     fn on_exit(&mut self, id: usize, code: u32) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        if let Some(e) = self.embed.as_ref() {
+            // Ethereon decide (como con sus pestañas locales); el panel queda con el aviso.
+            let pid = e.id;
+            if code == pty::SPAWN_FAILED {
+                let msg = pty::ERROR.lock().unwrap().clone().unwrap_or_else(|| "Could not start the shell.".into());
+                embed::emit(embed::Ev::Error { id: Some(pid), message: msg.clone() });
+                self.tabs[i].v.message = Some(msg);
+            } else {
+                self.tabs[i].v.message = Some(format!("{} exited with code {}.", self.tabs[i].shell.name, code as i32));
+            }
+            self.tabs[i].exited = Some(code);
+            embed::emit(embed::Ev::Exit { id: pid, code: code as i32 as i64 });
+            self.render();
+            return;
+        }
         if code == 0 {
             self.close_tab(i);
             return;
@@ -1613,6 +1706,12 @@ impl App {
 
     fn on_focus(&mut self, focused: bool) {
         self.focused = focused;
+        if let Some(e) = self.embed.as_mut() {
+            // Lo pidio Ethereon (`focus`): no hace falta avisarle.
+            if focused && !std::mem::take(&mut e.quiet_focus) {
+                embed::emit(embed::Ev::Focus { id: e.id });
+            }
+        }
         // La desplegable se esconde cuando se va el foco (como la consola de un juego).
         if !focused && self.dropdown && !test_mode() {
             unsafe {
@@ -1806,11 +1905,11 @@ unsafe fn hit_test(hwnd: HWND, sx: i32, sy: i32) -> u32 {
             _ => {}
         }
     }
-    let bar = Geom { s, w: rc.right as u32, h: rc.bottom as u32 }.bar_height() as i32;
+    let bar = Geom { s, w: rc.right as u32, h: rc.bottom as u32, bare: false }.bar_height() as i32;
     if p.y >= bar {
         return HTCLIENT;
     }
-    match with_app(|a| a.chrome.hit(p.x, p.y)) {
+    match with_app_for(hwnd, |a| a.chrome.hit(p.x, p.y)) {
         Some(Some(Hit::Max)) => HTMAXBUTTON,
         Some(Some(_)) => HTCLIENT,
         _ => HTCAPTION,
@@ -1819,42 +1918,42 @@ unsafe fn hit_test(hwnd: HWND, sx: i32, sy: i32) -> u32 {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let handled = match msg {
-        WM_WAKE => with_app(|a| a.on_wake(wp.0)),
-        WM_ENTERSIZEMOVE => with_app(|a| a.in_modal = true),
-        WM_EXITSIZEMOVE => with_app(|a| {
+        WM_WAKE => with_app_for(hwnd, |a| a.on_wake(wp.0)),
+        WM_ENTERSIZEMOVE => with_app_for(hwnd, |a| a.in_modal = true),
+        WM_EXITSIZEMOVE => with_app_for(hwnd, |a| {
             a.in_modal = false;
             a.interval = refresh_interval(hwnd);
         }),
-        WM_EXIT => with_app(|a| a.on_exit(lp.0 as usize, wp.0 as u32)),
-        WM_RESIZE_LATER => with_app(|a| a.on_size()),
-        WM_SPARE => with_app(|a| a.on_spare()),
-        WM_HOTKEY if wp.0 == hotkey::ID as usize => with_app(|a| a.on_hotkey()),
-        WM_GIVE_HOTKEY => with_app(|a| a.give_hotkey(HWND(wp.0 as *mut _))),
-        WM_GPU_READY => with_app(|a| a.try_gpu()),
-        WM_TAKE_HOTKEY => with_app(|a| a.take_hotkey()),
-        WM_SETTINGS_WAKE => with_app(|a| {
+        WM_EXIT => with_app_for(hwnd, |a| a.on_exit(lp.0 as usize, wp.0 as u32)),
+        WM_RESIZE_LATER => with_app_for(hwnd, |a| a.on_size()),
+        WM_SPARE => with_app_for(hwnd, |a| a.on_spare()),
+        WM_HOTKEY if wp.0 == hotkey::ID as usize => with_app_for(hwnd, |a| a.on_hotkey()),
+        WM_GIVE_HOTKEY => with_app_for(hwnd, |a| a.give_hotkey(HWND(wp.0 as *mut _))),
+        WM_GPU_READY => with_app_for(hwnd, |a| a.try_gpu()),
+        WM_TAKE_HOTKEY => with_app_for(hwnd, |a| a.take_hotkey()),
+        WM_SETTINGS_WAKE => with_app_for(hwnd, |a| {
             a.palette_fonts();
             a.settings_fonts();
             a.prompt_arrived();
             a.render();
         }),
-        WM_TEST if test_mode() => with_app(|a| a.on_test(wp.0, lp.0)),
+        WM_TEST if test_mode() => with_app_for(hwnd, |a| a.on_test(wp.0, lp.0)),
         // F2 suelta: termina la comparacion.
-        WM_KEYUP if wp.0 == 0x71 => with_app(|a| a.compare(false)),
+        WM_KEYUP if wp.0 == 0x71 => with_app_for(hwnd, |a| a.compare(false)),
         WM_DROPFILES => {
             let files = unsafe { dropped(windows::Win32::UI::Shell::HDROP(wp.0 as *mut _)) };
-            with_app(|a| a.import_files(&files))
+            with_app_for(hwnd, |a| a.import_files(&files))
         }
         WM_SHOW_MENU => {
             // Debajo del boton, alineado con su borde izquierdo.
-            let at = with_app(|a| {
+            let at = with_app_for(hwnd, |a| {
                 let s = a.dpi as f32 / 96.0;
                 let profiles: Vec<(String, String)> = pty::profiles(&a.cfg).into_iter().map(|p| (p.id, p.name)).collect();
                 ((6.0 * s).round() as i32, a.geom().bar_height() as i32, profiles, a.keymap.clone())
             });
             if let Some((x, y, profiles, keymap)) = at {
                 let id = unsafe { show_menu(hwnd, x, y, &profiles, &keymap) };
-                with_app(|a| {
+                with_app_for(hwnd, |a| {
                     a.chrome.hover = None;
                     a.menu_command(id);
                     a.render();
@@ -1876,6 +1975,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             return LRESULT(0);
         }
+        // Un panel de embed es todo terminal (nada de mover ni cambiar el tamaño desde aca).
+        WM_NCHITTEST if embed::active() => return LRESULT(HTCLIENT as isize),
         WM_NCHITTEST => {
             let (x, y) = lparam_xy(lp);
             return LRESULT(unsafe { hit_test(hwnd, x, y) } as isize);
@@ -1886,7 +1987,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         // Etherm: se atienden sus mensajes aca para que Windows no pinte el suyo.
         WM_NCMOUSEMOVE => {
             let on_max = wp.0 as u32 == HTMAXBUTTON;
-            with_app(|a| a.set_hover(on_max.then_some(Hit::Max)));
+            with_app_for(hwnd, |a| a.set_hover(on_max.then_some(Hit::Max)));
             if !test_mode() {
                 unsafe {
                     let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: hwnd, dwHoverTime: 0 };
@@ -1898,19 +1999,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             None
         }
-        WM_NCMOUSELEAVE | WM_MOUSELEAVE_ => with_app(|a| {
+        WM_NCMOUSELEAVE | WM_MOUSELEAVE_ => with_app_for(hwnd, |a| {
             a.chrome.pressed = None;
             a.set_hover(None);
         }),
-        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wp.0 as u32 == HTMAXBUTTON => with_app(|a| a.chrome.pressed = Some(Hit::Max)),
-        WM_NCLBUTTONUP if wp.0 as u32 == HTMAXBUTTON => with_app(|a| {
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wp.0 as u32 == HTMAXBUTTON => with_app_for(hwnd, |a| a.chrome.pressed = Some(Hit::Max)),
+        WM_NCLBUTTONUP if wp.0 as u32 == HTMAXBUTTON => with_app_for(hwnd, |a| {
             if a.chrome.pressed.take() == Some(Hit::Max) {
                 a.chrome_action(Hit::Max);
             }
         }),
         WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => Some(()),
         WM_SIZE => {
-            if with_app(|a| a.on_size()).is_none() {
+            if with_app_for(hwnd, |a| a.on_size()).is_none() {
                 unsafe {
                     let _ = PostMessageW(Some(hwnd), WM_RESIZE_LATER, WPARAM(0), LPARAM(0));
                 }
@@ -1918,7 +2019,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             Some(())
         }
         WM_PAINT => {
-            with_app(|a| a.render());
+            with_app_for(hwnd, |a| a.render());
             unsafe {
                 let _ = ValidateRect(Some(hwnd), None);
             }
@@ -1927,7 +2028,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_ERASEBKGND => return LRESULT(1),
         // Paquete B: Windows paso a modo claro u oscuro: `appearance.scheme_light`.
         WM_SETTINGCHANGE => {
-            with_app(|a| {
+            with_app_for(hwnd, |a| {
                 if !a.cfg.appearance.scheme_light.is_empty() {
                     let st = a.watch.stamp();
                     a.reload_config(st);
@@ -1935,9 +2036,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             });
             None
         }
-        WM_TIMER => with_app(|a| a.on_timer(wp.0)),
-        WM_CHAR => with_app(|a| a.on_char(wp.0 as u16, false)),
-        WM_SYSCHAR => with_app(|a| a.on_char(wp.0 as u16, true)),
+        WM_TIMER => with_app_for(hwnd, |a| a.on_timer(wp.0)),
+        WM_CHAR => with_app_for(hwnd, |a| a.on_char(wp.0 as u16, false)),
+        WM_SYSCHAR => with_app_for(hwnd, |a| a.on_char(wp.0 as u16, true)),
         // Alt solo no activa el menu de la ventana (se comeria la tecla siguiente); Alt+F4 si cierra.
         WM_SYSKEYDOWN | WM_SYSKEYUP if wp.0 as u16 != 0x73 => Some(()),
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP => {
@@ -1950,11 +2051,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 WM_RBUTTONDOWN => (2, true),
                 _ => (2, false),
             };
-            with_app(|a| a.on_button(b, down, x, y))
+            // Un clic en un panel de embed le da el foco del teclado (Windows no lo hace solo).
+            if down && embed::active() && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } != hwnd {
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
+                }
+            }
+            with_app_for(hwnd, |a| a.on_button(b, down, x, y))
         }
         WM_MOUSEMOVE => {
             let (x, y) = lparam_xy(lp);
-            with_app(|a| a.on_move(x, y))
+            with_app_for(hwnd, |a| a.on_move(x, y))
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1963,7 +2070,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut p);
             }
-            with_app(|a| a.on_wheel(delta, p.x, p.y))
+            with_app_for(hwnd, |a| a.on_wheel(delta, p.x, p.y))
         }
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
             let mut p = POINT::default();
@@ -1972,7 +2079,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = ScreenToClient(hwnd, &mut p);
             }
             // En la barra, settings y la paleta, la flecha; en la terminal, la I (o la mano sobre un enlace).
-            let cursor = with_app(|a| if a.in_bar(p.y) || a.drawer_contains(p.x, p.y) || a.palette.as_ref().is_some_and(|q| !q.hits.is_empty() && q.hits[0].1[0] <= p.x as f32 && p.x as f32 <= q.hits[0].1[2] && q.hits[0].1[1] <= p.y as f32 && p.y as f32 <= q.hits[0].1[3]) { IDC_ARROW } else if a.tab().v.link.is_some() { IDC_HAND } else { IDC_IBEAM }).unwrap_or(IDC_IBEAM);
+            let cursor = with_app_for(hwnd, |a| if a.in_bar(p.y) || a.drawer_contains(p.x, p.y) || a.palette.as_ref().is_some_and(|q| !q.hits.is_empty() && q.hits[0].1[0] <= p.x as f32 && p.x as f32 <= q.hits[0].1[2] && q.hits[0].1[1] <= p.y as f32 && p.y as f32 <= q.hits[0].1[3]) { IDC_ARROW } else if a.tab().v.link.is_some() { IDC_HAND } else { IDC_IBEAM }).unwrap_or(IDC_IBEAM);
             unsafe {
                 if let Ok(c) = LoadCursorW(None, cursor) {
                     SetCursor(Some(c));
@@ -1980,11 +2087,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             return LRESULT(1);
         }
-        WM_SETFOCUS => with_app(|a| a.on_focus(true)),
-        WM_KILLFOCUS => with_app(|a| a.on_focus(false)),
+        WM_SETFOCUS => with_app_for(hwnd, |a| a.on_focus(true)),
+        WM_KILLFOCUS => with_app_for(hwnd, |a| a.on_focus(false)),
         WM_DPICHANGED => {
             let rc = unsafe { *(lp.0 as *const RECT) };
-            with_app(|a| a.on_dpi((wp.0 & 0xFFFF) as u32, &rc))
+            with_app_for(hwnd, |a| a.on_dpi((wp.0 & 0xFFFF) as u32, &rc))
         }
         WM_GETMINMAXINFO => {
             let info = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
@@ -1993,7 +2100,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_CLOSE => {
             trace::mark("close");
-            with_app(|a| {
+            with_app_for(hwnd, |a| {
                 // Lo que settings no guardo todavia.
                 if a.edits.as_ref().is_some_and(|e| e.save_due.is_some()) {
                     a.save_now();
@@ -2008,10 +2115,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             Some(())
         }
+        WM_DESTROY if embed::active() => {
+            embed::on_destroy(hwnd);
+            Some(())
+        }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
             Some(())
         }
+        // Un panel de embed: la ventana de Ethereon cambio de monitor.
+        WM_DPICHANGED_AFTERPARENT_ => with_app_for(hwnd, |a| a.embed_dpi()),
         _ => None,
     };
     if handled.is_some() {
@@ -2144,6 +2257,11 @@ fn run() -> Result<(), String> {
     pty::full_speed(std::process::id());
     // etherm [shell] [--cwd carpeta]
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // --embed <hwnd>: paneles adentro de Ethereon, manejados por stdin / stdout (embed.rs).
+    if let Some(i) = args.iter().position(|a| a == "--embed") {
+        let parent = args.get(i + 1).and_then(|h| h.parse::<u64>().ok()).ok_or("--embed needs the parent window (a number).")?;
+        return embed::run(parent, loading.take());
+    }
     let mut cwd: Option<PathBuf> = None;
     if let Some(i) = args.iter().position(|a| a == "--cwd") {
         if i + 1 < args.len() {
@@ -2295,7 +2413,7 @@ fn run() -> Result<(), String> {
     // Terminal), con la barra y el panel alrededor. Sin marco: el tamaño de la ventana es el del
     // area de cliente.
     unsafe {
-        let (w, h) = Geom { s: dpi as f32 / 96.0, w: 0, h: 0 }.window_for(cols as u32, rows as u32, m.cell_w, m.cell_h);
+        let (w, h) = Geom { s: dpi as f32 / 96.0, w: 0, h: 0, bare: false }.window_for(cols as u32, rows as u32, m.cell_w, m.cell_h);
         let _ = SetWindowPos(hwnd, None, 0, 0, w as i32, h as i32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         // La sombra de Windows alrededor de la ventana sin marco.
         let margins = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 };
@@ -2363,10 +2481,11 @@ fn run() -> Result<(), String> {
         look_profile,
         dropdown: false,
         comparing: false,
+        embed: None,
     };
     let frame_timer = app.frame_timer;
     trace::mark("app-ready");
-    APP.with(|a| *a.borrow_mut() = Some(app));
+    set_app(hwnd, Some(std::rc::Rc::new(RefCell::new(app))));
 
     unsafe {
         // El repuesto queda oculto (pero dibujado) hasta que alguien lo pida.
@@ -2379,7 +2498,7 @@ fn run() -> Result<(), String> {
         // El repuesto oculto se dibuja como va a quedar al mostrarse: con foco (salvo en modo prueba,
         // que se muestra sin activarse).
         let fg = if resident { !test_mode() } else { GetForegroundWindow() == hwnd };
-        with_app(|a| {
+        with_app_for(hwnd, |a| {
             a.focused = fg;
             a.tab_mut().v.focused = fg;
             if hud {
@@ -2393,7 +2512,7 @@ fn run() -> Result<(), String> {
         // settings:<n>, palette).
         if test_mode() {
             if let Ok(open) = std::env::var("ETHERM_TEST_OPEN") {
-                with_app(|a| match open.split_once(':') {
+                with_app_for(hwnd, |a| match open.split_once(':') {
                     Some(("settings", n)) => a.on_test(1, n.parse().unwrap_or(0)),
                     _ if open == "palette" => a.on_test(2, 0),
                     _ => a.on_test(1, 0),
@@ -2403,7 +2522,7 @@ fn run() -> Result<(), String> {
         // El repuesto ya esta dibujado: recien ahora toma el atajo global, asi una tecla que le
         // llega se contesta en un cuadro. Hasta aca lo atiende la ventana del repuesto anterior.
         if resident {
-            with_app(|a| a.take_hotkey());
+            with_app_for(hwnd, |a| a.take_hotkey());
         }
 
         // Bucle de mensajes que ademas espera el timer de cuadros.
@@ -2411,7 +2530,7 @@ fn run() -> Result<(), String> {
         loop {
             let r = MsgWaitForMultipleObjectsEx(Some(&[frame_timer]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if r == WAIT_OBJECT_0 {
-                with_app(|a| {
+                with_app_for(hwnd, |a| {
                     if a.frame_pending {
                         a.render();
                     }
@@ -2426,7 +2545,7 @@ fn run() -> Result<(), String> {
                     let vk = msg.wParam.0 as u16;
                     // Alt+F4 sigue cerrando la ventana.
                     let alt_f4 = msg.message == WM_SYSKEYDOWN && vk == 0x73;
-                    if !alt_f4 && with_app(|a| a.on_key(vk)).unwrap_or(false) {
+                    if !alt_f4 && with_app_for(msg.hwnd, |a| a.on_key(vk)).unwrap_or(false) {
                         continue;
                     }
                 }

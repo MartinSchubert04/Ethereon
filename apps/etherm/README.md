@@ -55,6 +55,7 @@ etherm --hud            start with the performance panel on
 etherm --resident       keep a hidden, ready Etherm: the next `etherm` opens in ~22 ms, the hotkey in ~4 ms (~310 MB)
 etherm --resident=off   close it
 etherm --autostart=on   start `etherm --resident` at logon (HKCU Run value "Etherm"); =off removes it
+etherm --embed <hwnd>   host Etherm panes inside Ethereon's windows (see "Embedded in Ethereon")
 ```
 
 ### Hotkey
@@ -418,11 +419,78 @@ Shift, 2 Ctrl, 4 Alt), 4 closes both, 5 toggles Sample, 6 compares (lparam 1 / 0
 `ETHERM_TEST_OPEN=settings`, `settings:<n>` or `palette` opens one at startup. In test mode the file
 dialogs and autostart are skipped.
 
+## Embedded in Ethereon
+
+`etherm --embed <hwnd>` is a host process (one per Ethereon) with no window of its own. Ethereon
+talks to it over stdin / stdout, one JSON object per line; nothing else is printed on stdout. Each
+**pane** is a `WS_CHILD | WS_CLIPSIBLINGS` window of an Ethereon window (another process: legal
+Win32) with one session and no title bar, tabs or frame. Everything else is a normal Etherm tab:
+renderer, ConPTY, `etherm.toml` with live reload, highlighting, search, hints, links, Sixel, the
+settings drawer (Ctrl+,) and the palette, drawn inside the pane. Inside the pane the grid keeps
+Etherm's own padding (`window.padding_*`); margin, border and bar are Ethereon's.
+
+Rects are physical pixels in client coordinates of the pane's parent window, `[x, y, w, h]`;
+fractions are accepted and each edge is rounded (two panes that touch keep touching).
+
+Ethereon → Etherm (stdin):
+
+| op | fields | |
+|---|---|---|
+| `open` | `id`, `shell` (powershell, cmd, wsl, gitbash; pwsh / null = Etherm's default profile; or any Etherm profile id), `cwd` (or null), `rect`, `visible` (default true), `focus` (default false), `parent` (HWND as a number; default the `--embed` one) | new pane |
+| `bounds` | `id`, `rect` | move / resize (several in one batch: only the last counts) |
+| `visible` | `id`, `visible` | show / hide (hidden panes keep reading but do not draw) |
+| `holes` | `id`, `rects` (parent client coordinates) | cut those rects out of the pane with `SetWindowRgn` so Ethereon's overlays show; `[]` = whole pane |
+| `focus` | `id` | keyboard focus (`SetFocus`) |
+| `blur` | | Ethereon took the focus: panes draw an unfocused cursor |
+| `input` | `id`, `text` | text to the shell, as is |
+| `keys` | `chords` | Ethereon's shortcuts: forwarded as `key` instead of handled |
+| `close` | `id` | kill the session, destroy the pane |
+| `reparent` | `id`, `parent`, `rect`, `visible` (default true) | move the pane to another Ethereon window with its session, scrollback and atlas; holes are reset; answers `ready` again |
+| `quit` | | close everything and exit (stdin EOF too) |
+
+Etherm → Ethereon (stdout): `hello {version}`, `ready {id, hwnd}` (pane created and drawn once,
+also after `reparent`), `title {id, title}` (OSC 0/2, only when it changes), `cwd {id, path}`
+(OSC 7 / 9;9), `focus {id}` (the pane got focus by a click or Windows restoring it; not after a
+`focus` op), `key {id, chord}`, `bell {id}`, `exit {id, code}` (signed, like `%errorlevel%`; the
+pane stays with a message until `close`), `error {id?, message}`.
+
+Chords use Ethereon's format (`Ctrl+Shift+T`, `Ctrl+,`, `Ctrl+=`, `Ctrl+Tab`, `Win+…`) or
+Etherm's (`ctrl+shift+t`, `ctrl+comma`), case-insensitive and exact (Ctrl+T is not Ctrl+Shift+T).
+`key` sends back the string as given, except `…+Arrows` (any arrow), which comes back with the
+arrow pressed (`Ctrl+Shift+ArrowRight`). A digit or `-` `.` `/` matches the main and the numpad
+key. AltGr combinations and keys typed while Settings is recording a shortcut are never forwarded.
+Alt+F4 reaches Ethereon's window.
+
+If an Ethereon window is destroyed with panes inside, Windows destroys the pane windows but the
+host keeps their sessions (orphans) until `reparent` (a new pane window, a new `hwnd` in `ready`)
+or `close`. Sessions report to the host's message-only window, not to the pane window, so nothing
+is lost meanwhile.
+
+All panes share one Direct3D device (created when the host starts, on the graphics card unless
+`[startup] gpu = "warp"`) and the glyph atlas of panes with the same font and scale. A pane
+never comes to the front or activates anything: focus only with `SetFocus` on `focus` or a click.
+Panes present without waiting for vblank (DWM still composes once per refresh), so several panes
+drawing in the same tick do not wait for each other. DPI follows the parent window: checked on
+every `bounds`, `reparent`, `WM_DPICHANGED_AFTERPARENT` and every 250 ms.
+
+Test without Ethereon (two plain test windows at the bottom of the z-order, captures with
+`PrintWindow` as PNG and an event log in the folder):
+
+```
+cargo build -p etherm --release
+cargo run -p etherm --example embedtest -- <folder> target\release\etherm.exe
+```
+
+Numbers (December 2026, release, the user's desktop): `open` → `ready` with the host running,
+median 14 ms (10 panes, 13–16 ms); the first pane right after starting the host 200–220 ms (it
+waits for the graphics card's device); `reparent` → `ready` 7–9 ms, also for an orphan.
+
 ## How it works
 
 | File | What it does |
 |---|---|
 | `main.rs` | Window (frameless, hit-testing), message loop, tabs, mouse, zoom, timers, applying a reloaded config (`App::apply`) |
+| `embed.rs` | `--embed`: the host, its protocol, panes as child windows of Ethereon, holes, forwarded keys, reparent and orphans |
 | `keys.rs` | Shortcuts: `Action`, the default keymap and running an action |
 | `search.rs`, `select.rs`, `paste.rs`, `bell.rs` | Search bar (literal or regex), mouse selection and copy, paste and its warnings, the bell and output events (triggers, long commands) |
 | `links.rs` | Links under the mouse: OSC 8, URLs, link rules and paths; opening them safely |

@@ -8,8 +8,11 @@
 //!   cuadro no depende de cuanto texto haya.
 //! - Las imagenes (Sixel) van a otro atlas y se leen igual, con el pedazo que le toca a cada celda.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use windows::core::{Interface, Result, HSTRING, PCSTR, PCWSTR};
@@ -137,6 +140,47 @@ struct Fonts {
     typography: Option<IDWriteTypography>,
 }
 
+/// Las letras de un renderer: las fuentes, el atlas y que glifo esta en cada casillero. En una
+/// ventana comun es de su renderer; en modo embed (embed.rs) la comparten los paneles con la misma
+/// fuente y escala (`Renderer::share`), asi un panel nuevo no arma otro atlas (16 MB) ni vuelve a
+/// dibujar los glifos que ya estan. Cada cuadro vuelve a pedir los casilleros de todas sus celdas
+/// (view.rs), asi que si otro panel vacia el atlas, el cuadro siguiente de este los pide de nuevo.
+struct Glyphs {
+    /// La fuente y la escala con las que se armo (para encontrarlo, ver `shared_glyphs`).
+    style: Style,
+    dpi: u32,
+    fonts: Fonts,
+    atlas: Atlas,
+    /// Glifo -> casillero del atlas. ASCII va en una tabla aparte, sin hash.
+    ascii: Vec<u32>,
+    map: HashMap<(String, u8), u32>,
+    next_slot: u32,
+    pending: Vec<(u32, String, u8, bool)>,
+}
+
+impl Glyphs {
+    fn new(style: &Style, dpi: u32, fonts: Fonts, atlas: Atlas) -> Glyphs {
+        Glyphs { style: style.clone(), dpi, fonts, atlas, ascii: vec![0; 128 * 4], map: HashMap::new(), next_slot: 1, pending: Vec::new() }
+    }
+
+    fn fits(&self, style: &Style, dpi: u32) -> bool {
+        self.dpi == dpi && !self.style.font_differs(style)
+    }
+}
+
+thread_local! {
+    /// Los atlas compartidos de los paneles (modo embed): el de cada fuente y escala en uso.
+    static SHARED: RefCell<Vec<Weak<RefCell<Glyphs>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Modo embed: las cadenas de intercambio siempre opacas (un panel hijo de otra ventana no puede
+/// dejar ver lo de atras) y `Present` sin esperar el refresco (ver `draw`).
+pub static EMBED: AtomicBool = AtomicBool::new(false);
+
+fn embed() -> bool {
+    EMBED.load(Ordering::Relaxed)
+}
+
 /// La composicion de DirectComposition que muestra una cadena de intercambio con alfa (fondo
 /// transparente, `window.opacity` < 1): un visual con la cadena, en la ventana.
 struct Comp {
@@ -167,7 +211,7 @@ impl Drop for Comp {
 /// la ventana con DirectComposition (las cadenas de una ventana no pueden tener alfa).
 unsafe fn swap_chain(device: &ID3D11Device, factory: &IDXGIFactory2, hwnd: HWND, w: u32, h: u32) -> Result<(IDXGISwapChain1, Option<Comp>)> {
     use windows::Win32::Graphics::DirectComposition::*;
-    if !crate::view::look().translucent() {
+    if embed() || !crate::view::look().translucent() {
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -250,14 +294,11 @@ pub struct Renderer {
     pub(crate) dwrite: IDWriteFactory2,
     /// Las fuentes que van adentro del exe (`None` en un Windows sin DirectWrite 3).
     embedded: Option<Embedded>,
-    fonts: Fonts,
-    atlas: Atlas,
+    /// Fuentes, atlas y casilleros (compartidos entre paneles en modo embed, ver `Glyphs`).
+    gl: Rc<RefCell<Glyphs>>,
+    /// Busca y deja su atlas en `SHARED` al cambiar de fuente (los paneles de embed.rs).
+    share: bool,
     images: Option<ImageAtlas>,
-    /// Glifo -> casillero del atlas. ASCII va en una tabla aparte, sin hash.
-    ascii: Vec<u32>,
-    glyphs: HashMap<(String, u8), u32>,
-    next_slot: u32,
-    pending: Vec<(u32, String, u8, bool)>,
     pub width: u32,
     pub height: u32,
     /// El atlas se lleno en este cuadro: hay que vaciarlo y armar el cuadro de nuevo.
@@ -290,8 +331,8 @@ pub struct Prepared {
     brush: ID2D1SolidColorBrush,
     dwrite: IDWriteFactory2,
     embedded: Option<Embedded>,
-    fonts: Fonts,
-    atlas: Atlas,
+    /// Las letras armadas con el estilo de `prepare` (el primer panel de embed las toma).
+    glyphs: Option<Glyphs>,
     ui: Ui,
 }
 
@@ -305,6 +346,7 @@ impl Prepared {
             let (swap, comp) = swap_chain(&self.device, &self.factory, hwnd, 0, 0)?;
             let _ = self.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             crate::trace::mark("swapchain");
+            let Some(glyphs) = self.glyphs else { return Err(windows::core::Error::empty()) };
             let r = Renderer {
                 warp: self.warp,
                 device: self.device,
@@ -321,13 +363,9 @@ impl Prepared {
                 brush: self.brush,
                 dwrite: self.dwrite,
                 embedded: self.embedded,
-                fonts: self.fonts,
-                atlas: self.atlas,
+                gl: Rc::new(RefCell::new(glyphs)),
+                share: false,
                 images: None,
-                ascii: vec![0; 128 * 4],
-                glyphs: HashMap::new(),
-                next_slot: 1,
-                pending: Vec::new(),
                 width: 0,
                 height: 0,
                 atlas_full: false,
@@ -337,6 +375,79 @@ impl Prepared {
             Ok(r)
         }
     }
+
+    /// Modo embed: un renderer para la ventana de un panel con este dispositivo, sus shaders y su
+    /// fabrica de DirectWrite (lo caro de crear: el dispositivo de la placa de video tarda ~160 ms),
+    /// y el atlas de los paneles con la misma fuente y escala. Lo propio de cada panel: la cadena de
+    /// intercambio, el atlas de la interfaz (settings, la paleta) y el de las imagenes.
+    pub fn attach_shared(&mut self, hwnd: HWND, style: &Style, dpi: u32) -> Result<Renderer> {
+        unsafe {
+            let (swap, comp) = swap_chain(&self.device, &self.factory, hwnd, 0, 0)?;
+            let consts = buffer(&self.device, std::mem::size_of::<Consts>() as u32, D3D11_BIND_CONSTANT_BUFFER, 0, 0)?;
+            let ui = self.ui.sibling(&self.device, &self.d2d)?;
+            // Las letras de `prepare` entran al registro la primera vez (si son de esta fuente).
+            if let Some(g) = self.glyphs.take() {
+                let g = Rc::new(RefCell::new(g));
+                SHARED.with(|s| s.borrow_mut().push(Rc::downgrade(&g)));
+                // Se sueltan cuando no las usa ningun panel: hasta entonces vive en el registro
+                // gracias a este primer panel (si no es de su fuente, se descartan ya).
+                if g.borrow().fits(style, dpi) {
+                    let r = self.renderer(swap, comp, consts, ui, g);
+                    r.apply_aa();
+                    return Ok(r);
+                }
+            }
+            let g = shared_glyphs(&self.device, &self.d2d, &self.dwrite, self.embedded.as_ref(), style, dpi)?;
+            let r = self.renderer(swap, comp, consts, ui, g);
+            r.apply_aa();
+            Ok(r)
+        }
+    }
+
+    fn renderer(&self, swap: IDXGISwapChain1, comp: Option<Comp>, consts: ID3D11Buffer, ui: Ui, gl: Rc<RefCell<Glyphs>>) -> Renderer {
+        Renderer {
+            warp: self.warp,
+            device: self.device.clone(),
+            ctx: self.ctx.clone(),
+            swap: Some(swap),
+            comp,
+            fx: Fx::default(),
+            rtv: None,
+            vs: self.vs.clone(),
+            ps: self.ps.clone(),
+            consts,
+            cells: None,
+            d2d: self.d2d.clone(),
+            brush: self.brush.clone(),
+            dwrite: self.dwrite.clone(),
+            embedded: self.embedded.clone(),
+            gl,
+            share: true,
+            images: None,
+            width: 0,
+            height: 0,
+            atlas_full: false,
+            ui,
+        }
+    }
+}
+
+/// Las letras compartidas de esta fuente y escala: las de otro panel o unas nuevas (que quedan en
+/// el registro mientras alguien las use).
+unsafe fn shared_glyphs(device: &ID3D11Device, d2d: &ID2D1DeviceContext, dw: &IDWriteFactory2, emb: Option<&Embedded>, style: &Style, dpi: u32) -> Result<Rc<RefCell<Glyphs>>> {
+    let found = SHARED.with(|s| {
+        let mut s = s.borrow_mut();
+        s.retain(|w| w.strong_count() > 0);
+        s.iter().filter_map(|w| w.upgrade()).find(|g| g.borrow().fits(style, dpi))
+    });
+    if let Some(g) = found {
+        return Ok(g);
+    }
+    let fonts = make_fonts(dw, emb, style, dpi)?;
+    let atlas = make_atlas(device, d2d, fonts.metrics)?;
+    let g = Rc::new(RefCell::new(Glyphs::new(style, dpi, fonts, atlas)));
+    SHARED.with(|s| s.borrow_mut().push(Rc::downgrade(&g)));
+    Ok(g)
 }
 
 impl Renderer {
@@ -389,6 +500,25 @@ impl Renderer {
             self.comp = comp;
         }
         Ok(())
+    }
+
+    /// Modo embed: la ventana del panel se destruyo (se cerro la ventana de Ethereon donde estaba).
+    /// Se suelta su cadena de intercambio; el resto (atlas, sesion) espera a `attach`.
+    pub fn detach(&mut self) {
+        self.rtv = None;
+        unsafe {
+            self.ctx.OMSetRenderTargets(None, None);
+            self.ctx.ClearState();
+            self.ctx.Flush();
+        }
+        self.swap = None;
+        self.comp = None;
+    }
+
+    /// Modo embed: la cadena de intercambio en la ventana nueva del panel.
+    pub fn attach(&mut self, hwnd: HWND) -> Result<()> {
+        let (w, h) = (self.width, self.height);
+        self.recreate_swap(hwnd, w, h)
     }
 
     /// `window.opacity` paso de opaca a transparente o al reves: otra clase de cadena de
@@ -447,25 +577,37 @@ impl Renderer {
             crate::trace::mark("atlas");
             let ui = Ui::new(&device, &d2d, embedded.as_ref().map(|e| e.main.clone()))?;
             crate::trace::mark("ui-atlas");
-            Ok(Prepared { warp, device, ctx, factory, vs, ps, consts, d2d, brush, dwrite, embedded, fonts, atlas, ui })
+            let glyphs = Some(Glyphs::new(style, dpi, fonts, atlas));
+            Ok(Prepared { warp, device, ctx, factory, vs, ps, consts, d2d, brush, dwrite, embedded, glyphs, ui })
         }
     }
 
     pub fn metrics(&self) -> Metrics {
-        self.fonts.metrics
+        self.gl.borrow().fonts.metrics
     }
 
     pub(crate) fn apply_aa(&self) {
+        let aliased = self.gl.borrow().fonts.aliased;
         unsafe {
-            self.d2d.SetTextAntialiasMode(if self.fonts.aliased { D2D1_TEXT_ANTIALIAS_MODE_ALIASED } else { D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE });
+            self.d2d.SetTextAntialiasMode(if aliased { D2D1_TEXT_ANTIALIAS_MODE_ALIASED } else { D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE });
         }
     }
 
-    /// Fuente o escala nuevas: medidas nuevas y el atlas desde cero.
+    /// Fuente o escala nuevas: medidas nuevas y el atlas desde cero (en modo embed, el de los
+    /// paneles con esa fuente si ya hay uno).
     pub fn set_font(&mut self, style: &Style, dpi: u32) -> Result<()> {
         unsafe {
-            self.fonts = make_fonts(&self.dwrite, self.embedded.as_ref(), style, dpi)?;
-            self.atlas = make_atlas(&self.device, &self.d2d, self.fonts.metrics)?;
+            if self.share {
+                if !self.gl.borrow().fits(style, dpi) {
+                    self.gl = shared_glyphs(&self.device, &self.d2d, &self.dwrite, self.embedded.as_ref(), style, dpi)?;
+                }
+                self.apply_aa();
+                self.atlas_full = false;
+                return Ok(());
+            }
+            let fonts = make_fonts(&self.dwrite, self.embedded.as_ref(), style, dpi)?;
+            let atlas = make_atlas(&self.device, &self.d2d, fonts.metrics)?;
+            self.gl = Rc::new(RefCell::new(Glyphs::new(style, dpi, fonts, atlas)));
         }
         self.apply_aa();
         self.clear_glyphs();
@@ -473,15 +615,16 @@ impl Renderer {
     }
 
     pub fn clear_glyphs(&mut self) {
-        self.ascii.iter_mut().for_each(|s| *s = 0);
-        self.glyphs.clear();
-        self.pending.clear();
-        self.next_slot = 1;
+        let mut g = self.gl.borrow_mut();
+        g.ascii.iter_mut().for_each(|s| *s = 0);
+        g.map.clear();
+        g.pending.clear();
+        g.next_slot = 1;
         self.atlas_full = false;
     }
 
     pub fn glyph_count(&self) -> u32 {
-        self.next_slot - 1
+        self.gl.borrow().next_slot - 1
     }
 
     /// Casillero del atlas para este texto (un caracter mas sus marcas combinadas). Si es nuevo, queda
@@ -489,30 +632,31 @@ impl Renderer {
     pub fn glyph(&mut self, text: &str, style: u8, wide: bool) -> u32 {
         let b = text.as_bytes();
         let ascii = b.len() == 1 && b[0] < 128 && !wide;
+        let mut g = self.gl.borrow_mut();
         if ascii {
-            let s = self.ascii[b[0] as usize * 4 + style as usize];
+            let s = g.ascii[b[0] as usize * 4 + style as usize];
             if s != 0 {
                 return s;
             }
-        } else if let Some(s) = self.glyphs.get(&(text.to_string(), style | if wide { 4 } else { 0 })) {
+        } else if let Some(s) = g.map.get(&(text.to_string(), style | if wide { 4 } else { 0 })) {
             return *s;
         }
-        let mut slot = self.next_slot;
-        if wide && slot % self.atlas.cols == self.atlas.cols - 1 {
+        let mut slot = g.next_slot;
+        if wide && slot % g.atlas.cols == g.atlas.cols - 1 {
             slot += 1; // que las dos mitades queden en la misma fila
         }
         let used = if wide { 2 } else { 1 };
-        if slot + used > self.atlas.capacity {
+        if slot + used > g.atlas.capacity {
             self.atlas_full = true;
             return 0;
         }
-        self.next_slot = slot + used;
+        g.next_slot = slot + used;
         if ascii {
-            self.ascii[b[0] as usize * 4 + style as usize] = slot;
+            g.ascii[b[0] as usize * 4 + style as usize] = slot;
         } else {
-            self.glyphs.insert((text.to_string(), style | if wide { 4 } else { 0 }), slot);
+            g.map.insert((text.to_string(), style | if wide { 4 } else { 0 }), slot);
         }
-        self.pending.push((slot, text.to_string(), style, wide));
+        g.pending.push((slot, text.to_string(), style, wide));
         slot
     }
 
@@ -563,22 +707,26 @@ impl Renderer {
     }
 
     fn rasterize(&mut self) -> Result<()> {
-        if self.pending.is_empty() {
+        let gl = self.gl.clone();
+        let mut g = gl.borrow_mut();
+        if g.pending.is_empty() {
             return Ok(());
         }
-        let m = self.fonts.metrics;
+        let g = &mut *g;
+        let m = g.fonts.metrics;
+        let aa = if g.fonts.aliased { D2D1_TEXT_ANTIALIAS_MODE_ALIASED } else { D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE };
         // Bloques y lineas de caja: a mano, directo a la textura (despues de Direct2D).
         let mut custom = Vec::new();
         unsafe {
-            self.d2d.SetTarget(&self.atlas.target);
+            self.d2d.SetTarget(&g.atlas.target);
             self.d2d.BeginDraw();
-            for (slot, text, style, wide) in std::mem::take(&mut self.pending) {
-                let x = (slot % self.atlas.cols) * m.cell_w;
-                let y = (slot / self.atlas.cols) * m.cell_h;
+            for (slot, text, style, wide) in std::mem::take(&mut g.pending) {
+                let x = (slot % g.atlas.cols) * m.cell_w;
+                let y = (slot / g.atlas.cols) * m.cell_h;
                 let mut chars = text.chars();
-                if let (true, false, Some(c), None) = (self.fonts.xterm, wide, chars.next(), chars.next()) {
+                if let (true, false, Some(c), None) = (g.fonts.xterm, wide, chars.next(), chars.next()) {
                     if crate::glyphs::is_custom(c) {
-                        if let Some(a) = crate::glyphs::draw(c, m.cell_w, m.cell_h, self.fonts.scale) {
+                        if let Some(a) = crate::glyphs::draw(c, m.cell_w, m.cell_h, g.fonts.scale) {
                             custom.push((x, y, a));
                             continue;
                         }
@@ -587,24 +735,24 @@ impl Renderer {
                 let w = if wide { m.cell_w * 2 } else { m.cell_w };
                 let rect = D2D_RECT_F { left: x as f32, top: y as f32, right: (x + w) as f32, bottom: (y + m.cell_h) as f32 };
                 // La letra corrida para quedar centrada si la celda es mas ancha o angosta que su avance.
-                let dx = self.fonts.pad_x * if wide { 2.0 } else { 1.0 };
+                let dx = g.fonts.pad_x * if wide { 2.0 } else { 1.0 };
                 let text_rect = D2D_RECT_F { left: rect.left + dx, right: rect.right + dx, ..rect };
                 self.d2d.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED);
                 // Como Chromium con ClearType prendido: la cobertura de ClearType (blanco sobre negro
                 // opaco, sin gamma) y el shader promedia los tres canales. Los anchos (emoji, CJK)
                 // siguen en gris sobre transparente, por los colores de los emoji.
-                let ct = self.fonts.cleartype.as_ref().filter(|_| !wide);
+                let ct = g.fonts.cleartype.as_ref().filter(|_| !wide);
                 if let Some(params) = ct {
                     self.d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
                     self.d2d.SetTextRenderingParams(params);
                     self.d2d.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
                 } else {
-                    self.apply_aa();
+                    self.d2d.SetTextAntialiasMode(aa);
                     self.d2d.SetTextRenderingParams(None);
                     self.d2d.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
                 }
                 let t: Vec<u16> = text.encode_utf16().collect();
-                let fmt = &self.fonts.formats[style as usize & 3];
+                let fmt = &g.fonts.formats[style as usize & 3];
                 // Una letra de una celda que sale del respaldo de Windows mas ancha que la celda (el
                 // signo de reemplazo de Segoe UI Symbol, que deja una UTF-8 rota): achicada hasta
                 // entrar, centrada en el alto. Si no, el recorte de la celda dejaba media letra.
@@ -618,7 +766,7 @@ impl Renderer {
                     self.d2d.PopAxisAlignedClip();
                     continue;
                 }
-                let layout = self.fonts.typography.as_ref().and_then(|typo| {
+                let layout = g.fonts.typography.as_ref().and_then(|typo| {
                     // Con caracteristicas OpenType: un layout con la tipografia (DrawText no la lleva).
                     let l = self.dwrite.CreateTextLayout(&t, fmt, text_rect.right - text_rect.left, text_rect.bottom - text_rect.top).ok()?;
                     l.SetTypography(typo, DWRITE_TEXT_RANGE { startPosition: 0, length: t.len() as u32 }).ok()?;
@@ -634,7 +782,7 @@ impl Renderer {
             self.d2d.EndDraw(None, None)?;
             self.d2d.SetTarget(None);
             self.d2d.SetTextRenderingParams(None);
-            self.apply_aa();
+            self.d2d.SetTextAntialiasMode(aa);
             for (x, y, a) in custom {
                 // Blanco premultiplicado. Los bordes a medio pixel salen en Ethereon un poco mas
                 // llenos que la cobertura exacta (0,5 -> 0,515, 0,125 -> 0,133): medido en la captura.
@@ -646,7 +794,7 @@ impl Renderer {
                     })
                     .collect();
                 let b = D3D11_BOX { left: x, top: y, front: 0, right: x + m.cell_w, bottom: y + m.cell_h, back: 1 };
-                self.ctx.UpdateSubresource(&self.atlas.tex, 0, Some(&b), px.as_ptr() as *const _, m.cell_w * 4, 0);
+                self.ctx.UpdateSubresource(&g.atlas.tex, 0, Some(&b), px.as_ptr() as *const _, m.cell_w * 4, 0);
             }
         }
         Ok(())
@@ -695,11 +843,12 @@ impl Renderer {
             self.ctx.Map(cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map))?;
             std::ptr::copy_nonoverlapping(cells.as_ptr(), map.pData as *mut GpuCell, cells.len());
             self.ctx.Unmap(cbuf, 0);
-            let xterm = self.fonts.xterm;
+            let g = self.gl.borrow();
+            let xterm = g.fonts.xterm;
             let consts = Consts {
-                text: self.fonts.cleartype.is_some() as u32,
+                text: g.fonts.cleartype.is_some() as u32,
                 img_smooth: xterm as u32,
-                img_offset: if xterm { image_offset(consts.origin, self.fonts.scale) } else { [0.0; 2] },
+                img_offset: if xterm { image_offset(consts.origin, g.fonts.scale) } else { [0.0; 2] },
                 cursor: self.fx.cursor.unwrap_or(consts.cursor),
                 // Sin composicion (cadena opaca) el alfa no se ve: opaca siempre.
                 opacity: if self.comp.is_some() { self.fx.opacity } else { 1.0 },
@@ -719,20 +868,24 @@ impl Renderer {
             self.ctx.PSSetShader(&self.ps, None);
             self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.consts.clone())]));
             let img = self.images.as_ref().map(|a| a.srv.clone());
-            self.ctx.PSSetShaderResources(0, Some(&[Some(csrv.clone()), Some(self.atlas.srv.clone()), img]));
+            self.ctx.PSSetShaderResources(0, Some(&[Some(csrv.clone()), Some(g.atlas.srv.clone()), img]));
+            drop(g);
             self.ctx.Draw(3, 0);
             // Los recursos atados no pueden ser destino de Direct2D en el proximo cuadro.
             self.ctx.PSSetShaderResources(0, Some(&[None, None, None]));
             self.ui_draw(quads)?;
             if let Some(swap) = &self.swap {
-                swap.Present(1, DXGI_PRESENT(0)).ok()?;
+                // Los paneles de embed comparten el dispositivo, que deja un solo cuadro en cola:
+                // esperando el refresco, cada panel que se dibuja en la misma vuelta esperaria al
+                // anterior. Sin esperar, DWM igual compone una vez por refresco (sin cortes).
+                swap.Present(if self.share { 0 } else { 1 }, DXGI_PRESENT(0)).ok()?;
             }
         }
         Ok(())
     }
 
     pub fn atlas_cols(&self) -> u32 {
-        self.atlas.cols
+        self.gl.borrow().atlas.cols
     }
 
     /// Dibuja con alfa (fondo transparente, ver `swap_chain`).
@@ -1045,6 +1198,7 @@ const JBM: [&[u8]; 2] = [include_bytes!("../fonts/JetBrainsMono-Regular-latin.wo
 const JBM_EXT: [&[u8]; 2] = [include_bytes!("../fonts/JetBrainsMono-Regular-latin-ext.woff2"), include_bytes!("../fonts/JetBrainsMono-Bold-latin-ext.woff2")];
 const SYMBOLS: &[u8] = include_bytes!("../../desktop/src/fonts/SymbolsNerdFontMono-Regular.ttf");
 
+#[derive(Clone)]
 struct Embedded {
     /// JetBrains Mono (latin, regular y negrita) y Symbols Nerd Font Mono.
     main: IDWriteFontCollection,
