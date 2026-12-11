@@ -72,3 +72,10 @@ if ($interactive -and -not $etherm) { Show-Greeting }
 
 # --- splash.ps1: Etherm muestra el grabado con Sixel, como Windows Terminal ---
 #   $term = ... elseif ($env:WT_SESSION -or ... -or $env:TERM_PROGRAM -eq 'Etherm') { 'wt' } ...
+
+# --- 7. Al final del perfil: el bloque de Etherm (shell/hook.ps1) ---
+# No se copia a mano: lo agrega "Connect to my profile" en los settings de Etherm (PSReadLine; o
+# `etherm --connect-profile`), que muestra el cambio y deja el perfil de antes en un .bak-etherm-*;
+# "Disconnect" (`etherm --disconnect-profile`) lo saca. Carga ~\.config\etherm\shell\etherm.ps1, el
+# archivo que Etherm genera con las opciones de PSReadLine y del prompt (sin opciones no existe), y
+# registra Ctrl+Alt+Shift+F11, que Etherm manda para volver a leerlo cuando cambian.

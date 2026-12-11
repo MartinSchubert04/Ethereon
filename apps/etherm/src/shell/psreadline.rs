@@ -18,6 +18,31 @@ const RUNTIME: &str = include_str!("../../shell/runtime.ps1");
 /// El paso del prompt de Etherm: va en el lugar de `# @OMP@` solo si hay uno (el resto del tiempo
 /// PowerShell no tiene que leerlo).
 const OMP: &str = include_str!("../../shell/omp.ps1");
+/// Lo primero del archivo cuando no hay prompt de Etherm: en una sesion que recien abre (sin
+/// `$global:__etherm`) y sin `$global:__ethermNow` (que pone Ctrl+Alt+Shift+F11), deja el resto para
+/// un evento que corre cuando PSReadLine ya dibujo el prompt y espera teclas (`_readLineReady`; los
+/// eventos tambien corren mientras PSReadLine arranca, y ahi se vuelve a esperar 100 ms).
+const STUB: &str = "\
+if (-not $global:__etherm -and -not $global:__ethermNow) {
+    try {
+        $global:__ethermTimer = [Timers.Timer]::new(100); $global:__ethermTimer.AutoReset = $false
+        $null = Register-ObjectEvent -InputObject $global:__ethermTimer -EventName Elapsed -SourceIdentifier Etherm.Apply -Action {
+            $ready = $true
+            try {
+                $t = [Microsoft.PowerShell.PSConsoleReadLine]
+                $ready = $t.GetField('_readLineReady', [Reflection.BindingFlags]'NonPublic,Instance').GetValue($t.GetField('_singleton', [Reflection.BindingFlags]'NonPublic,Static').GetValue($null))
+            } catch {}
+            if (-not $ready) { $global:__ethermTimer.Start(); return }
+            Unregister-Event -SourceIdentifier Etherm.Apply -ErrorAction Ignore
+            $global:__ethermTimer.Dispose()
+            $global:__ethermNow = 1
+            try { if ([IO.File]::Exists($global:__ethermPs1)) { . $global:__ethermPs1 } } finally { $global:__ethermNow = $null }
+        }
+        $global:__ethermTimer.Start()
+        return
+    } catch {}
+}
+";
 
 /// Una combinacion de Etherm (`Ctrl+F`, `Alt+Shift+V`, `F2`) como la escribe PSReadLine: ahi
 /// `Ctrl+F` es Ctrl+Shift+F, asi que una letra va en minuscula y, con Shift, en mayuscula y sin el
@@ -226,6 +251,11 @@ pub fn script(cfg: &Config, pal: &Palette, omp: Option<Omp>) -> String {
     if empty {
         // Sin opciones: solo deshace lo que haya hecho en esta sesion (una sesion nueva no hace nada).
         s.push_str("if (-not $global:__etherm) { return }\n");
+    } else if omp.is_none() {
+        // Al abrir, lo de PSReadLine espera a que el prompt este en pantalla: aplicarlo en frio cuesta
+        // ~70 ms de PowerShell y no cambia nada hasta que se escribe. Un evento propio (el OnIdle del
+        // perfil se da de baja con todos sus suscriptores) lo corre cuando PSReadLine espera teclas.
+        s.push_str(STUB);
     }
     s.push_str("& {\n");
     match &omp {

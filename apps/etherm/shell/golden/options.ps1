@@ -1,6 +1,25 @@
 # Generado por Etherm (etherm.toml: [psreadline], [prompt]). Etherm lo reescribe: las opciones se
 # cambian en Etherm (Ctrl+,) o en etherm.toml, no aca. Lo carga el bloque "etherm" del perfil de
 # PowerShell, solo dentro de Etherm; Ctrl+Alt+Shift+F11 lo vuelve a cargar.
+if (-not $global:__etherm -and -not $global:__ethermNow) {
+    try {
+        $global:__ethermTimer = [Timers.Timer]::new(100); $global:__ethermTimer.AutoReset = $false
+        $null = Register-ObjectEvent -InputObject $global:__ethermTimer -EventName Elapsed -SourceIdentifier Etherm.Apply -Action {
+            $ready = $true
+            try {
+                $t = [Microsoft.PowerShell.PSConsoleReadLine]
+                $ready = $t.GetField('_readLineReady', [Reflection.BindingFlags]'NonPublic,Instance').GetValue($t.GetField('_singleton', [Reflection.BindingFlags]'NonPublic,Static').GetValue($null))
+            } catch {}
+            if (-not $ready) { $global:__ethermTimer.Start(); return }
+            Unregister-Event -SourceIdentifier Etherm.Apply -ErrorAction Ignore
+            $global:__ethermTimer.Dispose()
+            $global:__ethermNow = 1
+            try { if ([IO.File]::Exists($global:__ethermPs1)) { . $global:__ethermPs1 } } finally { $global:__ethermNow = $null }
+        }
+        $global:__ethermTimer.Start()
+        return
+    } catch {}
+}
 & {
     $omp = $null
     $mode = 'Vi'

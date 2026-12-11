@@ -131,16 +131,22 @@ fn line(c: &Colors, l: Line) -> String {
 fn width(b: &[u8]) -> usize {
     let s = String::from_utf8_lossy(b);
     let mut n = 0;
+    // ESC 7 / ESC 8: oh-my-posh dibuja un bloque alineado a la derecha y vuelve el cursor.
+    let mut saved = 0;
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
         if c == '\x1b' {
-            if it.peek() == Some(&'[') {
-                it.next();
-                for d in it.by_ref() {
-                    if ('@'..='~').contains(&d) {
-                        break;
+            match it.next() {
+                Some('[') => {
+                    for d in it.by_ref() {
+                        if ('@'..='~').contains(&d) {
+                            break;
+                        }
                     }
                 }
+                Some('7') => saved = n,
+                Some('8') => n = saved,
+                _ => {}
             }
             continue;
         }
@@ -244,5 +250,7 @@ mod tests {
     #[test]
     fn visible_width() {
         assert_eq!(width(b"\x1b[38;2;1;2;3m@ \x1b[0m\xe2\x9d\xaf "), 4);
+        // El bloque de la derecha de oh-my-posh: el cursor vuelve a donde estaba.
+        assert_eq!(width(b"\xe2\x9d\xaf \x1b7          3s \x1b8"), 2);
     }
 }

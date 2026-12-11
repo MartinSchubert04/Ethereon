@@ -780,6 +780,34 @@ D `shell/*`, `sections/shell.rs`.
 **Testing.** `ETHERM_CONFIG_DIR=<temp dir>` for every test window (never the user's folder).
 `etherm --print-config --defaults <dir>\etherm.toml` gives the all-defaults file for G2.
 
+### 8.7 Package D status (branch `etherm-set-d`)
+
+Done: everything in D's row except the drawer widgets, which are A2's.
+
+- Settings (`sections/shell.rs`): `[prompt]` (engine, transient, newline, right, symbol, path_style,
+  time_format, git_fetch_status, console_title), `[prompt.show]` (20 segments), `[prompt.colors]` (9),
+  `[psreadline]` (prediction_source, prediction_view, prediction_key, edit_mode, vi_indicator, bell,
+  show_tooltips, completion_query_items, word_delimiters, history_*), `[psreadline.colors]` (19 tokens),
+  `[psreadline.recipes]` (8). Every one is `auto` = what the profile does; `Config` gained
+  `prompt_show`, `prompt_colors`, `psreadline_colors`, `psreadline_recipes`.
+- Writer (`shell::write`, `shell::sync` at startup), golden files in `apps/etherm/shell/golden/`
+  (`ETHERM_BLESS=1 cargo test -p etherm shell` rewrites them), generated scripts parsed by pwsh in a test.
+- Reapply: `Emu::at_prompt` (OSC 133 B/A/C/D, cleared by Enter in `App::write`) + `shell::poll` from
+  `on_wake` for tabs that were busy.
+- Profile block: `shell::hook::run(connect, yes, owner_hwnd)` (dialog with the diff, backup, write);
+  `Profile::read(path)?.status()` gives Connected / Outdated / Disconnected for the button's label.
+- Prompt editor model: `shell::prompt::PromptDoc` (`open`, `segments`, `set`, `remove`, `move_to`,
+  `add`, `save`) over `~/.config/etherm/shell/prompt.omp.json`; `prompt::preview(json, paths, cwd, width)`
+  renders on a thread (2 s limit) for a debounced preview.
+- Sample: `shell::sample(cfg, pal, cwd, cols)` (VT bytes; `sample::lines` with a prompt already rendered) and
+  `etherm --shell-sample <file>`.
+
+Pending for A2's drawer: the PSReadLine and Prompt pages are the generic rows from the registry; still to
+wire are (1) a "Connect to my profile" / "Disconnect" button calling `shell::hook::run(.., false,
+Some(hwnd))` with the label from `status()`, (2) the segment list of the Prompt page on `PromptDoc`
+(A2's list editor; reorder, left/right, template/colors per segment), (3) the Sample pane fed by
+`sample::lines` + `prompt::preview` (150 ms debounce).
+
 ## 9. Sources
 
 Windows Terminal 1.24/1.25 release posts (devblogs.microsoft.com/commandline), Ghostty config reference

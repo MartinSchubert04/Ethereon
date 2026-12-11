@@ -129,6 +129,64 @@ the prompt writes, so it scrolls, reflows and clears (`Clear-Host`) with the tex
 
 Underlines: SGR 4 and 4:1 to 4:5 (single, double, curly, dotted, dashed), in their own color with
 SGR 58 (`58;5;n`, `58;2;r;g;b`, also with colons) and back to the text color with SGR 59.
+
+## Shell settings (PSReadLine and prompt)
+
+`[psreadline]`, `[psreadline.colors]`, `[psreadline.recipes]`, `[prompt]`, `[prompt.show]` and
+`[prompt.colors]` in `etherm.toml` (the PSReadLine and Prompt sections of the settings) configure
+PowerShell from Etherm. Every option starts at `auto`, which means "whatever your profile does": the
+colors your profile sets from the athanor palette, its Ctrl+F switch between inline and list
+predictions, its oh-my-posh theme. Only what you change is applied, on top of the profile.
+
+- **PSReadLine**: prediction source and view (inline gray text or the list under the line), the key
+  that switches between them (auto: the profile's Ctrl+F; setting another one moves the profile's
+  switch there; F2 always works), edit mode (Windows, Emacs, Vi; the profile's own key handlers, oh-my-posh's
+  and Etherm's survive the switch), Vi mode indicator (Etherm's: block cursor in command mode, bar
+  when inserting), bell, completion tooltips and threshold, word delimiters, history (size,
+  duplicates, cursor at the end, case, when it's saved, a regex of lines never saved), one color per
+  token (19, as a `ColorRef`: `fg`, `ansi:7`, `#rrggbb`...), and recipes from PSReadLine's
+  `SamplePSReadLineProfile.ps1` (prefix history search on Up/Down, MenuComplete on Tab, Ctrl+Right
+  accepts a word, smart pairs, Alt+W, Alt+(, Alt+', Alt+%).
+- **Prompt**: `engine = "custom"` switches to Etherm's copy of the athanor theme
+  (`~/.config/etherm/shell/prompt.omp.json`, made once from `~/.posh/themes/athanor.omp.json`, which is
+  never touched); Etherm writes `etherm.omp.json` from it with the segments shown or hidden
+  (`[prompt.show]`: user, path, git, python, node, status, duration, time, admin, os, shell, dotnet, go,
+  rust, docker, kubectl, aws, az, battery, sysinfo), the right side on or off, a newline before the
+  input, the symbol, the path style, the time format, git fetch status, the window title, the
+  transient prompt and nine colors. `shell::prompt::PromptDoc` edits the copy's segments directly
+  (template, colors, style, order, left/right), keeping fields it doesn't know.
+
+How it reaches the shell:
+
+- Etherm writes `~/.config/etherm/shell/etherm.ps1` (only when something isn't `auto`; at startup, with
+  everything `auto`, it deletes it). It's one `& { }` block: the chosen values on top and
+  `shell/runtime.ps1` (plus `shell/omp.ps1` when there is a custom prompt) below, which remembers each
+  value it replaces and puts it back when the option returns to `auto`. Texts go as single-quoted
+  literals (typographic quotes doubled too), colors are built from numbers and key handlers come only
+  from the recipe catalog, so nothing from the config runs as code.
+- Your PowerShell profile loads it through a marked block (`shell/hook.ps1`) that "Connect to my
+  profile" appends after showing the change in a dialog; the profile before it is saved next to it as
+  `Microsoft.PowerShell_profile.ps1.bak-etherm-YYYYMMDD-HHMMSS`. "Disconnect" removes the block.
+  `etherm --connect-profile` / `--disconnect-profile` do the same from a console (`--yes` skips the
+  dialog). The block does nothing outside Etherm (`TERM_PROGRAM=Etherm`); inside, it checks whether
+  `etherm.ps1` exists and registers Ctrl+Alt+Shift+F11. With `ETHERM_TEST=1`, `ETHERM_PROFILE` points
+  the buttons at another file.
+- When a shell option changes, Etherm sends Ctrl+Alt+Shift+F11 to every PowerShell tab waiting at its
+  prompt (OSC 133 `B` seen, nothing typed since, not in the alternate screen); PSReadLine reloads
+  `etherm.ps1` and redraws the prompt. A tab running a command gets it as soon as its next prompt
+  appears.
+- `etherm --shell-sample <file> [--cols=N]` writes the settings' preview: a few lines with past and
+  current prompts (oh-my-posh `print`, 2 s limit, Etherm's palette fallback), both prediction views,
+  a continuation line, a history search, a selection and an error, in the colors that would apply.
+
+At startup the block alone costs ~2 ms (a file check and one key handler). Applying PSReadLine
+options in a fresh pwsh costs ~70 ms of cold PowerShell, so without a custom prompt `etherm.ps1`
+only registers a one-shot timer event (~10 ms) and applies the rest once PSReadLine is waiting for
+keys, right after the first prompt is on screen (keys typed meanwhile are processed afterwards, with
+the new bindings). A custom prompt has to be in place before the first prompt, so that case runs
+inline (a second `oh-my-posh init`, from a cached line like the profile's). `bench/shell-settings.ps1`
+measures the four cases against a copy of the profile.
+
 ## Window and tabs
 
 No Windows frame: Etherm draws Ethereon's title bar (`Titlebar.svelte`, with the sizes of the theme in
@@ -180,7 +238,7 @@ mouse leave tracking is off there, so hover can be tested with posted `WM_MOUSEM
 | `highlight.rs` | Output highlighting rules (same as Ethereon's `highlight.ts`) |
 | `input.rs` | Keys and mouse -> VT sequences |
 | `config/` | `etherm.toml`: the registry of settings (`schema.rs`, one file per area in `sections/`), reading and surgical writing (`file.rs`), presets that keep today's look (`presets.rs`: Ethereon's Neovim terminal, the old athanor look, Dark+) and color schemes (`schemes.rs`, `schemes_gen.rs` from `scripts/gen-schemes.py`) |
-| `shell/` | What Etherm hands the shell (PSReadLine, prompt); empty for now |
+| `shell/` | What Etherm hands PowerShell: `etherm.ps1` from `[psreadline]` (`psreadline.rs`, `recipes.rs`), the oh-my-posh copy and its preview (`prompt.rs`), the profile block (`hook.rs`), the settings sample (`sample.rs`) and the reapply chord (`mod.rs`); the PowerShell parts are in `apps/etherm/shell/` |
 | `splash.rs` | athanor's splash, native: a port of `~/.config/athanor/splash.ps1` (Windows Terminal branch) that produces the same VT bytes |
 | `sysinfo.rs` | The splash's system data with direct Win32 calls (registry, memory, disk, uptime, the shell's file version) |
 
