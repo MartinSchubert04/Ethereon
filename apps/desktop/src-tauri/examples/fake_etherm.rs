@@ -1,6 +1,6 @@
 //! Host falso de `etherm --embed`, para probar el lado de Ethereon sin la Etherm de verdad.
 //!
-//! Habla el mismo protocolo (docs/ETHERM-EMBED-PLAN.md) y crea paneles de verdad: ventanas
+//! Habla el mismo protocolo (docs/etherm-embed.md) y crea paneles de verdad: ventanas
 //! hijas de la ventana de Ethereon, de un color liso, con su id, tamaño, foco y huecos. No hay
 //! shell: lo que se escribe queda en el panel y al dar Enter se interpreta:
 //!

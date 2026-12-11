@@ -14,7 +14,7 @@
 //! ventana, el panel se muda con ella (`reparent`) sin cortar la shell.
 //!
 //! Se habla por stdin/stdout con una linea JSON por mensaje (el protocolo esta en
-//! docs/ETHERM-EMBED-PLAN.md): aca se arma lo que va (`Op`), se lee lo que vuelve (`Ev`) y se
+//! docs/etherm-embed.md): aca se arma lo que va (`Op`), se lee lo que vuelve (`Ev`) y se
 //! le pasa a la ventana de ese panel con el evento "etherm-embed". Arranca con el primer panel
 //! (o antes: `etherm_host_start`) y vuelve a arrancar en el proximo si se cayo. Los
 //! rectangulos van en pixeles fisicos, relativos al area de la ventana: la interfaz ya los
