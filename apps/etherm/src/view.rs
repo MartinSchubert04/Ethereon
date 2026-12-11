@@ -1,6 +1,14 @@
 //! Arma el cuadro: de la grilla de la emulacion al arreglo de celdas que sube el renderer
 //! (colores ya resueltos, glifo del atlas, marcas), con la seleccion y el cursor. Lo que Etherm
 //! pinta encima (resaltado, busqueda, enlace bajo el mouse, paneles) esta en overlay.rs.
+//!
+//! Tambien guarda la apariencia que publico la ventana (`set_look`, de `[appearance]`,
+//! `[cursor]` y `[window]`): la leen este archivo (cursor, contraste minimo, negrita, texto
+//! atenuado), chrome.rs (margen y relleno del panel) y render.rs (transparencia).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Point;
@@ -8,9 +16,10 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::search::RegexSearch;
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor};
 
-use crate::config::Palette;
+use crate::config::sections::appearance::{self, Unfocused};
+use crate::config::{resolve_color, Config, Palette};
 use crate::emu::{cell_mark, image_cell, is_mark_char, xterm256, Emu, Mark, IMAGE_CELL};
 use crate::highlight::Highlighter;
 use crate::links::Link;
@@ -40,6 +49,143 @@ pub struct ViewState {
     pub hints: Option<crate::hints::Hints>,
 }
 
+/// La apariencia de la ventana: copia de las tablas de la config que se leen al dibujar.
+#[derive(Clone, Debug, Default)]
+pub struct Look {
+    pub appearance: appearance::Appearance,
+    pub cursor: appearance::Cursor,
+    pub window: appearance::Window,
+}
+
+impl Look {
+    /// El fondo deja ver lo de atras (`window.opacity` < 1).
+    pub fn translucent(&self) -> bool {
+        self.window.opacity < 0.999
+    }
+
+    /// Opacidad del fondo, 0..1.
+    pub fn opacity(&self) -> f32 {
+        (self.window.opacity as f32).clamp(0.0, 1.0)
+    }
+}
+
+thread_local! {
+    static LOOK: RefCell<Rc<Look>> = RefCell::new(Rc::new(Look::default()));
+    /// Contraste minimo: (letra, fondo) -> letra corregida (se vacia al cambiar la apariencia).
+    static CONTRAST: RefCell<HashMap<(u32, u32), u32>> = RefCell::new(HashMap::new());
+}
+
+/// La apariencia publicada (la de por defecto hasta que la ventana publique la suya).
+pub fn look() -> Rc<Look> {
+    LOOK.with(|l| l.borrow().clone())
+}
+
+/// La ventana publica la apariencia de `cfg` (al arrancar, antes de medir la ventana, y en cada
+/// recarga de la config).
+pub fn set_look(cfg: &Config) {
+    let l = Look { appearance: cfg.appearance.clone(), cursor: cfg.cursor.clone(), window: cfg.window.clone() };
+    CONTRAST.with(|c| c.borrow_mut().clear());
+    LOOK.with(|g| *g.borrow_mut() = Rc::new(l));
+}
+
+/// Periodo del timer de parpadeo. Sin parpadeo, el maximo de Windows (24 dias): no hace falta
+/// tocar el timer, y el cursor se dibuja prendido igual (`build`).
+pub fn blink_ms() -> u32 {
+    let c = &look().cursor;
+    if c.blink {
+        c.blink_ms.clamp(50, 10_000)
+    } else {
+        0x7FFF_FFFF
+    }
+}
+
+/// Si se ve la barra de desplazamiento (`window.scrollbar`); `auto`: lo que decide la ventana
+/// (mientras se desplaza o la vista no esta abajo).
+pub fn scrollbar(auto: bool) -> bool {
+    match look().window.scrollbar {
+        appearance::Scrollbar::Auto => auto,
+        appearance::Scrollbar::Always => true,
+        appearance::Scrollbar::Never => false,
+    }
+}
+
+/// Luminancia relativa (WCAG 2) de un color sRGB.
+fn lum(c: u32) -> f32 {
+    let ch = |s: u32| {
+        let v = ((c >> s) & 255) as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+}
+
+/// Relacion de contraste WCAG entre dos colores (1 a 21).
+pub(crate) fn contrast(a: u32, b: u32) -> f32 {
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// La letra `fg` lo menos cambiada posible para que tenga contraste `min` contra `bg`: se acerca
+/// al blanco o al negro (el que llegue, o el que mas contraste de si ninguno llega), como el
+/// "minimum contrast" de iTerm2 y Ghostty.
+pub(crate) fn ensure_contrast(fg: u32, bg: u32, min: f32) -> u32 {
+    if contrast(fg, bg) >= min {
+        return fg;
+    }
+    let toward = |target: u32| -> (u32, f32) {
+        if contrast(target, bg) < min {
+            return (target, contrast(target, bg));
+        }
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..12 {
+            let mid = (lo + hi) / 2.0;
+            if contrast(mix(fg, target, mid), bg) >= min {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let c = mix(fg, target, hi);
+        (c, contrast(c, bg))
+    };
+    let (w, cw) = toward(0xFFFFFF);
+    let (b, cb) = toward(0x000000);
+    match (cw >= min, cb >= min) {
+        // Las dos llegan: la que menos se aleja del color original (en luminancia).
+        (true, true) => {
+            if (lum(w) - lum(fg)).abs() <= (lum(b) - lum(fg)).abs() {
+                w
+            } else {
+                b
+            }
+        }
+        (true, false) => w,
+        (false, true) => b,
+        _ => {
+            if cw >= cb {
+                w
+            } else {
+                b
+            }
+        }
+    }
+}
+
+/// El estilo de cursor al que vuelve DECSCUSR 0 (`cursor.shape`).
+fn cursor_style(shape: appearance::CursorShape) -> CursorStyle {
+    let shape = match shape {
+        appearance::CursorShape::Block => CursorShape::Block,
+        appearance::CursorShape::Bar => CursorShape::Beam,
+        appearance::CursorShape::Underline => CursorShape::Underline,
+        appearance::CursorShape::Hollow => CursorShape::HollowBlock,
+    };
+    // Como el de alacritty por defecto (sin parpadeo propio: el parpadeo es el timer de la ventana).
+    CursorStyle { shape, blinking: false }
+}
+
 pub(crate) fn mix(a: u32, b: u32, t: f32) -> u32 {
     let ch = |s: u32| {
         let x = ((a >> s) & 255) as f32;
@@ -56,6 +202,9 @@ pub(crate) fn luma(c: u32) -> f32 {
 struct Resolver<'a> {
     pal: &'a Palette,
     colors: &'a Colors,
+    /// `appearance.bold_is_bright` y `appearance.faint_mix`.
+    bright: bool,
+    faint: f32,
 }
 
 impl Resolver<'_> {
@@ -78,13 +227,14 @@ impl Resolver<'_> {
             257 => o(257).unwrap_or(bg_default),
             258 => o(258).unwrap_or(self.pal.cursor),
             // Dim*: el normal acercado al fondo.
-            i @ 259..=266 => mix(self.idx(i - 259), bg_default, 0.34),
+            i @ 259..=266 => mix(self.idx(i - 259), bg_default, self.faint),
             267 => o(256).unwrap_or(fg_default),
-            _ => mix(o(256).unwrap_or(fg_default), bg_default, 0.34),
+            _ => mix(o(256).unwrap_or(fg_default), bg_default, self.faint),
         }
     }
 
     fn color(&self, c: Color, bold: bool) -> u32 {
+        let bold = bold && self.bright;
         match c {
             Color::Spec(rgb) => ((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | rgb.b as u32,
             // Negrita en los 8 basicos = el brillante (como Windows Terminal).
@@ -103,12 +253,17 @@ fn is_emoji(c: char, extra: Option<&[char]>) -> bool {
 
 /// Celdas del cuadro en `out` (columnas x filas). Devuelve si hubo que vaciar el atlas.
 pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, out: &mut Vec<GpuCell>) {
+    let look = look();
+    // La forma a la que vuelve el cursor cuando la aplicacion no pide otra (o pide DECSCUSR 0).
+    emu.set_cursor_default(cursor_style(look.cursor.shape));
+    let cursor_color = resolve_color(&look.cursor.color, pal);
+    r.fx = crate::render::Fx { cursor: Some(cursor_color), opacity: look.opacity(), dim: if v.focused { 0.0 } else { look.window.unfocused_dim as f32 } };
     let term = &emu.term;
     let cols = term.columns();
     let rows = term.screen_lines();
     let content = term.renderable_content();
     let offset = content.display_offset as i32;
-    let res = Resolver { pal, colors: content.colors };
+    let res = Resolver { pal, colors: content.colors, bright: look.appearance.bold_is_bright, faint: look.appearance.faint_mix as f32 };
     let blank = GpuCell { glyph: 0, fg: pal.fg, bg: pal.bg, flags: 0, ul: 0 };
     out.clear();
     out.resize(cols * rows, blank);
@@ -138,7 +293,7 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
         let mut fg = res.color(cell.fg, bold);
         let mut bg = res.color(cell.bg, false);
         if f.contains(Flags::DIM) {
-            fg = mix(fg, bg, 0.34);
+            fg = mix(fg, bg, res.faint);
         }
         if f.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
@@ -231,6 +386,20 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
     }
     overlay::hints(&mut f, v, pal);
 
+    // Contraste minimo (`appearance.minimum_contrast`): solo las celdas con letra; los colores ya
+    // corregidos se recuerdan (son pocos pares distintos por pantalla).
+    let min = look.appearance.minimum_contrast as f32;
+    if min > 1.0 {
+        CONTRAST.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            for c in out.iter_mut() {
+                if c.glyph != 0 && c.flags & (flag::IMAGE | flag::COLOR) == 0 && c.fg != c.bg {
+                    c.fg = *cache.entry((c.fg, c.bg)).or_insert_with(|| ensure_contrast(c.fg, c.bg, min));
+                }
+            }
+        });
+    }
+
     // Cursor.
     let cur = content.cursor;
     let crow = cur.point.line.0 + offset;
@@ -238,18 +407,24 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
         let i = crow as usize * cols + cur.point.column.0.min(cols - 1);
         let wide = term.grid()[cur.point].flags.contains(Flags::WIDE_CHAR) && cur.point.column.0 + 1 < cols;
         let targets: &[usize] = if wide { &[i, i + 1] } else { &[i] };
+        let text = resolve_color(&look.cursor.text_color, pal);
+        // Sin foco: hueco (lo de siempre), igual que con foco (sin parpadear) o nada.
+        let (shape, on) = match (v.focused, look.cursor.unfocused) {
+            (true, _) => (cur.shape, v.cursor_on || !look.cursor.blink),
+            (false, Unfocused::Hollow) => (CursorShape::HollowBlock, true),
+            (false, Unfocused::Same) => (cur.shape, true),
+            (false, Unfocused::Hidden) => (cur.shape, false),
+        };
         for &t in targets {
             let c = &mut out[t];
-            if !v.focused {
-                c.flags |= flag::CURSOR_HOLLOW;
-            } else if v.cursor_on {
-                match cur.shape {
+            if on {
+                match shape {
                     CursorShape::Beam => c.flags |= flag::CURSOR_BAR,
                     CursorShape::Underline => c.flags |= flag::CURSOR_UNDER,
                     CursorShape::HollowBlock => c.flags |= flag::CURSOR_HOLLOW,
                     _ => {
-                        c.bg = pal.cursor;
-                        c.fg = if c.flags & flag::IMAGE != 0 { c.fg } else { pal.bg };
+                        c.bg = cursor_color;
+                        c.fg = if c.flags & flag::IMAGE != 0 { c.fg } else { text };
                     }
                 }
             }
@@ -259,4 +434,32 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
     // Paneles de Etherm encima de la grilla.
     overlay::panels(out, cols, rows, v, pal, r);
     emu.visible_marks = marks;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimum_contrast() {
+        // Ya alcanza: igual.
+        assert_eq!(ensure_contrast(0xFFFFFF, 0x000000, 4.5), 0xFFFFFF);
+        // Gris oscuro sobre negro: sube hasta 4,5 y no mas.
+        let c = ensure_contrast(0x303030, 0x0C0C0C, 4.5);
+        assert!(contrast(c, 0x0C0C0C) >= 4.5 && contrast(c, 0x0C0C0C) < 4.8, "{c:06x}");
+        // Sobre blanco va hacia el negro.
+        let c = ensure_contrast(0xE0E0E0, 0xFFFFFF, 3.0);
+        assert!(contrast(c, 0xFFFFFF) >= 3.0 && lum(c) < lum(0xE0E0E0));
+        // Imposible (21 sobre gris medio): el mas contrastado de los dos extremos.
+        assert!(matches!(ensure_contrast(0x777777, 0x777777, 21.0), 0x000000 | 0xFFFFFF));
+    }
+
+    #[test]
+    fn look_defaults_keep_today() {
+        let l = Look::default();
+        assert!(!l.translucent());
+        assert_eq!(cursor_style(l.cursor.shape), CursorStyle::default());
+        assert!(scrollbar(true) && !scrollbar(false));
+        assert_eq!(blink_ms(), 530);
+    }
 }

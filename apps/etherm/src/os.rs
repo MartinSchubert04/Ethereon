@@ -75,6 +75,54 @@ pub fn caption(hwnd: HWND, bg: u32, fg: u32, light: bool) {
     }
 }
 
+/// Las apps de Windows estan en modo claro (Configuracion > Personalizacion > Colores). Solo se
+/// lee si hay un esquema para el modo claro (`appearance.scheme_light`).
+pub fn apps_light() -> bool {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut v = 0u32;
+    let mut n = 4u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            &HSTRING::from("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut _),
+            Some(&mut n),
+        )
+    };
+    r.is_ok() && v != 0
+}
+
+/// Fondo de la ventana segun `[window]` (`opacity`, `backdrop`): con algo de transparencia, el
+/// "vidrio" ocupa toda la ventana (DwmExtendFrameIntoClientArea con -1) y Windows 11 pone detras
+/// el material pedido (Acrylic, Mica); opaca, lo de siempre (1 px arriba, por la sombra) y el
+/// material automatico. `first`: al crear la ventana, donde lo de siempre ya esta puesto.
+pub fn backdrop(hwnd: HWND, first: bool) {
+    use crate::config::sections::appearance::Backdrop;
+    use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+    use windows::Win32::UI::Controls::MARGINS;
+    let look = crate::view::look();
+    let see_through = look.translucent();
+    if first && !see_through {
+        return;
+    }
+    // DWMWA_SYSTEMBACKDROP_TYPE: 0 automatico, 1 ninguno, 2 Mica, 3 Acrylic, 4 Mica Alt.
+    let kind: i32 = match (see_through, look.window.backdrop) {
+        (false, _) => 0,
+        (true, Backdrop::Off) => 1,
+        (true, Backdrop::Mica) => 2,
+        (true, Backdrop::Acrylic) => 3,
+        (true, Backdrop::MicaAlt) => 4,
+    };
+    let m = if see_through { MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 } } else { MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 } };
+    unsafe {
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(38), &kind as *const _ as *const _, 4);
+    }
+}
+
 /// Menus nativos oscuros (el del boton de la izquierda), como los del Explorador en modo oscuro.
 /// Es `SetPreferredAppMode` de uxtheme.dll, sin nombre exportado (ordinal 135): si no esta, los
 /// menus quedan claros y nada mas.

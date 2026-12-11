@@ -158,6 +158,27 @@ pub fn resolve(cfg: &Config, env: &Env) -> Resolved {
             }
         }
     };
+    // Paquete B: con las apps de Windows en modo claro, `scheme_light` (si esta puesto; sin el,
+    // ni se mira el registro).
+    let palette = if a.scheme_light.is_empty() || !crate::os::apps_light() {
+        palette
+    } else {
+        let id = a.scheme_light.as_str();
+        if id.starts_with("athanor:") {
+            uses_athanor = true;
+        } else if let Some(dir) = env.config.as_deref() {
+            if schemes::builtins().all(|b| b.id != id) {
+                scheme_file = Some(schemes::scheme_path(dir, id));
+            }
+        }
+        match schemes::find(id, env.athanor.as_deref(), env.config.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                problems.push(e);
+                palette
+            }
+        }
+    };
     let f = &cfg.font;
     let mut fonts = vec![f.family.or(look.family.to_string())];
     fonts.extend(f.fallback.or(look.fallback.iter().map(|s| s.to_string()).collect()));
@@ -175,6 +196,7 @@ pub fn resolve(cfg: &Config, env: &Env) -> Resolved {
         },
         cols: cfg.window.cols.or(look.cols),
         rows: cfg.window.rows.or(look.rows),
+        font_x: (&cfg.font).into(),
     };
     Resolved { style, athanor: uses_athanor, scheme_file, problems }
 }

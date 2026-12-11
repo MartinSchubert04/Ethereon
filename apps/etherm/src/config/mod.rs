@@ -73,12 +73,14 @@ pub struct Style {
     pub xterm: bool,
     pub cols: u16,
     pub rows: u16,
+    /// Paquete B: peso, cursiva, alto de linea, ancho de celda y caracteristicas de `[font]`.
+    pub font_x: appearance::FontExtra,
 }
 
 impl Style {
     /// Cambio algo que obliga a rehacer las fuentes (y el atlas).
     pub fn font_differs(&self, o: &Style) -> bool {
-        self.fonts != o.fonts || self.size_pt != o.size_pt || self.aliased != o.aliased || self.xterm != o.xterm
+        self.fonts != o.fonts || self.size_pt != o.size_pt || self.aliased != o.aliased || self.xterm != o.xterm || self.font_x != o.font_x
     }
 }
 

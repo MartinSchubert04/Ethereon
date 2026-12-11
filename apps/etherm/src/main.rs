@@ -100,7 +100,6 @@ const TIMER_FLASH: usize = 3;
 const TIMER_SPARE: usize = 4;
 /// El repuesto vuelve a probar de registrar el atajo global (lo tenia otro).
 const TIMER_HOTKEY: usize = 5;
-const BLINK_MS: u32 = 530;
 /// Lo maximo que se espera a que ConPTY termine un cuadro suyo antes de dibujar (ver
 /// `request_frame`); sus cuadros tardan hasta ~3.5 ms en llegar enteros aca.
 const PAINT_WAIT: Duration = Duration::from_millis(6);
@@ -331,11 +330,13 @@ impl App {
         let g = self.geom();
         let colors = chrome::Colors::new(&pal);
         let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
-        let tabs: Vec<chrome::Tab> = self.tabs.iter().map(|t| chrome::Tab { label: &t.label, alive: t.exited.is_none() }).collect();
+        // Paquete B: la pestaña con lo que usan sus extras (titulo, logo, puntos).
+        let tabs: Vec<chrome::Tab> = self.tabs.iter().map(|t| chrome::Tab::of(t, &self.cfg)).collect();
         self.chrome.build(&mut self.renderer, &colors, g, &tabs, self.active, maximized, &self.cfg, &mut self.quads);
 
         // Barra de desplazamiento, adentro del panel; antes, las marcas de prompt (marks.rs).
-        let show_bar = offset > 0 || self.tab().scrollbar_until.is_some_and(|t| t > now);
+        // Paquete B: `window.scrollbar` (auto: esto).
+        let show_bar = view::scrollbar(offset > 0 || self.tab().scrollbar_until.is_some_and(|t| t > now));
         self.mark_quads(show_bar, history);
         if show_bar && history > 0 {
             let top0 = self.grid[1] as f32;
@@ -472,6 +473,8 @@ impl App {
     /// cambie la config (`theme` de athanor con el preset `auto`).
     fn apply(&mut self, old: &Config, style: Style) {
         let (bits, _keys) = config::diff(old, &self.cfg);
+        // Paquete B: la apariencia que leen view.rs, chrome.rs y render.rs.
+        view::set_look(&self.cfg);
         if style != self.base {
             let font_changed = style.font_differs(&self.base);
             self.base = style.clone();
@@ -510,7 +513,16 @@ impl App {
                 shell::reapply(t);
             }
         }
-        // HOTKEY (paquete A2) y WINDOW (paquete B): sin opciones todavia. NEW_TABS y RESTART: nada ahora.
+        // Paquete B: opacidad y fondo de la ventana (otra cadena de intercambio si hace falta) y el
+        // parpadeo del cursor.
+        if bits.has(Apply::WINDOW) {
+            let _ = self.renderer.set_translucent(self.hwnd);
+            os::backdrop(self.hwnd, false);
+        }
+        if bits.has(Apply::CHROME) {
+            self.restart_blink();
+        }
+        // HOTKEY (paquete A2): sin opciones todavia. NEW_TABS y RESTART: nada ahora.
         if bits.has(Apply::GRID) {
             self.fit_grid();
         }
@@ -545,7 +557,8 @@ impl App {
     fn restart_blink(&mut self) {
         self.tab_mut().v.cursor_on = true;
         unsafe {
-            let _ = SetTimer(Some(self.hwnd), TIMER_BLINK, BLINK_MS, None);
+            // Paquete B: `cursor.blink_ms` (sin parpadeo, un periodo de 24 dias).
+            let _ = SetTimer(Some(self.hwnd), TIMER_BLINK, view::blink_ms(), None);
         }
     }
 
@@ -1473,6 +1486,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             Some(())
         }
         WM_ERASEBKGND => return LRESULT(1),
+        // Paquete B: Windows paso a modo claro u oscuro: `appearance.scheme_light`.
+        WM_SETTINGCHANGE => {
+            with_app(|a| {
+                if !a.cfg.appearance.scheme_light.is_empty() {
+                    let st = a.watch.stamp();
+                    a.reload_config(st);
+                }
+            });
+            None
+        }
         WM_TIMER => with_app(|a| a.on_timer(wp.0)),
         WM_CHAR => with_app(|a| a.on_char(wp.0 as u16, false)),
         WM_SYSCHAR => with_app(|a| a.on_char(wp.0 as u16, true)),
@@ -1726,6 +1749,8 @@ fn run() -> Result<(), String> {
     let shell = pty::resolve(&args)?;
     trace::mark("config-start");
     let loaded = loaded(&mut loading);
+    // Paquete B: la apariencia, antes de medir la ventana y de crear su cadena de intercambio.
+    view::set_look(&loaded.cfg);
     let style = loaded.style.clone();
     trace::mark("config");
     let (cols, rows) = (style.cols as usize, style.rows as usize);
@@ -1795,6 +1820,8 @@ fn run() -> Result<(), String> {
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         os::caption(hwnd, style.palette.bg, style.palette.fg, style.palette.light);
         os::dark_menus(!style.palette.light);
+        // Paquete B: fondo transparente / Acrylic / Mica (`window.opacity`, `window.backdrop`).
+        os::backdrop(hwnd, true);
     }
     first.v.highlighter = hl.join().ok();
     // El primer cuadro ya con el splash adentro.
@@ -1870,7 +1897,7 @@ fn run() -> Result<(), String> {
             }
             a.on_size()
         });
-        let _ = SetTimer(Some(hwnd), TIMER_BLINK, BLINK_MS, None);
+        let _ = SetTimer(Some(hwnd), TIMER_BLINK, view::blink_ms(), None);
         let _ = SetTimer(Some(hwnd), TIMER_TICK, 250, None);
         // El repuesto ya esta dibujado: recien ahora toma el atajo global, asi una tecla que le
         // llega se contesta en un cuadro. Hasta aca lo atiende la ventana del repuesto anterior.

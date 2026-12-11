@@ -23,6 +23,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
+use crate::config::sections::appearance::{feature_tag, Italic};
 use crate::config::Style;
 use crate::sixel;
 use crate::ui::{Quad, Ui};
@@ -80,6 +81,27 @@ pub struct Consts {
     pub img_smooth: u32,
     pub img_offset: [f32; 2],
     pub _pad: u32,
+    /// Opacidad del fondo (1: opaco) y cuanto se atenua la grilla sin foco (0: nada). Los completa
+    /// el renderer con `Renderer::fx`.
+    pub opacity: f32,
+    pub dim: f32,
+    pub _pad2: [u32; 2],
+}
+
+/// Lo que view.rs decide para el cuadro ademas de las celdas (paquete B): color del cursor de
+/// contorno, barra y subrayado, opacidad del fondo y atenuado sin foco.
+#[derive(Clone, Copy, Debug)]
+pub struct Fx {
+    /// `None`: el de `Consts::cursor` (el del esquema).
+    pub cursor: Option<u32>,
+    pub opacity: f32,
+    pub dim: f32,
+}
+
+impl Default for Fx {
+    fn default() -> Self {
+        Fx { cursor: None, opacity: 1.0, dim: 0.0 }
+    }
 }
 
 const SHADER: &str = include_str!("shaders/cells.hlsl");
@@ -109,6 +131,85 @@ struct Fonts {
     /// Con xterm: parametros para dibujar la cobertura de ClearType tal cual (gamma 1, sin
     /// contraste); el gamma de Chromium lo pone el shader.
     cleartype: Option<IDWriteRenderingParams>,
+    /// `font.cell_width` != 1: pixeles que se corre la letra para quedar centrada en la celda.
+    pad_x: f32,
+    /// `font.features`: las caracteristicas OpenType (sin ellas se dibuja como siempre).
+    typography: Option<IDWriteTypography>,
+}
+
+/// La composicion de DirectComposition que muestra una cadena de intercambio con alfa (fondo
+/// transparente, `window.opacity` < 1): un visual con la cadena, en la ventana.
+struct Comp {
+    device: windows::Win32::Graphics::DirectComposition::IDCompositionDevice,
+    _target: windows::Win32::Graphics::DirectComposition::IDCompositionTarget,
+    visual: windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
+}
+
+impl Comp {
+    /// Suelta la ventana (otra composicion u otra cadena pueden tomarla despues).
+    fn release(&self) {
+        unsafe {
+            let _ = self.visual.SetContent(None);
+            let _ = self._target.SetRoot(None);
+            let _ = self.device.Commit();
+        }
+    }
+}
+
+impl Drop for Comp {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// La cadena de intercambio de la ventana. Opaca (lo de siempre): una cadena de la ventana, con el
+/// alfa ignorado. Con fondo transparente: una de composicion con alfa premultiplicado, puesta en
+/// la ventana con DirectComposition (las cadenas de una ventana no pueden tener alfa).
+unsafe fn swap_chain(device: &ID3D11Device, factory: &IDXGIFactory2, hwnd: HWND, w: u32, h: u32) -> Result<(IDXGISwapChain1, Option<Comp>)> {
+    use windows::Win32::Graphics::DirectComposition::*;
+    if !crate::view::look().translucent() {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_NONE,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Width: w,
+            Height: h,
+            ..Default::default()
+        };
+        return Ok((factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None)?, None));
+    }
+    let (w, h) = if w == 0 || h == 0 {
+        let mut rc = windows::Win32::Foundation::RECT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+        ((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32)
+    } else {
+        (w, h)
+    };
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: w,
+        Height: h,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        ..Default::default()
+    };
+    let swap = factory.CreateSwapChainForComposition(device, &desc, None)?;
+    let dxgi: IDXGIDevice = device.cast()?;
+    let dc: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+    let target = dc.CreateTargetForHwnd(hwnd, true)?;
+    let visual = dc.CreateVisual()?;
+    visual.SetContent(&swap)?;
+    target.SetRoot(&visual)?;
+    dc.Commit()?;
+    Ok((swap, Some(Comp { device: dc, _target: target, visual })))
 }
 
 struct Atlas {
@@ -133,6 +234,10 @@ pub struct Renderer {
     pub(crate) ctx: ID3D11DeviceContext,
     /// `None` solo un momento, al pasar de WARP a la placa de video (`adopt`).
     swap: Option<IDXGISwapChain1>,
+    /// Con fondo transparente, la composicion que muestra `swap` (ver `swap_chain`).
+    comp: Option<Comp>,
+    /// Lo que view.rs decidio para el cuadro (cursor, opacidad, atenuado).
+    pub fx: Fx,
     /// Dibuja con WARP (Direct3D por software), ver `Kind`.
     pub warp: bool,
     rtv: Option<ID3D11RenderTargetView>,
@@ -197,17 +302,7 @@ impl Prepared {
     /// La cadena de intercambio de la ventana: lo unico del renderer que necesita el HWND.
     pub fn attach(self, hwnd: HWND) -> Result<Renderer> {
         unsafe {
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_NONE,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                ..Default::default()
-            };
-            let swap = self.factory.CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None)?;
+            let (swap, comp) = swap_chain(&self.device, &self.factory, hwnd, 0, 0)?;
             let _ = self.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             crate::trace::mark("swapchain");
             let r = Renderer {
@@ -215,6 +310,8 @@ impl Prepared {
                 device: self.device,
                 ctx: self.ctx,
                 swap: Some(swap),
+                comp,
+                fx: Fx::default(),
                 rtv: None,
                 vs: self.vs,
                 ps: self.ps,
@@ -253,40 +350,55 @@ impl Renderer {
     /// Si falla, sigue con el dispositivo de ahora.
     pub fn adopt(&mut self, p: Prepared, hwnd: HWND) -> Result<()> {
         let (w, h) = (self.width, self.height);
+        let fx = self.fx;
         self.rtv = None;
         unsafe {
             self.ctx.ClearState();
             self.ctx.Flush();
         }
         self.swap = None;
+        self.comp = None;
         match p.attach(hwnd) {
             Ok(mut r) => {
                 r.resize(w, h)?;
+                r.fx = fx;
                 *self = r;
                 Ok(())
             }
             Err(e) => {
                 // La de antes otra vez, con el dispositivo de antes.
-                unsafe {
-                    let dxgi: IDXGIDevice1 = self.device.cast()?;
-                    let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-                    let desc = DXGI_SWAP_CHAIN_DESC1 {
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                        BufferCount: 2,
-                        Scaling: DXGI_SCALING_NONE,
-                        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                        Width: w.max(1),
-                        Height: h.max(1),
-                        ..Default::default()
-                    };
-                    self.swap = Some(factory.CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None)?);
-                }
+                self.recreate_swap(hwnd, w, h)?;
                 Err(e)
             }
         }
+    }
+
+    /// Cadena de intercambio nueva para la ventana, con este dispositivo (la de antes se suelta).
+    fn recreate_swap(&mut self, hwnd: HWND, w: u32, h: u32) -> Result<()> {
+        self.rtv = None;
+        unsafe {
+            self.ctx.OMSetRenderTargets(None, None);
+            self.ctx.ClearState();
+            self.ctx.Flush();
+            self.swap = None;
+            self.comp = None;
+            let dxgi: IDXGIDevice1 = self.device.cast()?;
+            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            let (swap, comp) = swap_chain(&self.device, &factory, hwnd, w.max(1), h.max(1))?;
+            self.swap = Some(swap);
+            self.comp = comp;
+        }
+        Ok(())
+    }
+
+    /// `window.opacity` paso de opaca a transparente o al reves: otra clase de cadena de
+    /// intercambio (ver `swap_chain`). Sin cambio, nada.
+    pub fn set_translucent(&mut self, hwnd: HWND) -> Result<()> {
+        if crate::view::look().translucent() == self.comp.is_some() {
+            return Ok(());
+        }
+        let (w, h) = (self.width, self.height);
+        self.recreate_swap(hwnd, w, h)
     }
 
     /// Todo lo que no necesita la ventana (dispositivo, shaders, fuentes, atlas): se arma en otro
@@ -474,6 +586,9 @@ impl Renderer {
                 }
                 let w = if wide { m.cell_w * 2 } else { m.cell_w };
                 let rect = D2D_RECT_F { left: x as f32, top: y as f32, right: (x + w) as f32, bottom: (y + m.cell_h) as f32 };
+                // La letra corrida para quedar centrada si la celda es mas ancha o angosta que su avance.
+                let dx = self.fonts.pad_x * if wide { 2.0 } else { 1.0 };
+                let text_rect = D2D_RECT_F { left: rect.left + dx, right: rect.right + dx, ..rect };
                 self.d2d.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED);
                 // Como Chromium con ClearType prendido: la cobertura de ClearType (blanco sobre negro
                 // opaco, sin gamma) y el shader promedia los tres canales. Los anchos (emoji, CJK)
@@ -489,14 +604,18 @@ impl Renderer {
                     self.d2d.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
                 }
                 let t: Vec<u16> = text.encode_utf16().collect();
-                self.d2d.DrawText(
-                    &t,
-                    &self.fonts.formats[style as usize & 3],
-                    &rect,
-                    &self.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
+                let fmt = &self.fonts.formats[style as usize & 3];
+                let layout = self.fonts.typography.as_ref().and_then(|typo| {
+                    // Con caracteristicas OpenType: un layout con la tipografia (DrawText no la lleva).
+                    let l = self.dwrite.CreateTextLayout(&t, fmt, text_rect.right - text_rect.left, text_rect.bottom - text_rect.top).ok()?;
+                    l.SetTypography(typo, DWRITE_TEXT_RANGE { startPosition: 0, length: t.len() as u32 }).ok()?;
+                    Some(l)
+                });
+                if let Some(l) = layout {
+                    self.d2d.DrawTextLayout(windows_numerics::Vector2 { X: text_rect.left, Y: text_rect.top }, &l, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                } else {
+                    self.d2d.DrawText(&t, fmt, &text_rect, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+                }
                 self.d2d.PopAxisAlignedClip();
             }
             self.d2d.EndDraw(None, None)?;
@@ -568,6 +687,10 @@ impl Renderer {
                 text: self.fonts.cleartype.is_some() as u32,
                 img_smooth: xterm as u32,
                 img_offset: if xterm { image_offset(consts.origin, self.fonts.scale) } else { [0.0; 2] },
+                cursor: self.fx.cursor.unwrap_or(consts.cursor),
+                // Sin composicion (cadena opaca) el alfa no se ve: opaca siempre.
+                opacity: if self.comp.is_some() { self.fx.opacity } else { 1.0 },
+                dim: self.fx.dim,
                 ..*consts
             };
             self.ctx.Map(&self.consts, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map))?;
@@ -598,6 +721,137 @@ impl Renderer {
     pub fn atlas_cols(&self) -> u32 {
         self.atlas.cols
     }
+
+    /// Dibuja con alfa (fondo transparente, ver `swap_chain`).
+    pub fn translucent(&self) -> bool {
+        self.comp.is_some()
+    }
+}
+
+/// Las familias monoespaciadas instaladas, con las que vienen adentro primero (JetBrains Mono),
+/// para el selector de fuentes de settings (`IDWriteFont1::IsMonospacedFont`). Recorre las fuentes
+/// del sistema la primera vez que se pide (nunca al arrancar) y queda guardada.
+#[allow(dead_code)]
+pub fn monospace_families() -> Vec<String> {
+    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| unsafe { list_monospace() }.unwrap_or_else(|_| vec!["JetBrains Mono".into()])).clone()
+}
+
+unsafe fn list_monospace() -> Result<Vec<String>> {
+    let dw: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+    let mut coll = None;
+    dw.GetSystemFontCollection(&mut coll, false)?;
+    let Some(coll) = coll else { return Ok(vec!["JetBrains Mono".into()]) };
+    let mut found = Vec::new();
+    for i in 0..coll.GetFontFamilyCount() {
+        let Ok(fam) = coll.GetFontFamily(i) else { continue };
+        let Ok(font) = fam.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL) else { continue };
+        let mono = font.cast::<IDWriteFont1>().map(|f| f.IsMonospacedFont().as_bool()).unwrap_or(false);
+        if !mono {
+            continue;
+        }
+        if let Some(name) = fam.GetFamilyNames().ok().and_then(|n| localized(&n)) {
+            found.push(name);
+        }
+    }
+    found.sort_by_key(|n| n.to_lowercase());
+    found.dedup();
+    let mut out = vec!["JetBrains Mono".to_string()];
+    out.extend(found.into_iter().filter(|n| n != "JetBrains Mono"));
+    Ok(out)
+}
+
+/// El nombre en ingles (o el primero que haya).
+unsafe fn localized(n: &IDWriteLocalizedStrings) -> Option<String> {
+    let mut idx = 0u32;
+    let mut exists = windows::core::BOOL(0);
+    let _ = n.FindLocaleName(&HSTRING::from("en-us"), &mut idx, &mut exists);
+    if !exists.as_bool() {
+        idx = 0;
+    }
+    let len = n.GetStringLength(idx).ok()?;
+    let mut buf = vec![0u16; len as usize + 1];
+    n.GetString(idx, &mut buf).ok()?;
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// Las caracteristicas OpenType de una sola letra que trae la familia (tabla GSUB): etiqueta y
+/// descripcion, para las casillas de settings (`font.features`). Las de ligaduras y contexto no
+/// se ofrecen (el atlas dibuja letra por letra).
+#[allow(dead_code)]
+pub fn font_features(family: &str) -> Vec<(String, String)> {
+    unsafe { features_of(family) }.unwrap_or_default()
+}
+
+unsafe fn features_of(family: &str) -> Option<Vec<(String, String)>> {
+    let dw: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+    let (w, s) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL);
+    let own = if family == "JetBrains Mono" || family == "Symbols Nerd Font Mono" { embedded(&dw) } else { None };
+    let font = own.as_ref().and_then(|e| find_font(&dw, Some(&e.main), family, w, s)).or_else(|| find_font(&dw, None, family, w, s))?;
+    let face = font.CreateFontFace().ok()?;
+    let mut data = std::ptr::null_mut();
+    let mut size = 0u32;
+    let mut ctx = std::ptr::null_mut();
+    let mut exists = windows::core::BOOL(0);
+    face.TryGetFontTable(u32::from_le_bytes(*b"GSUB"), &mut data, &mut size, &mut ctx, &mut exists).ok()?;
+    if !exists.as_bool() {
+        return Some(Vec::new());
+    }
+    let table = std::slice::from_raw_parts(data as *const u8, size as usize).to_vec();
+    face.ReleaseFontTable(ctx);
+    Some(gsub_features(&table))
+}
+
+/// Las etiquetas de la lista de caracteristicas de una tabla GSUB, sin repetir, solo las que
+/// cambian una letra por otra.
+fn gsub_features(t: &[u8]) -> Vec<(String, String)> {
+    let be16 = |at: usize| t.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
+    let Some(list) = be16(6) else { return Vec::new() };
+    let Some(n) = be16(list) else { return Vec::new() };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for i in 0..n {
+        let at = list + 2 + i * 6;
+        let Some(tag) = t.get(at..at + 4) else { break };
+        let tag = String::from_utf8_lossy(tag).to_string();
+        if out.iter().any(|(t, _)| *t == tag) {
+            continue;
+        }
+        if let Some(d) = describe_feature(&tag) {
+            out.push((tag, d));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn describe_feature(tag: &str) -> Option<String> {
+    let num = |p: &str| tag.strip_prefix(p).and_then(|n| n.parse::<u32>().ok());
+    if let Some(n) = num("ss") {
+        return Some(format!("Stylistic set {n}"));
+    }
+    if let Some(n) = num("cv") {
+        return Some(format!("Character variant {n}"));
+    }
+    Some(
+        match tag {
+            "zero" => "Slashed zero",
+            "salt" => "Stylistic alternates",
+            "onum" => "Oldstyle figures",
+            "lnum" => "Lining figures",
+            "tnum" => "Tabular figures",
+            "pnum" => "Proportional figures",
+            "case" => "Case-sensitive forms",
+            "sups" => "Superscript",
+            "subs" => "Subscript",
+            "sinf" => "Scientific inferiors",
+            "ordn" => "Ordinals",
+            "smcp" => "Small capitals",
+            "c2sc" => "Capitals to small capitals",
+            "hist" => "Historical forms",
+            _ => return None,
+        }
+        .to_string(),
+    )
 }
 
 /// Corrimiento de la capa de imagenes de Ethereon respecto de la grilla (que empieza en
@@ -888,6 +1142,9 @@ unsafe fn make_fonts(dw: &IDWriteFactory2, emb: Option<&Embedded>, style: &Style
         };
         (m, baseline)
     };
+    let fx = &style.font_x;
+    let (metrics, baseline, pad_x) = adjust_cell(metrics, baseline, fx.line_height, fx.cell_width);
+    let regular = DWRITE_FONT_WEIGHT(fx.weight as i32);
     let cell_w = metrics.cell_w;
     let cell_h = metrics.cell_h;
 
@@ -917,10 +1174,13 @@ unsafe fn make_fonts(dw: &IDWriteFactory2, emb: Option<&Embedded>, style: &Style
     let fallback = builder.CreateFontFallback()?;
 
     let make = |weight: DWRITE_FONT_WEIGHT, st: DWRITE_FONT_STYLE| -> Result<IDWriteTextFormat> {
+        // `font.italic`: derecha (la cursiva sale como la normal) o siempre inclinada por Windows.
+        let italic = st != DWRITE_FONT_STYLE_NORMAL;
+        let st = if italic && fx.italic == Italic::Upright { DWRITE_FONT_STYLE_NORMAL } else { st };
         // Si la familia no tiene esa variante de verdad, la regular: una negrita simulada en una
         // fuente de pixeles se ve corrida. Con xterm, la que pida (el navegador la simula).
-        let real = style.xterm || find_font(dw, main_coll.as_ref(), &main, weight, st).map(|f| f.GetSimulations() == DWRITE_FONT_SIMULATIONS_NONE).unwrap_or(false);
-        let (weight, st) = if real { (weight, st) } else { normal };
+        let real = style.xterm || (italic && fx.italic == Italic::Synthetic) || find_font(dw, main_coll.as_ref(), &main, weight, st).map(|f| f.GetSimulations() == DWRITE_FONT_SIMULATIONS_NONE).unwrap_or(false);
+        let (weight, st) = if real { (weight, st) } else { (regular, normal.1) };
         let fmt = dw.CreateTextFormat(&HSTRING::from(main.as_str()), main_coll.as_ref(), weight, st, DWRITE_FONT_STRETCH_NORMAL, px, &HSTRING::from("en-us"))?;
         fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, cell_h as f32, baseline)?;
@@ -928,12 +1188,113 @@ unsafe fn make_fonts(dw: &IDWriteFactory2, emb: Option<&Embedded>, style: &Style
         f1.SetFontFallback(&fallback)?;
         Ok(fmt)
     };
+    // `font.weight` y `font.bold_weight` (400 y 700: lo de siempre).
+    let bold = DWRITE_FONT_WEIGHT(fx.bold_weight as i32);
     let formats = [
-        make(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL)?,
-        make(DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL)?,
-        make(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_ITALIC)?,
-        make(DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC)?,
+        make(regular, DWRITE_FONT_STYLE_NORMAL)?,
+        make(bold, DWRITE_FONT_STYLE_NORMAL)?,
+        make(regular, DWRITE_FONT_STYLE_ITALIC)?,
+        make(bold, DWRITE_FONT_STYLE_ITALIC)?,
     ];
     let cleartype = if style.xterm { dw.CreateCustomRenderingParams(1.0, 0.0, 0.0, 1.0, DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_GRID_FIT_MODE_DEFAULT).ok().and_then(|p| p.cast().ok()) } else { None };
-    Ok(Fonts { formats, metrics, aliased: style.aliased, xterm: style.xterm, scale, cleartype })
+    let typography = typography(dw, &fx.features);
+    Ok(Fonts { formats, metrics, aliased: style.aliased, xterm: style.xterm, scale, cleartype, pad_x, typography })
+}
+
+/// `font.line_height` y `font.cell_width` sobre la celda medida: el alto y el ancho
+/// multiplicados (redondeados a pixeles) y la letra centrada (la linea de base y el subrayado bajan
+/// la mitad de lo que crecio el alto; `pad_x`, lo que se corre a la derecha). Con 1 y 1, igual.
+fn adjust_cell(m: Metrics, baseline: f32, line_height: f32, cell_width: f32) -> (Metrics, f32, f32) {
+    let mut m = m;
+    let mut baseline = baseline;
+    let mut pad_x = 0.0;
+    if line_height != 1.0 {
+        let h = (m.cell_h as f32 * line_height).round().max(1.0);
+        let dy = ((h - m.cell_h as f32) / 2.0).floor();
+        baseline += dy;
+        m.underline_pos = (m.underline_pos as f32 + dy).clamp(0.0, h - 1.0) as u32;
+        m.cell_h = h as u32;
+    }
+    if cell_width != 1.0 {
+        let w = (m.cell_w as f32 * cell_width).round().max(1.0);
+        pad_x = ((w - m.cell_w as f32) / 2.0).floor();
+        m.cell_w = w as u32;
+    }
+    (m, baseline, pad_x)
+}
+
+/// Las caracteristicas OpenType de `font.features` (`None` sin ninguna valida).
+unsafe fn typography(dw: &IDWriteFactory2, features: &[String]) -> Option<IDWriteTypography> {
+    let tags: Vec<([u8; 4], bool)> = features.iter().filter_map(|f| feature_tag(f)).collect();
+    if tags.is_empty() {
+        return None;
+    }
+    let t = dw.CreateTypography().ok()?;
+    for (tag, on) in tags {
+        let name = DWRITE_FONT_FEATURE_TAG(u32::from_le_bytes(tag));
+        t.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: name, parameter: on as u32 }).ok()?;
+    }
+    Some(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::presets::{resolve, Env};
+    use crate::config::sections::appearance::Preset;
+    use crate::config::Config;
+
+    /// Las medidas de la celda con JetBrains Mono 10,5 pt (el preset de Ethereon) a 120 ppp.
+    fn cell(line_height: f64, cell_width: f64) -> (Metrics, f32) {
+        let mut cfg = Config::default();
+        cfg.appearance.preset = Preset::Ethereon;
+        cfg.font.line_height = line_height;
+        cfg.font.cell_width = cell_width;
+        let style = resolve(&cfg, &Env::default()).style;
+        unsafe {
+            let dw: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            let emb = embedded(&dw);
+            let f = make_fonts(&dw, emb.as_ref(), &style, 120).unwrap();
+            (f.metrics, f.pad_x)
+        }
+    }
+
+    #[test]
+    fn cell_metrics() {
+        let (m, pad) = cell(1.0, 1.0);
+        assert_eq!((m.cell_w, m.cell_h, pad), (10, 23, 0.0));
+        let base = m.underline_pos;
+        // 23 x 1,2 = 27,6 -> 28: dos pixeles arriba y tres abajo, el subrayado baja dos.
+        let (m, _) = cell(1.2, 1.0);
+        assert_eq!((m.cell_w, m.cell_h, m.underline_pos), (10, 28, base + 2));
+        let (m, pad) = cell(1.0, 0.9);
+        assert_eq!((m.cell_w, m.cell_h, pad), (9, 23, -1.0));
+        let (m, pad) = cell(1.0, 1.2);
+        assert_eq!((m.cell_w, pad), (12, 1.0));
+    }
+
+    #[test]
+    fn gsub_feature_list() {
+        // Cabecera GSUB (version, ScriptList, FeatureList en 10) y tres registros.
+        let mut t = vec![0, 1, 0, 0, 0, 0, 0, 10, 0, 0];
+        t.extend_from_slice(&[0, 4]);
+        for tag in [b"liga", b"zero", b"ss02", b"zero"] {
+            t.extend_from_slice(tag);
+            t.extend_from_slice(&[0, 0]);
+        }
+        let f = gsub_features(&t);
+        assert_eq!(f, [("ss02".to_string(), "Stylistic set 2".to_string()), ("zero".to_string(), "Slashed zero".to_string())]);
+        assert!(gsub_features(&[0, 1]).is_empty());
+    }
+
+    #[test]
+    fn embedded_font_has_features_and_families_list() {
+        // La JetBrains Mono que viene adentro es el recorte web (sin GSUB): ninguna.
+        assert!(font_features("JetBrains Mono").is_empty());
+        let f = font_features("Consolas");
+        assert!(f.iter().any(|(t, _)| t == "ss01"), "{f:?}");
+        let fams = monospace_families();
+        assert_eq!(fams[0], "JetBrains Mono");
+        assert!(fams.iter().any(|f| f == "Consolas"), "{fams:?}");
+    }
 }
