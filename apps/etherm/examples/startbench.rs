@@ -48,6 +48,8 @@ static ARMED: AtomicU32 = AtomicU32::new(0);
 static FORCED_MIN: AtomicU32 = AtomicU32::new(0);
 /// Una ventana de la prueba quedo al frente (no deberia pasar nunca): se minimiza y se corta la serie.
 static STOLE: AtomicU32 = AtomicU32::new(0);
+/// El exe que se prueba (lo que va despues de `--`), para reconocer sus ventanas.
+static EXE: Mutex<String> = Mutex::new(String::new());
 
 fn qpc() -> i64 {
     let mut t = 0;
@@ -109,9 +111,13 @@ fn guard_foreground(pids: &[u32]) {
         if fg.0.is_null() {
             return;
         }
+        // Solo ventanas de la prueba: la encontrada, las de los procesos lanzados y un Etherm del exe
+        // que se prueba. Nunca una de otro programa (el usuario puede abrir una consola en medio).
+        let pid = owner_pid(fg);
+        let exe = EXE.lock().unwrap().clone();
         let ours = fg.0 as isize == FOUND.load(Ordering::Acquire)
-            || pids.contains(&owner_pid(fg))
-            || (matches!(class_of(fg).as_str(), "EthermWindow" | "CASCADIA_HOSTING_WINDOW_CLASS" | "ConsoleWindowClass") && !EXCLUDE.lock().unwrap().contains(&(fg.0 as isize)));
+            || pids.iter().any(|&p| p != 0 && p == pid)
+            || (class_of(fg) == "EthermWindow" && !exe.is_empty() && image(pid).eq_ignore_ascii_case(&exe) && !EXCLUDE.lock().unwrap().contains(&(fg.0 as isize)));
         if ours {
             let _ = ShowWindowAsync(fg, SW_SHOWMINNOACTIVE);
             STOLE.store(1, Ordering::Release);
@@ -183,6 +189,22 @@ fn processes() -> Vec<Proc> {
         let _ = CloseHandle(snap);
     }
     out
+}
+
+/// Ruta del exe de un proceso.
+fn image(pid: u32) -> String {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+        let _ = CloseHandle(h);
+        if ok {
+            String::from_utf16_lossy(&buf[..n as usize])
+        } else {
+            String::new()
+        }
+    }
 }
 
 /// Sin EcoQoS: Windows no le baja la velocidad aunque no tenga una ventana a la vista.
@@ -303,6 +325,7 @@ struct Args {
     gap_ms: u64,
     linger_ms: u64,
     poll_us: u64,
+    key_delay_ms: u64,
     out: Option<PathBuf>,
     cmd: String,
     show: u16,
@@ -338,6 +361,7 @@ fn parse() -> Args {
         gap_ms: 1500,
         linger_ms: 400,
         poll_us: 1000,
+        key_delay_ms: 0,
         out: None,
         cmd: String::new(),
         show: SW_SHOWMINNOACTIVE.0 as u16,
@@ -366,6 +390,7 @@ fn parse() -> Args {
             "--gap-ms" => a.gap_ms = v(i).parse().unwrap(),
             "--linger-ms" => a.linger_ms = v(i).parse().unwrap(),
             "--poll-us" => a.poll_us = v(i).parse().unwrap(),
+            "--key-delay-ms" => a.key_delay_ms = v(i).parse().unwrap(),
             "--out" => a.out = Some(PathBuf::from(v(i))),
             // min (minimizada, sin activar) o noact (normal, sin activar: solo Etherm en modo prueba, que se va al fondo).
             "--show" => a.show = if v(i) == "noact" { SW_SHOWNOACTIVATE.0 as u16 } else { SW_SHOWMINNOACTIVE.0 as u16 },
@@ -527,7 +552,9 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
         _ => trace,
     };
     let (t0, launched) = if a.hotkey {
-        let spare = all_windows().into_iter().map(|h| HWND(h as *mut _)).find(|&h| class_of(h) == "EthermWindow" && !unsafe { IsWindowVisible(h) }.as_bool());
+        // Solo el repuesto del exe que se prueba (`-- exe`), no otro Etherm que este arrancando.
+        let want = a.cmd.trim_matches('"').to_ascii_lowercase();
+        let spare = all_windows().into_iter().map(|h| HWND(h as *mut _)).find(|&h| class_of(h) == "EthermWindow" && !unsafe { IsWindowVisible(h) }.as_bool() && (want.is_empty() || image(owner_pid(h)).to_ascii_lowercase() == want));
         let Some(spare) = spare else {
             r.note = "no-spare".into();
             return r;
@@ -618,7 +645,7 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
             }
         }
         r.attached = Some(ms(qpc()));
-        if a.key && type_key() {
+        if a.key && a.key_delay_ms == 0 && type_key() {
             r.key = Some(ms(qpc()));
         }
         let out = open_con(windows::core::w!("CONOUT$"));
@@ -644,6 +671,10 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
             }
             if done_at.is_some_and(|d| qpc() - d > a.linger_ms as i64 * f / 1000) {
                 break;
+            }
+            // --key-delay-ms: la tecla mas tarde (la latencia de una tecla con todo ya abierto).
+            if a.key && r.key.is_none() && ms(qpc()) >= a.key_delay_ms as f64 && type_key() {
+                r.key = Some(ms(qpc()));
             }
             let owner = FOUND.load(Ordering::Acquire);
             guard_foreground(&[launched, pid, if owner != 0 { owner_pid(HWND(owner as *mut _)) } else { 0 }]);
@@ -711,6 +742,7 @@ fn stats(v: &mut [f64]) -> String {
 
 fn main() {
     let a = parse();
+    *EXE.lock().unwrap() = a.cmd.split_whitespace().next().unwrap_or("").trim_matches('"').to_string();
     if let Some(d) = &a.desktop {
         use windows::Win32::System::StationsAndDesktops::{CreateDesktopW, DESKTOP_CONTROL_FLAGS};
         // Todos los permisos de escritorio (GENERIC_ALL no alcanza para enumerar ventanas en algunos casos).

@@ -11,6 +11,7 @@
 //! - `gdi`: ventana Win32 pintada con GDI (FillRect en WM_PAINT): la primera ventana posible.
 //! - `d3d`: ventana + dispositivo Direct3D 11 + swapchain + Clear + Present: el primer cuadro de
 //!   un renderer de GPU.
+//! - `warp`: lo mismo con el Direct3D por software de Windows (WARP) en vez de la placa de video.
 //! - `dwrite`: fabrica de DirectWrite y buscar la fuente principal en las del sistema.
 //!
 //! Las ventanas aparecen sin activarse y al fondo (no tapan nada) y el hijo sale enseguida.
@@ -89,11 +90,12 @@ unsafe fn child(mode: &str) {
                 DispatchMessageW(&msg);
             }
         }
-        "d3d" => {
+        "d3d" | "warp" => {
             let hwnd = window();
             let mut device = None;
             let mut ctx = None;
-            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx)).unwrap();
+            let kind = if mode == "warp" { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE };
+            D3D11CreateDevice(None, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx)).unwrap();
             mark("d3d-device");
             let device: ID3D11Device = device.unwrap();
             let ctx: ID3D11DeviceContext = ctx.unwrap();
@@ -143,7 +145,9 @@ fn main() {
         let _ = QueryPerformanceFrequency(&mut f);
     }
     let marks = std::env::temp_dir().join(format!("floor-{}.marks", std::process::id()));
-    for mode in ["exit", "gdi", "d3d", "dwrite"] {
+    // Segundo argumento: los modos a correr, separados por comas (por defecto todos).
+    let only = std::env::args().nth(2).unwrap_or_else(|| "exit,gdi,d3d,warp,dwrite".into());
+    for mode in only.split(',') {
         let mut rows: Vec<Vec<(String, f64)>> = Vec::new();
         for _ in 0..n {
             let _ = std::fs::remove_file(&marks);
