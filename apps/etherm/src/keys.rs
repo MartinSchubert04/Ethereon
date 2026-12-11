@@ -550,7 +550,7 @@ impl App {
             Action::NewWindow => self.new_window(),
             Action::ToggleHighlight => {
                 let t = &mut self.tabs[self.active];
-                crate::highlight::toggle(&mut t.v.highlighter, &t.shell.name, &self.cfg);
+                crate::highlight::toggle(&mut t.v.highlighter, &t.shell.name, &crate::config::effective(&self.cfg, &t.shell.profile));
                 self.render();
             }
             Action::Hints => self.hints_open(),

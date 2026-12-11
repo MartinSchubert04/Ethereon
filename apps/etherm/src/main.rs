@@ -218,6 +218,9 @@ struct App {
     palette: Option<Box<palette::CommandPalette>>,
     /// El estilo de los perfiles con opciones propias (`[profile.lab.appearance]`), por id.
     profile_styles: std::collections::HashMap<String, Style>,
+    /// El perfil cuya apariencia (`[appearance]`, `[cursor]`) esta publicada en view.rs; `None`,
+    /// la de la ventana.
+    look_profile: Option<String>,
     /// Es la ventana desplegable del atajo global (`[hotkey] mode = "toggle"`).
     dropdown: bool,
     /// Manteniendo F2 (o el boton) en settings: se ve como antes de abrirlo.
@@ -528,8 +531,9 @@ impl App {
         }
         // Paquete C: historial, separadores, OSC 52, disparadores, enlaces (emu.rs).
         self.output_apply();
-        // Paquete B: la apariencia que leen view.rs, chrome.rs y render.rs.
-        view::set_look(&self.cfg);
+        // Paquete B: la apariencia que leen view.rs, chrome.rs y render.rs (la del perfil de la
+        // pestaña que se ve, si tiene opciones propias).
+        self.publish_look(true);
         // Los perfiles con opciones propias se resuelven de nuevo si cambio algo de lo que usan.
         let profiles_changed = old.profile_defs != self.cfg.profile_defs;
         if style != self.base || (profiles_changed && !self.profile_styles.is_empty()) || (profiles_changed && self.tabs.iter().any(|t| config::has_overrides(&self.cfg, &t.shell.profile))) {
@@ -546,13 +550,16 @@ impl App {
         if bits.has(Apply::KEYS) {
             self.keymap = keys::Keymap::new(&self.cfg);
         }
-        if bits.has(Apply::HIGHLIGHT) {
-            // Las pestañas con resaltado prendido lo arman de nuevo con la config nueva.
-            for t in &mut self.tabs {
-                if t.v.highlighter.is_some() {
-                    t.v.highlighter = Some(highlight::for_shell(&t.shell.name, &self.cfg));
+        if bits.has(Apply::HIGHLIGHT) || profiles_changed {
+            // Las pestañas con resaltado prendido lo arman de nuevo con la config nueva (la de su
+            // perfil).
+            for i in 0..self.tabs.len() {
+                if self.tabs[i].v.highlighter.is_some() {
+                    let h = highlight::for_shell(&self.tabs[i].shell.name, &self.tab_cfg(&self.tabs[i].shell.profile));
+                    self.tabs[i].v.highlighter = Some(h);
                 }
             }
+            self.render();
         }
         if bits.has(Apply::SHELL) {
             if let Err(e) = shell::write(&self.cfg) {
@@ -583,6 +590,31 @@ impl App {
         }
     }
 
+    /// La config de las pestañas de un perfil: la de la ventana con las opciones propias del perfil
+    /// encima (`[profile.lab.highlight]`), o la de la ventana tal cual.
+    fn tab_cfg(&self, profile: &str) -> std::borrow::Cow<'_, Config> {
+        if config::has_overrides(&self.cfg, profile) {
+            std::borrow::Cow::Owned(config::effective(&self.cfg, profile))
+        } else {
+            std::borrow::Cow::Borrowed(&self.cfg)
+        }
+    }
+
+    /// Publica en view.rs la apariencia de la pestaña que se ve: `[appearance]` y `[cursor]` de su
+    /// perfil, `[window]` de la ventana. `force`: cambio la config (si no, solo si cambio el perfil).
+    fn publish_look(&mut self, force: bool) {
+        let p = self.tabs[self.active].shell.profile.clone();
+        let own = config::has_overrides(&self.cfg, &p).then_some(p);
+        if !force && own == self.look_profile {
+            return;
+        }
+        match &own {
+            Some(p) => view::set_look_for(&self.cfg, &config::effective(&self.cfg, p)),
+            None => view::set_look(&self.cfg),
+        }
+        self.look_profile = own;
+    }
+
     /// El estilo de un perfil: el de la ventana, o el suyo si tiene opciones propias
     /// (`[profile.lab.appearance] scheme = ...`).
     fn style_for(&mut self, profile: &str) -> Style {
@@ -600,6 +632,7 @@ impl App {
     /// Pone el estilo de la pestaña que se ve (y la paleta de cada pestaña). `force`: cambio la
     /// config (aunque el estilo sea el mismo, se redibuja).
     fn sync_style(&mut self, force: bool) {
+        self.publish_look(false);
         let profiles: Vec<String> = self.tabs.iter().map(|t| t.shell.profile.clone()).collect();
         for (i, p) in profiles.iter().enumerate() {
             let pal = self.style_for(p).palette;
@@ -707,7 +740,7 @@ impl App {
             cursor_on: true,
             link: None,
             search: None,
-            highlighter: Some(highlight::for_shell(&shell.name, &self.cfg)),
+            highlighter: Some(highlight::for_shell(&shell.name, &self.tab_cfg(&shell.profile))),
             hud: None,
             message: None,
             notice: self.notice.clone(),
@@ -2178,6 +2211,13 @@ fn run() -> Result<(), String> {
     trace::mark("config");
     // La shell: la del argumento (un perfil o `-- programa`) o el perfil por defecto.
     let shell = startup_shell(&args, &loaded.cfg)?;
+    // Un perfil con opciones propias (`etherm lab`): su apariencia y su resaltado desde el primer
+    // cuadro (su estilo, mas abajo). Sin ellas (lo comun), nada de esto.
+    let own = config::has_overrides(&loaded.cfg, &shell.profile).then(|| config::effective(&loaded.cfg, &shell.profile));
+    let look_profile = own.as_ref().map(|_| shell.profile.clone());
+    if let Some(c) = &own {
+        view::set_look_for(&loaded.cfg, c);
+    }
     let (cols, rows) = (style.cols as usize, style.rows as usize);
 
     // El arranque en paralelo (docs/etherm-perf.md): lo mas lento es la shell (PowerShell tarda
@@ -2196,8 +2236,8 @@ fn run() -> Result<(), String> {
         None => None,
     };
     // Un perfil con su esquema o su fuente arranca con ellos.
-    let (style, first_pal) = if config::has_overrides(&loaded.cfg, &shell.profile) {
-        let l = config::resolve_with(&config::presets::Env::from_env(), config::effective(&loaded.cfg, &shell.profile));
+    let (style, first_pal) = if let Some(c) = &own {
+        let l = config::resolve_with(&config::presets::Env::from_env(), c.clone());
         let pal = l.style.palette.clone();
         (l.style, pal)
     } else {
@@ -2238,7 +2278,7 @@ fn run() -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?;
     // 4. El resaltado compila sus expresiones regulares en otro hilo.
-    let (hl_shell, hl_cfg) = (shell.name.clone(), loaded.cfg.clone());
+    let (hl_shell, hl_cfg) = (shell.name.clone(), own.unwrap_or_else(|| loaded.cfg.clone()));
     let hl = std::thread::spawn(move || highlight::for_shell(&hl_shell, &hl_cfg));
 
     let hwnd = unsafe { create_window(&style)? };
@@ -2320,6 +2360,7 @@ fn run() -> Result<(), String> {
         drawer: None,
         palette: None,
         profile_styles: std::collections::HashMap::new(),
+        look_profile,
         dropdown: false,
         comparing: false,
     };

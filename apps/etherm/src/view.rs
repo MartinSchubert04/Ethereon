@@ -83,7 +83,14 @@ pub fn look() -> Rc<Look> {
 /// La ventana publica la apariencia de `cfg` (al arrancar, antes de medir la ventana, y en cada
 /// recarga de la config).
 pub fn set_look(cfg: &Config) {
-    let l = Look { appearance: cfg.appearance.clone(), cursor: cfg.cursor.clone(), window: cfg.window.clone() };
+    set_look_for(cfg, cfg);
+}
+
+/// Igual, con `[appearance]` y `[cursor]` de `own` (la config del perfil de la pestaña que se ve,
+/// con sus opciones propias) y `[window]` de la ventana: el marco, el relleno y la barra son uno
+/// para todas las pestañas.
+pub fn set_look_for(cfg: &Config, own: &Config) {
+    let l = Look { appearance: own.appearance.clone(), cursor: own.cursor.clone(), window: cfg.window.clone() };
     CONTRAST.with(|c| c.borrow_mut().clear());
     LOOK.with(|g| *g.borrow_mut() = Rc::new(l));
 }
