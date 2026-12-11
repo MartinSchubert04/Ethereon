@@ -232,6 +232,8 @@ pub struct Emu {
     marks: ((u64, usize, usize, usize), Vec<(i32, Mark)>),
     /// Las marcas de las filas que se ven en el ultimo cuadro (fila, marca); las anota view.rs.
     pub visible_marks: Vec<(usize, Mark)>,
+    /// Paquete B: las opciones con que se creo `term` (para cambiar una sin pisar las demas).
+    term_opts: Config,
 }
 
 /// Tamano de la grilla para `Term::new` y `resize`.
@@ -258,7 +260,8 @@ impl Emu {
     pub fn new(cols: usize, rows: usize, listener: Listener) -> Self {
         let config = Config { scrolling_history: 10_000, ..Config::default() };
         Self {
-            term: Term::new(config, &Size { cols, rows }, listener),
+            term: Term::new(config.clone(), &Size { cols, rows }, listener),
+            term_opts: config,
             parser: Processor::new(),
             scan: Scan { st: St::Ground, held: Vec::new(), six: Vec::new(), osc: Vec::new() },
             images: Images { map: HashMap::new(), next: 0, bytes: 0 },
@@ -267,6 +270,15 @@ impl Emu {
             feeds: 0,
             marks: ((u64::MAX, 0, 0, 0), Vec::new()),
             visible_marks: Vec::new(),
+        }
+    }
+
+    /// Paquete B: el cursor al que vuelve DECSCUSR 0 y el que se ve si la aplicacion no pidio otro
+    /// (`cursor.shape`). Solo toca `Term` si cambia.
+    pub fn set_cursor_default(&mut self, style: alacritty_terminal::vte::ansi::CursorStyle) {
+        if self.term_opts.default_cursor_style != style {
+            self.term_opts.default_cursor_style = style;
+            self.term.set_options(self.term_opts.clone());
         }
     }
 

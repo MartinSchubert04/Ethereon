@@ -796,7 +796,7 @@ opened.
 | `settings/rows.rs` | Rows from the registry (`sections::all()`): generic editors for every `Kind`, special pages for `[keys]` and `[profile.*]`, `Target::Path` for values inside a `Value` (lists, maps, profile fields), search (`word_hit`: substring or initials) |
 | `settings/draw.rs` | The drawer (540 px: header, search, rail, rows, footer), popups |
 | `settings/sample.rs` | Sample terminal output (`bytes(cols)`); `prompt_lines` is where D's `shell::sample_lines` goes |
-| `settings/fontpick.rs` | Monospace families on a thread (replace with B's `render::monospace_families()`) |
+| `settings/fontpick.rs` | Monospace families on a thread: the embedded ones, then B's `render::monospace_families()` (merged) |
 | `palette.rs` | Ctrl+Shift+P: actions, profiles, schemes / fonts (previewed, Esc reverts), choices, toggles, setting jumps |
 | `keys.rs` | `[keys]` read and validated (`Keymap::new` → `problems`), `send = "..."` bindings, `Action::{Settings, Palette, NewTabProfile, Unbound}` |
 | `pty.rs` | `profiles(cfg)`, `for_profile(cfg, id)`: built-ins plus `[profile.<id>]` (`name command cwd env hidden` and any section as override) |
@@ -811,12 +811,46 @@ Root keys with `as ""` work now (the macro takes the table as `tt`; before it pr
 later still parses.
 
 **Hooks left for others** (one line each, in `main.rs`): `wheel_lines()` (C), `blink_ms()` (B; both
-`SetTimer(TIMER_BLINK)` calls use it), `sample::prompt_lines` (D). Key → search goes through
+`SetTimer(TIMER_BLINK)` calls use it; on `etherm-settings` both now call `view::blink_ms()` and the
+method is gone), `sample::prompt_lines` (D). Key → search goes through
 `Action::Find` and `search_key` as before.
 
 **Known gaps**: highlighting is per window, not per profile; the dropdown appears without a slide;
 the palette fades in (no scale); no file dialog in test mode; `Kind::Path` has no folder picker; the
 profile hook button is D's.
+
+### 8.8 Package B status (appearance)
+
+On branch `etherm-set-b` (commits `Etherm settings B: ...`). No file and the all-defaults file give
+captures identical to `etherm-v0.3.0` (sample and two-tab hover); startup unchanged (main → window
+shown 43-45 ms vs 47 ms for v0.3.0, 12 runs each).
+
+**Done.** `[font]` weight, bold_weight, italic, line_height, cell_width, features (FONT|GRID through
+`Style::font_x`); `[cursor]` shape, blink, blink_ms, color, text_color, unfocused; `[appearance]`
+scheme_light, minimum_contrast, bold_is_bright, faint_mix; `[window]` margin, padding_*, border,
+radius, scrollbar, opacity, backdrop, unfocused_dim; `[tabs]` icon, title, close_button, max_width,
+new_tab_label, menu_button, badge_activity, badge_exit. Unit tests: cell metrics (10x23; 1.2 → 10x28;
+cell_width 0.9 → 9; 1.2 → 12), GSUB feature list, WCAG contrast, feature tags. For the drawer:
+`render::monospace_families()` and `render::font_features(family)` (A2: a `Kind::Font` picker and a
+`Kind::Features` checklist can call them; both are cached / cheap and never run at startup).
+
+**Not done.** C1 custom pixel shader, C2 background image, C4 title-bar items, C7 cursor trail, the
+tab folder delay (`session.rs`, not B's), bell / running badges (need hooks in `main.rs`).
+`[titlebar]` stays empty.
+
+**Hooks B added outside its files** (all marked `Paquete B:`):
+
+- `main.rs` (A2): `view::set_look(&cfg)` in `run()` before the window is measured and at the top of
+  `App::apply`; `os::backdrop(hwnd, true)` after `os::caption`; in `apply`, `WINDOW` →
+  `renderer.set_translucent` + `os::backdrop`, `CHROME` → `restart_blink`; `BLINK_MS` replaced by
+  `view::blink_ms()`; `chrome::Tab::of(t, &cfg)` in `render`; `view::scrollbar(auto)` for the bar
+  (marks on the bar keep the automatic rule); `WM_SETTINGCHANGE` reloads when `scheme_light` is set.
+- `emu.rs` (C): field `term_opts` and `Emu::set_cursor_default(style)` (changes `Term`'s default
+  cursor without touching other options).
+- `config/mod.rs` / `presets.rs` (A2, append-only): `Style::font_x` and its `font_differs` line; the
+  `scheme_light` block before the font lines in `resolve`.
+- `ui.rs` (A2): `Icon::Glyph(char)` (a Symbols Nerd Font Mono glyph) for the shell logos.
+- `Cargo.toml`: `Win32_Graphics_DirectComposition`.
 
 ## 9. Sources
 

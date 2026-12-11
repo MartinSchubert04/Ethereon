@@ -114,7 +114,6 @@ const TIMER_HOTKEY: usize = 5;
 const TIMER_SAVE: usize = 6;
 /// Animacion de settings o de la paleta al abrirse.
 const TIMER_ANIM: usize = 7;
-const BLINK_MS: u32 = 530;
 /// Lo maximo que se espera a que ConPTY termine un cuadro suyo antes de dibujar (ver
 /// `request_frame`); sus cuadros tardan hasta ~3.5 ms en llegar enteros aca.
 const PAINT_WAIT: Duration = Duration::from_millis(6);
@@ -367,12 +366,16 @@ impl App {
         let colors = chrome::Colors::new(&pal);
         let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
         for attempt in 0..2 {
-            let tabs: Vec<chrome::Tab> = self.tabs.iter().map(|t| chrome::Tab { label: &t.label, alive: t.exited.is_none() }).collect();
+            // Paquete B: la pestaña con lo que usan sus extras (titulo, logo, puntos).
+            let tabs: Vec<chrome::Tab> = self.tabs.iter().map(|t| chrome::Tab::of(t, &self.cfg)).collect();
             self.chrome.build(&mut self.renderer, &colors, g, &tabs, self.active, maximized, &self.cfg, &mut self.quads);
 
             // Barra de desplazamiento, adentro del panel; antes, las marcas de prompt (marks.rs).
-            let show_bar = offset > 0 || self.tab().scrollbar_until.is_some_and(|t| t > now);
-            self.mark_quads(show_bar, history);
+            // Paquete B: `window.scrollbar` (auto: esto). Las marcas de la barra solo cuando se veria
+            // sola: con "always" y mucha salida, recorrer el historial en cada cuadro costaba 5 ms.
+            let auto_bar = offset > 0 || self.tab().scrollbar_until.is_some_and(|t| t > now);
+            let show_bar = view::scrollbar(auto_bar);
+            self.mark_quads(auto_bar && show_bar, history);
             if show_bar && history > 0 {
                 let top0 = self.grid[1] as f32;
                 let h = (self.rows as u32 * m.cell_h) as f32;
@@ -518,6 +521,8 @@ impl App {
     /// cambie la config (`theme` de athanor con el preset `auto`).
     fn apply(&mut self, old: &Config, style: Style) {
         let (bits, _keys) = config::diff(old, &self.cfg);
+        // Paquete B: la apariencia que leen view.rs, chrome.rs y render.rs.
+        view::set_look(&self.cfg);
         // Los perfiles con opciones propias se resuelven de nuevo si cambio algo de lo que usan.
         let profiles_changed = old.profile_defs != self.cfg.profile_defs;
         if style != self.base || (profiles_changed && !self.profile_styles.is_empty()) || (profiles_changed && self.tabs.iter().any(|t| config::has_overrides(&self.cfg, &t.shell.profile))) {
@@ -553,8 +558,16 @@ impl App {
         if bits.has(Apply::HOTKEY) {
             self.apply_hotkey(old);
         }
-        // WINDOW (paquete B): sin opciones todavia. NEW_TABS y RESTART: valen para lo que se abra
-        // despues (settings lo dice en la fila).
+        // NEW_TABS y RESTART: valen para lo que se abra despues (settings lo dice en la fila).
+        // Paquete B: opacidad y fondo de la ventana (otra cadena de intercambio si hace falta) y el
+        // parpadeo del cursor.
+        if bits.has(Apply::WINDOW) {
+            let _ = self.renderer.set_translucent(self.hwnd);
+            os::backdrop(self.hwnd, false);
+        }
+        if bits.has(Apply::CHROME) {
+            self.restart_blink();
+        }
         if bits.has(Apply::GRID) {
             self.fit_grid();
         }
@@ -660,7 +673,8 @@ impl App {
     fn restart_blink(&mut self) {
         self.tab_mut().v.cursor_on = true;
         unsafe {
-            let _ = SetTimer(Some(self.hwnd), TIMER_BLINK, self.blink_ms().max(1), None);
+            // Paquete B: `cursor.blink_ms` (sin parpadeo, un periodo de 24 dias).
+            let _ = SetTimer(Some(self.hwnd), TIMER_BLINK, view::blink_ms(), None);
         }
     }
 
@@ -1181,11 +1195,6 @@ impl App {
     /// Lineas por muesca de la rueda (paquete C: de la config).
     fn wheel_lines(&self) -> i32 {
         3
-    }
-
-    /// Ritmo del parpadeo del cursor en ms (paquete B: de la config; 0 = no parpadea).
-    fn blink_ms(&self) -> u32 {
-        BLINK_MS
     }
 
     // --- Timers ---
@@ -1870,6 +1879,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             Some(())
         }
         WM_ERASEBKGND => return LRESULT(1),
+        // Paquete B: Windows paso a modo claro u oscuro: `appearance.scheme_light`.
+        WM_SETTINGCHANGE => {
+            with_app(|a| {
+                if !a.cfg.appearance.scheme_light.is_empty() {
+                    let st = a.watch.stamp();
+                    a.reload_config(st);
+                }
+            });
+            None
+        }
         WM_TIMER => with_app(|a| a.on_timer(wp.0)),
         WM_CHAR => with_app(|a| a.on_char(wp.0 as u16, false)),
         WM_SYSCHAR => with_app(|a| a.on_char(wp.0 as u16, true)),
@@ -2126,6 +2145,8 @@ fn run() -> Result<(), String> {
     }
     trace::mark("config-start");
     let loaded = loaded(&mut loading);
+    // Paquete B: la apariencia, antes de medir la ventana y de crear su cadena de intercambio.
+    view::set_look(&loaded.cfg);
     let style = loaded.style.clone();
     trace::mark("config");
     // La shell: la del argumento (un perfil o `-- programa`) o el perfil por defecto.
@@ -2214,6 +2235,8 @@ fn run() -> Result<(), String> {
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         os::caption(hwnd, style.palette.bg, style.palette.fg, style.palette.light);
         os::dark_menus(!style.palette.light);
+        // Paquete B: fondo transparente / Acrylic / Mica (`window.opacity`, `window.backdrop`).
+        os::backdrop(hwnd, true);
     }
     first.v.highlighter = hl.join().ok();
     // El primer cuadro ya con el splash adentro.
@@ -2296,8 +2319,7 @@ fn run() -> Result<(), String> {
             }
             a.on_size()
         });
-        let blink = with_app(|a| a.blink_ms()).unwrap_or(BLINK_MS);
-        let _ = SetTimer(Some(hwnd), TIMER_BLINK, blink.max(1), None);
+        let _ = SetTimer(Some(hwnd), TIMER_BLINK, view::blink_ms(), None);
         let _ = SetTimer(Some(hwnd), TIMER_TICK, 250, None);
         // Solo en las pruebas: abrir settings o la paleta al arrancar (ETHERM_TEST_OPEN=settings,
         // settings:<n>, palette).

@@ -75,6 +75,9 @@ pub enum Icon {
     File,
     Keyboard,
     Settings,
+    /// Paquete B: un icono de Symbols Nerd Font Mono (el logo de la shell en la pestaña), centrado
+    /// en la caja.
+    Glyph(char),
 }
 
 /// Con que fuente va un texto de la interfaz.
@@ -518,7 +521,22 @@ impl Renderer {
                 line((8.0, 10.0), (8.0, 14.0));
                 line((16.0, 17.0), (16.0, 21.0));
             }
+            Icon::Glyph(c) => self.draw_glyph(c),
         }
+    }
+
+    /// Un icono de Symbols Nerd Font Mono que llena la caja de 24 (la Mono los achica al ancho de
+    /// una letra: se pide una fuente mas grande).
+    unsafe fn draw_glyph(&self, c: char) {
+        let coll = self.ui.collection.clone();
+        let Ok(fmt) = self.dwrite.CreateTextFormat(&HSTRING::from("Symbols Nerd Font Mono"), coll.as_ref(), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 36.0, &HSTRING::from("en-us")) else { return };
+        let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let mut b = [0u16; 2];
+        let t = c.encode_utf16(&mut b);
+        let r = D2D_RECT_F { left: -12.0, top: -12.0, right: 36.0, bottom: 36.0 };
+        self.d2d.DrawText(t, &fmt, &r, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
     }
 
     /// Segundo paso: los rectangulos de la interfaz encima de la grilla.
