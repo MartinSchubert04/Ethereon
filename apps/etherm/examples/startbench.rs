@@ -46,6 +46,8 @@ static FOUND: AtomicIsize = AtomicIsize::new(0);
 static SHOW_T: AtomicI64 = AtomicI64::new(0);
 static ARMED: AtomicU32 = AtomicU32::new(0);
 static FORCED_MIN: AtomicU32 = AtomicU32::new(0);
+/// Una ventana de la prueba quedo al frente (no deberia pasar nunca): se minimiza y se corta la serie.
+static STOLE: AtomicU32 = AtomicU32::new(0);
 
 fn qpc() -> i64 {
     let mut t = 0;
@@ -94,6 +96,25 @@ fn claim(hwnd: HWND) {
                 let _ = ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
                 FORCED_MIN.store(1, Ordering::Release);
             }
+        }
+    }
+}
+
+/// Si la ventana del frente es de la prueba (la que se encontro o una nueva de esas clases), se
+/// minimiza sin activarla y se anota: el usuario puede estar trabajando y nada de esto le puede
+/// tapar nada ni sacarle el foco.
+fn guard_foreground(pids: &[u32]) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return;
+        }
+        let ours = fg.0 as isize == FOUND.load(Ordering::Acquire)
+            || pids.contains(&owner_pid(fg))
+            || (matches!(class_of(fg).as_str(), "EthermWindow" | "CASCADIA_HOSTING_WINDOW_CLASS" | "ConsoleWindowClass") && !EXCLUDE.lock().unwrap().contains(&(fg.0 as isize)));
+        if ours {
+            let _ = ShowWindowAsync(fg, SW_SHOWMINNOACTIVE);
+            STOLE.store(1, Ordering::Release);
         }
     }
 }
@@ -288,6 +309,10 @@ struct Args {
     old_shell: bool,
     /// Etherm de repuesto: la ventana ya existe oculta y la shell ya esta abierta.
     reuse: bool,
+    /// Sin lanzar nada: WM_HOTKEY al repuesto oculto (el atajo global).
+    hotkey: bool,
+    /// Donde anota el repuesto la traza del atajo (su ETHERM_HOTKEY_TRACE).
+    hotkey_trace: Option<PathBuf>,
 }
 
 fn parse() -> Args {
@@ -311,6 +336,8 @@ fn parse() -> Args {
         no_throttle: false,
         old_shell: false,
         reuse: false,
+        hotkey: false,
+        hotkey_trace: None,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -357,6 +384,12 @@ fn parse() -> Args {
                 a.old_shell = true;
                 step = 1;
             }
+            "--hotkey" => {
+                a.hotkey = true;
+                a.reuse = true;
+                a.old_shell = true;
+                a.hotkey_trace = Some(PathBuf::from(v(i)));
+            }
             "--reuse" => {
                 a.reuse = true;
                 a.old_shell = true;
@@ -376,7 +409,7 @@ fn parse() -> Args {
     if a.key && !a.watch.iter().any(|w| w.0 == "echo") {
         a.watch.push(("echo".into(), "\u{276F} x".into()));
     }
-    assert!(!a.class.is_empty() && !a.cmd.is_empty(), "uso: startbench --class CLASE [--runs N] [--key] -- comando");
+    assert!(!a.class.is_empty() && (a.hotkey || !a.cmd.is_empty()), "uso: startbench --class CLASE [--runs N] [--key] -- comando");
     a
 }
 
@@ -459,27 +492,66 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
         std::env::set_var(k, v);
     }
 
-    let mut cmd: Vec<u16> = a.cmd.encode_utf16().chain(std::iter::once(0)).collect();
-    let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, dwFlags: STARTF_USESHOWWINDOW, wShowWindow: a.show, ..Default::default() };
-    let mut pi = PROCESS_INFORMATION::default();
-    ARMED.store(1, Ordering::Release);
-    let t0 = qpc();
-    if let Err(e) = unsafe { CreateProcessW(None, Some(PWSTR(cmd.as_mut_ptr())), None, None, false, CREATE_NEW_CONSOLE, None, None, &si, &mut pi) } {
-        r.note = format!("CreateProcess: {e}");
-        return r;
-    }
-    let launched = pi.dwProcessId;
-    unsafe {
-        let _ = CloseHandle(pi.hThread);
-        let _ = CloseHandle(pi.hProcess);
-    }
+    // --hotkey: no se lanza nada. El repuesto (ventana EthermWindow oculta) y su shell ya existen:
+    // el banco se pega a esa consola antes de t0 y t0 = justo antes de mandarle WM_HOTKEY, el
+    // mensaje que Windows le deja en la cola cuando se aprieta el atajo (ver docs/etherm-perf.md
+    // por el costo de esa parte, que aca no esta).
+    let mut pre_attached = None;
+    let trace = match (a.hotkey, a.hotkey_trace.as_ref()) {
+        (true, Some(t)) => {
+            let _ = std::fs::remove_file(t);
+            t.clone()
+        }
+        _ => trace,
+    };
+    let (t0, launched) = if a.hotkey {
+        let spare = all_windows().into_iter().map(|h| HWND(h as *mut _)).find(|&h| class_of(h) == "EthermWindow" && !unsafe { IsWindowVisible(h) }.as_bool());
+        let Some(spare) = spare else {
+            r.note = "no-spare".into();
+            return r;
+        };
+        let pid = owner_pid(spare);
+        let Some(sh) = processes().into_iter().find(|p| p.exe.eq_ignore_ascii_case(&a.shell) && p.parent == pid).map(|p| p.pid) else {
+            r.note = "no-shell".into();
+            return r;
+        };
+        unsafe {
+            let _ = FreeConsole();
+            if AttachConsole(sh).is_err() {
+                r.note = "no-attach".into();
+                return r;
+            }
+        }
+        pre_attached = Some(sh);
+        ARMED.store(1, Ordering::Release);
+        let t0 = qpc();
+        unsafe {
+            let _ = PostMessageW(Some(spare), WM_HOTKEY, WPARAM(1), LPARAM(0));
+        }
+        (t0, pid)
+    } else {
+        let mut cmd: Vec<u16> = a.cmd.encode_utf16().chain(std::iter::once(0)).collect();
+        let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, dwFlags: STARTF_USESHOWWINDOW, wShowWindow: a.show, ..Default::default() };
+        let mut pi = PROCESS_INFORMATION::default();
+        ARMED.store(1, Ordering::Release);
+        let t0 = qpc();
+        if let Err(e) = unsafe { CreateProcessW(None, Some(PWSTR(cmd.as_mut_ptr())), None, None, false, CREATE_NEW_CONSOLE, None, None, &si, &mut pi) } {
+            r.note = format!("CreateProcess: {e}");
+            return r;
+        }
+        unsafe {
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+        }
+        (t0, pi.dwProcessId)
+    };
     let ms = |t: i64| (t - t0) as f64 * 1000.0 / f as f64;
     let deadline = t0 + a.timeout_ms as i64 * f / 1000;
 
     // 1. La shell: hija del proceso lanzado o del dueño de la ventana.
-    let mut shell = None;
+    let mut shell = pre_attached;
     let mut last_poll = 0i64;
-    while qpc() < deadline {
+    while shell.is_none() && qpc() < deadline {
         if FOUND.load(Ordering::Acquire) == 0 && qpc() - last_poll > f / 200 {
             last_poll = qpc();
             if let Some(h) = all_windows().into_iter().map(|h| HWND(h as *mut _)).find(|h| candidate(*h)) {
@@ -498,20 +570,23 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
             }
             break;
         }
+        guard_foreground(&[launched, owner]);
         std::thread::sleep(Duration::from_millis(1));
     }
 
     // 2. Pegarse a su consola, escribir la tecla y mirar el buffer.
     let mut seen: HashMap<String, f64> = HashMap::new();
     if let Some(pid) = shell {
-        unsafe {
-            let _ = FreeConsole();
-        }
-        while qpc() < deadline {
-            if unsafe { AttachConsole(pid) }.is_ok() {
-                break;
+        if pre_attached.is_none() {
+            unsafe {
+                let _ = FreeConsole();
             }
-            std::thread::sleep(Duration::from_millis(1));
+            while qpc() < deadline {
+                if unsafe { AttachConsole(pid) }.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         r.attached = Some(ms(qpc()));
         if a.key && type_key() {
@@ -541,6 +616,8 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
             if done_at.is_some_and(|d| qpc() - d > a.linger_ms as i64 * f / 1000) {
                 break;
             }
+            let owner = FOUND.load(Ordering::Acquire);
+            guard_foreground(&[launched, pid, if owner != 0 { owner_pid(HWND(owner as *mut _)) } else { 0 }]);
             std::thread::sleep(Duration::from_micros(a.poll_us));
         }
         if let Some(h) = out {
@@ -559,6 +636,9 @@ fn run_once(a: &Args, f: i64, idx: usize) -> Run {
     let show = SHOW_T.load(Ordering::Acquire);
     if show != 0 {
         r.show = Some(ms(show));
+    }
+    if STOLE.load(Ordering::Acquire) != 0 {
+        r.note.push_str("TOOK-FOREGROUND ");
     }
     if FORCED_MIN.load(Ordering::Acquire) != 0 {
         r.note.push_str("forced-min ");
@@ -630,6 +710,10 @@ fn main() {
             let _ = writeln!(o, "{line}");
         }
         runs.push(r);
+        if STOLE.load(Ordering::Acquire) != 0 {
+            eprintln!("una ventana de la prueba paso al frente: se corta la serie");
+            std::process::exit(3);
+        }
         std::thread::sleep(Duration::from_millis(a.gap_ms));
     }
     println!("{:<28} {:>8} {:>8}", a.name, "median", "p90");

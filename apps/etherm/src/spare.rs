@@ -50,13 +50,16 @@ impl Request {
     }
 }
 
-fn pipe_name() -> Vec<u16> {
+/// Por sesion de Windows y usuario. El de prueba (ETHERM_TEST=1) es otro: un `etherm` de verdad
+/// nunca muestra un repuesto de prueba ni al reves.
+fn pipe_name(test: bool) -> Vec<u16> {
     let mut session = 0u32;
     unsafe {
         let _ = windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut session);
     }
     let user = std::env::var("USERNAME").unwrap_or_default();
-    format!(r"\\.\pipe\etherm-spare-{session}-{user}").encode_utf16().chain(std::iter::once(0)).collect()
+    let kind = if test { "-test" } else { "" };
+    format!(r"\\.\pipe\etherm-spare{kind}-{session}-{user}").encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn write_all(h: HANDLE, bytes: &[u8]) -> bool {
@@ -78,14 +81,15 @@ fn read_exact(h: HANDLE, buf: &mut [u8]) -> bool {
 
 /// Del lado del que arranca: si hay un repuesto, se lo pide. `true` = ya se mostro una ventana.
 pub fn hand_off(req: &Request) -> bool {
-    let name = pipe_name();
+    let name = pipe_name(req.test);
     unsafe {
         let Ok(h) = CreateFileW(PCWSTR(name.as_ptr()), (GENERIC_READ | GENERIC_WRITE).0, FILE_SHARE_NONE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) else {
             return false;
         };
         // El repuesto no tiene permiso para pasar al frente: se lo da este, que lo abrio el usuario.
+        // En modo prueba no: nada de la prueba pasa al frente.
         let mut pid = 0;
-        if GetNamedPipeServerProcessId(h, &mut pid).is_ok() {
+        if !req.test && GetNamedPipeServerProcessId(h, &mut pid).is_ok() {
             let _ = AllowSetForegroundWindow(pid);
         }
         let body: Vec<u8> = req.encode().iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -102,8 +106,8 @@ static PENDING: Mutex<Option<Request>> = Mutex::new(None);
 
 /// Del lado del repuesto: abre el pipe (si ya hay otro repuesto, `false`) y espera en otro hilo.
 /// Cuando llega un pedido le avisa a la ventana con `msg` (ver `set_window`).
-pub fn serve(msg: u32) -> bool {
-    let name = pipe_name();
+pub fn serve(msg: u32, test: bool) -> bool {
+    let name = pipe_name(test);
     let h = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
@@ -168,10 +172,10 @@ pub fn take() -> Option<Request> {
     PENDING.lock().unwrap().take()
 }
 
-/// Lanza el repuesto siguiente (sin la traza de este).
+/// Lanza el repuesto siguiente (sin la traza de este). Hereda el entorno, ETHERM_TEST incluido.
 pub fn spawn_next() {
     let Ok(exe) = std::env::current_exe() else { return };
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--resident").env_remove("ETHERM_STARTUP_TRACE");
+    cmd.arg("--resident=next").env_remove("ETHERM_STARTUP_TRACE");
     let _ = cmd.spawn();
 }
