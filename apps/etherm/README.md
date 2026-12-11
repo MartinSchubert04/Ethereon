@@ -65,13 +65,19 @@ prompt, and the next hidden Etherm starts building in the background. After a pr
 that was shown keeps the hotkey until the new hidden one is ready and takes it over; a press in
 between opens a normal `etherm`. So every press opens a new window, like `wt -w new`.
 
-To change it, write the combination on the first line of `%USERPROFILE%\.config\etherm\hotkey`
-(lines starting with `#` are ignored), or set `ETHERM_HOTKEY`, then restart the resident one
-(`etherm --resident=off`, `etherm --resident`). Examples: `Ctrl+Alt+T`, ``Win+` ``, `Ctrl+Shift+F12`,
+To change it, use Settings → Startup & hotkey (press Enter on "Global hotkey" and type the
+combination; `[hotkey] combo` in `etherm.toml`), or set `ETHERM_HOTKEY`. The resident Etherm
+re-registers it right away. The old `~/.config/etherm/hotkey` file is still read when `combo` is not
+set. Examples: `Ctrl+Alt+T`, ``Win+` ``, `Ctrl+Shift+F12`,
 `F13`. `off` turns it off. Modifiers: Ctrl, Alt, Shift, Win. Keys: letters, digits, F1–F24, `` ` ``,
 Space, Enter, Tab, Esc and the other named keys in `src/hotkey.rs`. A key without a modifier is only
 accepted for F keys. If another program already holds the combination, the resident Etherm keeps
-retrying and shows one message saying which file to change.
+retrying and shows one message pointing to Settings.
+
+**Dropdown** (`[hotkey] mode = "toggle"`, "Hotkey opens: Dropdown"): the hotkey shows the resident
+window at the top of the monitor under the mouse, as wide as the work area and `toggle_height` of its
+height (0.45 by default), and hides it again; it also hides when it loses focus. "Start with Windows"
+(`autostart`) writes the same HKCU Run value as `--autostart=on`.
 
 The shell gets `TERM_PROGRAM=Etherm` and `COLORTERM=truecolor`. The PowerShell profile and athanor's
 splash check for `Etherm` to pick the athanor theme and show the engraving with Sixel.
@@ -84,7 +90,8 @@ splash check for `Etherm` to pick the athanor theme and show the engraving with 
 | Ctrl Shift C | Copy |
 | Ctrl V, Ctrl Shift V, right click | Paste (right click copies if there is a selection, like Windows Terminal) |
 | Shift Enter | Alt Enter to the shell: PSReadLine adds a line without running (same as the user's Windows Terminal) |
-| Ctrl Shift F | Search. Enter: older match, Shift Enter: newer, Esc: close |
+| Ctrl Shift F | Search. Enter: older match, Shift Enter: newer, Alt R: regex on/off, Alt C: case (smart, sensitive, insensitive), Esc: close |
+| Ctrl Shift Space | Hints: labels on URLs, paths, IPs, MACs, interfaces, UUIDs, hashes and numbers on screen. Type a label to copy it (Shift: paste it into the shell, Alt: open it), Esc closes |
 | Ctrl Shift T, "+ New tab" | New tab with the same shell, in the current tab's folder (OSC 7 / OSC 9;9) |
 | Ctrl Shift W, middle click on a tab, its × | Close the tab (the last one closes the window) |
 | Ctrl Tab / Ctrl Shift Tab | Next / previous tab |
@@ -96,15 +103,63 @@ splash check for `Etherm` to pick the athanor theme and show the engraving with 
 | Shift PgUp / PgDn, Ctrl Shift Up / Down / Home / End | Scroll the history |
 | Ctrl Up / Ctrl Down | Previous / next prompt (shell-integration marks; without marks, or in vim / htop, the keys go to the shell) |
 | Click on a prompt's mark (left margin) | Select that command's output |
-| Ctrl Shift H | Output highlighting on or off |
+| Ctrl Shift H | Output highlighting on or off (on, even with `[highlight] enabled = false`) |
 | Ctrl Shift F12 | Performance panel (fps, ms per frame, MB/s in, glyphs, grid, cell size) |
 | Ctrl click | Open the link under the mouse (it is underlined on hover) |
 | Double / triple click | Select a word / a line; Shift click extends |
+| Ctrl , | Settings (also in the ≡ menu) |
+| Ctrl Shift P | Command palette |
+| F2 (held), or holding Compare | With Settings open: show the tab as it was when Settings opened |
+
+Every action can be rebound, unbound or given more shortcuts in Settings → Keys (or `[keys]` in
+`etherm.toml`: `"ctrl+shift+t" = "new_tab"`, `"ctrl+w" = "none"`, `"shift+enter" = { send =
+"\u001b\r" }`). Conflicts and unknown names are listed on that page. The ≡ menu shows each item's
+current shortcut and one "New tab" entry per profile.
+
+## Settings
+
+Ctrl+, opens Settings as a drawer on the right of the window, over the live tab, so each change shows
+in the tab while you make it. Everything is saved to `etherm.toml` half a second after the last change
+(only the keys that differ from the default, keeping comments and anything else in the file);
+there is no Save button.
+
+- **Keyboard**: Up / Down move between rows, Left / Right change a choice, a number or a toggle,
+  Enter opens a list or edits a field, Delete or Backspace resets a row, Ctrl+Up / Ctrl+Down change
+  section, Tab cycles search → rows → sections → footer, Ctrl+F searches (words match labels, keys, help and choices; `fs` matches "Font
+  size"), Ctrl+Z / Ctrl+Y undo and redo, Esc closes a popup, then the search, then the drawer.
+- **Lists** (schemes, fonts): arrows preview in the tab, Enter keeps, Esc goes back. Type to filter
+  when the list is long. Colors open a picker with the scheme's colors, a hex field and H/S/L sliders.
+- **Changed rows** have an accent bar and a reset button; each section shows "N changed" and "Reset
+  section"; the footer has Undo, Redo, "Revert all" (back to how it was when Settings opened), and
+  opens `etherm.toml` or its folder.
+- **This tab / Sample**: Sample replaces the grid with sample output (ls, git diff, logs, the 256
+  colors, text styles, box drawing, icons) to judge a scheme or a font.
+- **Compare**: hold F2 or the Compare button to see the tab as it was before.
+- **Import a color scheme**: the button after "Color scheme", or drop the file on the window: Windows
+  Terminal JSON, iTerm2 `.itermcolors`, base16 YAML, Ghostty and Alacritty. It lands in
+  `~/.config/etherm/schemes/` and becomes the scheme. "Import from Windows Terminal" (Profiles) reads
+  its `settings.json` (without changing it) and adds its profiles and schemes.
+- **Profiles**: the built-in shells (PowerShell, Windows PowerShell, Git Bash, WSL, cmd) plus your
+  own (`[profile.<id>]`: name, command line, start folder, hidden). A profile can override settings
+  for its tabs: `[profile.lab.appearance] scheme = "..."`. Per tab: color scheme, font and size,
+  `[appearance]` (contrast, bold, faint), `[cursor]` and highlighting (`[profile.lab.highlight]
+  profile = "network"`, its groups, tones and rules). Per window, whatever tab is showing: `[window]`
+  (margin, padding, border, opacity, backdrop, scrollbar, unfocused dim), tabs, keys and the rest.
+  The default profile opens with `etherm` and "+ New tab"; `etherm <id>` opens another.
+- **Font features**: a checklist of the single-glyph OpenType features the font has (slashed zero,
+  stylistic sets, character variants); "Edit as text" for `-calt` or one it doesn't list.
+
+**Command palette** (Ctrl+Shift+P): type to find any action (with its shortcut), "New tab: <profile>",
+"Color scheme: <name>" and "Font: <name>" (previewed while selected, Enter keeps, Esc goes back), the
+values of any choice or toggle, and "Settings: <row>" to jump to a row.
 
 ## Style
 
-Read from `~/.config/athanor` (`theme`, `palette`, `palettes.json`), the files `theme` writes. Etherm
-checks those files every 250 ms and reloads like Windows Terminal does.
+Read from `~/.config/athanor` (`theme`, `palette`, `palettes.json`), the files `theme` writes, unless
+`~/.config/etherm/etherm.toml` says otherwise (`etherm --print-config --defaults <file>` writes the
+commented reference; `ETHERM_CONFIG_DIR` points elsewhere, which tests use). Etherm checks those files
+every 250 ms and reloads like Windows Terminal does; a mistake in `etherm.toml` keeps the previous
+settings and shows `etherm.toml:line:col: ...` at the bottom of the grid.
 
 - **athanor theme (default)**: the terminal looks like Ethereon's with its Neovim theme
   (`[data-theme="neovim"]` in `apps/desktop/src/styles/themes.css`, xterm.js options in
@@ -141,6 +196,50 @@ What makes it look like xterm.js in Chromium rather than like a native terminal:
 `ETHERM_DPI=120` (only with `ETHERM_TEST=1`) forces the scale, to compare captures with ones taken on
 another monitor.
 
+### Appearance settings
+
+Every default reproduces the look above pixel for pixel (no file and an all-defaults file give the same
+captures as etherm-v0.3.0); every extra is off until set. All apply live.
+
+- `[font]`: `weight` (100-900) and `bold_weight`; `italic` = `font` (the family's italic, synthetic if
+  it has none), `synthetic` or `none` (upright); `line_height` and `cell_width` (multipliers of the
+  measured cell: the glyph stays centered and the underline follows the baseline); `features`
+  (OpenType tags such as `zero`, `ss02`, `cv05`, `-calt`). Ligatures are not supported: the atlas
+  draws one cell at a time. The embedded JetBrains Mono is the web subset and has no optional
+  features; installed fonts (Cascadia, Consolas, a full JetBrains Mono under another name) do.
+  `render::monospace_families()` and `render::font_features(family)` list what the settings UI can
+  offer (installed monospace families via `IsMonospacedFont`; single-substitution features from the
+  font's GSUB table).
+- `[cursor]`: `shape` (`block`, `bar`, `underline`, `hollow`; what DECSCUSR 0 goes back to, so vim
+  and PSReadLine can still change it), `blink` and `blink_ms`, `color` and `text_color` (scheme
+  references like `cursor`, `bg`, `ansi.4`, or `#rrggbb`), `unfocused` (`hollow`, `same`, `hidden`).
+- `[appearance]`: `scheme_light` (a scheme used while Windows' apps are in light mode, followed
+  live through `WM_SETTINGCHANGE`), `minimum_contrast` (WCAG ratio, 1 = off; like Windows Terminal's
+  `adjustIndistinguishableColors` and iTerm2's minimum contrast: text colors move toward white or
+  black just enough), `bold_is_bright`, `faint_mix` (how far faint text goes toward the background).
+- `[window]`: `margin` and `padding_top/right/bottom/left` (CSS px of the panel), `border`, `radius`,
+  `scrollbar` (`auto`, `always`, `never`), `opacity` (the background only; text, images and
+  colored cells stay opaque), `backdrop` (`acrylic`, `mica`, `mica-alt` behind a see-through
+  background, as Windows Terminal's `useAcrylic` / Mica), `unfocused_dim` (the grid fades toward
+  the background without focus).
+- `[tabs]`: `icon` (`terminal`, `shell`: the shell's logo from Symbols Nerd Font Mono, `none`),
+  `title` (`folder`, `osc`: what the shell sets with OSC 0/2, `shell`), `close_button` (`auto`,
+  `hover`, `active`, `never`), `max_width`, `new_tab_label`, `menu_button` (its actions keep their
+  shortcuts), `badge_activity` (a dot on background tabs that printed something since they were
+  last seen) and `badge_exit` (a red dot when the last command failed, from the OSC 133 marks).
+
+How see-through works: below `opacity` 1 the renderer switches to a DirectComposition swap chain
+with premultiplied alpha (the opaque one stays as it was, so the default costs nothing), the shader
+lowers the alpha only where the cell's background is the terminal's own, and the title bar becomes
+a dark tint over it. `DWMWA_SYSTEMBACKDROP_TYPE` sets the material; Windows paints it solid while
+the window is inactive.
+
+Frame cost (HUD, 185x44 under continuous output, unfocused, release): defaults 0.60 ms; contrast
+0.71; dim 0.67; opacity 0.79; acrylic 0.72; tab extras 0.59; everything at once 0.65. The
+prompt marks show on the bar whenever the bar shows (also with `scrollbar = "always"`): the mark
+list is kept up to date incrementally (`Emu::marks`, see "Output"), so it no longer costs 5 ms a frame
+under output.
+
 ## Shell integration and underlines
 
 The shell marks its prompts with OSC 133 (`A` prompt start, `B` prompt end, `C` command start,
@@ -150,7 +249,7 @@ Windows Terminal reads them too and Ethereon ignores them, so nothing changes th
 
 - a thin line in the left margin at each prompt: gray while there is no result (the current prompt,
   a running command, an empty line), green when the command ended with 0, red otherwise. The colors
-  are the palette's (`dim`, ANSI green, ANSI red; `Palette::mark` in `config.rs`);
+  are the palette's (`dim`, ANSI green, ANSI red; `Palette::mark` in `config/mod.rs`);
 - the same marks on the scrollbar while it is visible;
 - Ctrl Up / Ctrl Down to jump between prompts, and a click on a mark to select its command's output.
 
@@ -159,6 +258,133 @@ the prompt writes, so it scrolls, reflows and clears (`Clear-Host`) with the tex
 
 Underlines: SGR 4 and 4:1 to 4:5 (single, double, curly, dotted, dashed), in their own color with
 SGR 58 (`58;5;n`, `58;2;r;g;b`, also with colons) and back to the text color with SGR 59.
+
+## Output: highlighting, hints, links, paste, bell
+
+Everything here is in `etherm.toml` (`etherm --print-config` lists every key with its help). With no
+file, Etherm behaves as before; the extras below start off.
+
+- **Highlighting** (`[highlight]`): the rules are Ethereon's (`highlight.ts`), by shell: `profile =
+  "auto"` picks Windows or Linux rules from the shell; `"network"` uses only the switch/router rules
+  (IOS/Junos/MikroTik prompts, `%LINK-3-UPDOWN` by severity, up/down/err-disabled, non-zero error
+  counters, interface names, `shutdown`, config keywords). `[highlight.groups]` turns each group on or
+  off (`network = true` adds the network rules to any profile, for `ssh` from PowerShell);
+  `[highlight.tones]` maps the six tones and `dim` to colors. Only text that arrived without its own
+  color is painted. Your rules go first:
+
+  ```toml
+  [[highlight.rule]]
+  regex = 'prod-\w+'      # smart case: lowercase matches any case
+  fg = "bg"
+  bg = "red"
+  bold = true
+
+  [[highlight.rule]]
+  regex = 'vlan (\d+)'
+  group = 1               # paint only the capture
+  fg = "#e5c07b"
+  underline = "curl"      # none, single, double, curl, dotted, dashed
+  shells = ["bash"]       # only in these shells (empty: all)
+  ```
+- **Hints** (`[hints]`, Ctrl Shift Space): what each label does (`action = "copy"`, `"paste"`,
+  `"open"`), the label letters, which kinds are offered, and your own patterns
+  (`[[hints.pattern]] regex = 'pod/([a-z0-9-]+)'`, `group = 1`). The nearest to the cursor get the
+  shortest labels.
+- **Links** (`[links]`): URLs and OSC 8 links open with Ctrl click. `[[links.rule]]` turns text into a
+  link (`regex = 'INC\d{7}'`, `url = "https://desk.example.com/ticket/$0"`; `$1`, `${name}`; the result
+  must be http or https). `paths = true` makes Windows paths links too, with `:line:col`; `editor =
+  'code -g "{path}:{line}:{col}"'` opens them in an editor (run directly, without a shell). Output never
+  runs anything: a program or script (`.exe`, `.ps1`, `.bat`, `.lnk`...) is shown in Explorer instead of
+  opened.
+- **Selection** (`[selection]`): `copy_on_select` (PuTTY style), `smart` double click (takes the whole
+  URL, IP with mask or port, MAC, path, UUID or interface), `word_delimiters`, and what right click does.
+- **Paste** (`[paste]`): ask before pasting several lines (`warn_multiline = "auto"`: only when the
+  shell would run each line, i.e. without bracketed paste), more than `warn_bytes`, risky commands
+  (`warn_dangerous`: sudo, su, rm -rf, dd, mkfs, shutdown, reboot, `reload`, `write erase`, `erase
+  startup-config`, `delete flash:`, Remove-Item -Recurse, Stop-Computer, kubectl delete...) or your
+  `warn_regex`. The question is a bar at the top: Enter pastes, Esc cancels. `trim_final_newline`,
+  `strip_controls`, and `bracketed = false` for shells that mishandle it.
+- **Bell** (`[bell]`): flash and taskbar blink as before, plus `sound` and `background_tabs`.
+- **Commands** (`[commands]`, needs OSC 133 `C` and `D`, which oh-my-posh sends): `show_time = "last"`
+  or `"all"` writes how long each command took at the right of its prompt line ("2.3 s", in red "exit 1
+  · 405 ms" when it failed), from `min_time_s`; `notify_after_s` blinks the taskbar (and beeps with
+  `notify_sound`) when a long command ends while you are in another window or tab.
+- **Triggers** (`[[triggers.rule]]`): a regex on each new output line (not in vim/htop) does `action =
+  ["taskbar", "sound", "flash", "bell"]`, at most once every 2 seconds per trigger. They never run
+  commands or type anything. For example `regex = '%LINK-3-UPDOWN|BGP.*Down'`.
+- **Search** (`[search]`): `regex`, `case` and `highlight_all` set how the bar starts.
+- `[terminal]`: `scrollback` lines, `wheel_lines` per wheel notch, `osc52 = "off"` to stop programs from
+  writing the clipboard.
+
+## Shell settings (PSReadLine and prompt)
+
+`[psreadline]`, `[psreadline.colors]`, `[psreadline.recipes]`, `[prompt]`, `[prompt.show]` and
+`[prompt.colors]` in `etherm.toml` (the PSReadLine and Prompt sections of the settings) configure
+PowerShell from Etherm. Every option starts at `auto`, which means "whatever your profile does": the
+colors your profile sets from the athanor palette, its Ctrl+F switch between inline and list
+predictions, its oh-my-posh theme. Only what you change is applied, on top of the profile.
+
+- **PSReadLine**: prediction source and view (inline gray text or the list under the line), the key
+  that switches between them (auto: the profile's Ctrl+F; setting another one moves the profile's
+  switch there; F2 always works), edit mode (Windows, Emacs, Vi; the profile's own key handlers, oh-my-posh's
+  and Etherm's survive the switch), Vi mode indicator (Etherm's: block cursor in command mode, bar
+  when inserting), bell, completion tooltips and threshold, word delimiters, history (size,
+  duplicates, cursor at the end, case, when it's saved, a regex of lines never saved), one color per
+  token (19, as a `ColorRef`: `fg`, `ansi:7`, `#rrggbb`...), and recipes from PSReadLine's
+  `SamplePSReadLineProfile.ps1` (prefix history search on Up/Down, MenuComplete on Tab, Ctrl+Right
+  accepts a word, smart pairs, Alt+W, Alt+(, Alt+', Alt+%).
+- **Prompt**: `engine = "custom"` switches to Etherm's copy of the athanor theme
+  (`~/.config/etherm/shell/prompt.omp.json`, made once from `~/.posh/themes/athanor.omp.json`, which is
+  never touched); Etherm writes `etherm.omp.json` from it with the segments shown or hidden
+  (`[prompt.show]`: user, path, git, python, node, status, duration, time, admin, os, shell, dotnet, go,
+  rust, docker, kubectl, aws, az, battery, sysinfo), the right side on or off, a newline before the
+  input, the symbol, the path style, the time format, git fetch status, the window title, the
+  transient prompt and nine colors. The Prompt page then lists the copy's segments per side
+  (`shell::prompt::PromptDoc`, which keeps fields it doesn't know): open one to show or hide it and
+  set its template, text and background colors (`p:name` from the theme's palette, Left / Right step
+  through it, or `#rrggbb`), style and side; Alt+Up / Alt+Down reorder, Delete removes, "Add a
+  segment" picks from the catalog. These edits write `prompt.omp.json` at once (Ctrl+Z and "Revert
+  all" don't cover them).
+- **Sample** on these pages shows the shell sample with the prompt oh-my-posh renders from the current
+  settings (150 ms after the last change, on a thread), sized to the columns beside the drawer.
+- **`theme`** (athanor's command in the profile) puts its own colors and prompt back; `etherm.ps1`
+  wraps the profile's `Complete-ShellTheme` once per session so Etherm's choices are applied again
+  right after, and the new theme's colors become what `auto` returns to.
+
+How it reaches the shell:
+
+- Etherm writes `~/.config/etherm/shell/etherm.ps1` (only when something isn't `auto`; at startup, with
+  everything `auto`, it deletes it). It's one `& { }` block: the chosen values on top and
+  `shell/runtime.ps1` (plus `shell/omp.ps1` when there is a custom prompt) below, which remembers each
+  value it replaces and puts it back when the option returns to `auto`. Texts go as single-quoted
+  literals (typographic quotes doubled too), colors are built from numbers and key handlers come only
+  from the recipe catalog, so nothing from the config runs as code.
+- Your PowerShell profile loads it through a marked block (`shell/hook.ps1`) that "Connect to my
+  profile" (first row of the Prompt and PSReadLine pages, with the block's state) appends after
+  showing the change in a dialog; the profile before it is saved next to it as
+  `Microsoft.PowerShell_profile.ps1.bak-etherm-YYYYMMDD-HHMMSS`. "Disconnect" removes the block.
+  `etherm --connect-profile` / `--disconnect-profile` do the same from a console (`--yes` skips the
+  dialog). The block does nothing outside Etherm (`TERM_PROGRAM=Etherm`); inside, it checks whether
+  `etherm.ps1` exists and registers Ctrl+Alt+Shift+F11. With `ETHERM_TEST=1`, `ETHERM_PROFILE` points
+  the buttons at another file.
+- When a shell option changes, Etherm sends Ctrl+Alt+Shift+F11 to every PowerShell tab waiting at its
+  prompt (OSC 133 `B` seen, nothing typed since, not in the alternate screen); PSReadLine reloads
+  `etherm.ps1` and redraws the prompt. A tab running a command gets it as soon as its next prompt
+  appears.
+- `etherm --shell-sample <file> [--cols=N]` writes the settings' preview: a few lines with past and
+  current prompts (oh-my-posh `print`, 2 s limit, Etherm's palette fallback), both prediction views,
+  a continuation line, a history search, a selection and an error, in the colors that would apply.
+
+At startup the block alone costs ~2 ms (a file check and one key handler). Applying PSReadLine
+options in a fresh pwsh costs ~70 ms of cold PowerShell, so without a custom prompt `etherm.ps1`
+only registers a one-shot timer event (~10 ms) and applies the rest once PSReadLine is waiting for
+keys, right after the first prompt is on screen (keys typed meanwhile are processed afterwards, with
+the new bindings). A custom prompt has to be in place before the first prompt, so that case runs
+inline (a second `oh-my-posh init`, from a cached line like the profile's). `bench/shell-settings.ps1`
+measures the four cases against a copy of the profile. Prompt on screen, release, medians of 12 on
+the desktop while it was busy (~65 % CPU from other programs): profile copy 922 ms, with the block
+931 ms, plus PSReadLine options and recipes 969 ms, plus a custom prompt 1039 ms.
+
 ## Window and tabs
 
 No Windows frame: Etherm draws Ethereon's title bar (`Titlebar.svelte`, with the sizes of the theme in
@@ -185,26 +411,38 @@ caption (drag, double click maximizes), the edges for resizing and the maximize 
 frame Windows pushes off screen.
 
 `ETHERM_TEST=1` (automatic tests): the window opens without activating and at the bottom of the z-order;
-mouse leave tracking is off there, so hover can be tested with posted `WM_MOUSEMOVE` messages.
+mouse leave tracking is off there, so hover can be tested with posted `WM_MOUSEMOVE` messages. Ctrl
+shortcuts can't be posted (Etherm reads `GetKeyState`), so test mode also takes `WM_APP+20`: wparam 1
+opens Settings (lparam = section index + 1), 2 the palette, 3 a key (lparam = vk | mods << 16; 1
+Shift, 2 Ctrl, 4 Alt), 4 closes both, 5 toggles Sample, 6 compares (lparam 1 / 0).
+`ETHERM_TEST_OPEN=settings`, `settings:<n>` or `palette` opens one at startup. In test mode the file
+dialogs and autostart are skipped.
 
 ## How it works
 
 | File | What it does |
 |---|---|
-| `main.rs` | Window (frameless, hit-testing), message loop, tabs, keyboard, mouse, selection, search, zoom, timers |
+| `main.rs` | Window (frameless, hit-testing), message loop, tabs, mouse, zoom, timers, applying a reloaded config (`App::apply`) |
+| `keys.rs` | Shortcuts: `Action`, the default keymap and running an action |
+| `search.rs`, `select.rs`, `paste.rs`, `bell.rs` | Search bar (literal or regex), mouse selection and copy, paste and its warnings, the bell and output events (triggers, long commands) |
+| `links.rs` | Links under the mouse: OSC 8, URLs, link rules and paths; opening them safely |
+| `hints.rs` | Hints mode (patterns, labels) and the modal layer: hints and a paste waiting for Enter |
 | `chrome.rs` | Title bar, tabs and the terminal panel: layout, colors, drawing (as quads) and what is under the mouse |
 | `session.rs` | One tab: its shell, emulation, view state and folder name |
 | `pty.rs` | Shell resolution, ConPTY, reader / writer / exit threads |
-| `emu.rs` | `alacritty_terminal` plus what it does not do: Sixel (as private-use cells in the grid), OSC 7 / 9;9, OSC 133 marks, DA1 |
+| `emu.rs` | `alacritty_terminal` plus what it does not do: Sixel (as private-use cells in the grid), OSC 7 / 9;9, OSC 133 marks and command timings, triggers, DA1 |
 | `marks.rs` | Prompt marks in the window: margin lines, scrollbar marks, jump to prompt, select a command's output |
 | `tabdrag.rs` | Dragging tabs to reorder them |
 | `sixel.rs` | Sixel decoder |
-| `view.rs` | Grid -> GPU cells: colors, glyphs, selection, cursor, highlighting, search matches, panels |
+| `view.rs` | Grid -> GPU cells: colors, glyphs, selection, cursor |
+| `overlay.rs` | What goes on top of the cells: highlighting, search matches, link underline, hint labels, command timings, search / hints / paste bars, HUD, config notice |
 | `glyphs.rs` | Box drawing, block elements and shades drawn by hand, with xterm's definitions |
-| `render.rs` | Direct3D 11 + DirectWrite: embedded fonts, glyph atlas, one pixel shader for the whole window, and a second pass of rounded rectangles plus an atlas of the bar's texts and icons |
-| `highlight.rs` | Output highlighting rules (same as Ethereon's `highlight.ts`) |
+| `render.rs` | Direct3D 11 + DirectWrite: embedded fonts, glyph atlas, one pixel shader for the whole window |
+| `ui.rs` | The second pass: rounded rectangles plus an atlas of the bar's texts and icons |
+| `highlight.rs` | Output highlighting: Ethereon's rules (`highlight.ts`) by group and profile, plus the user's |
 | `input.rs` | Keys and mouse -> VT sequences |
-| `config.rs` | The style (Ethereon's Neovim terminal, the old athanor look, Dark+) |
+| `config/` | `etherm.toml`: the registry of settings (`schema.rs`, one file per area in `sections/`), reading and surgical writing (`file.rs`), presets that keep today's look (`presets.rs`: Ethereon's Neovim terminal, the old athanor look, Dark+) and color schemes (`schemes.rs`, `schemes_gen.rs` from `scripts/gen-schemes.py`) |
+| `shell/` | What Etherm hands PowerShell: `etherm.ps1` from `[psreadline]` (`psreadline.rs`, `recipes.rs`), the oh-my-posh copy and its preview (`prompt.rs`), the profile block (`hook.rs`), the settings sample (`sample.rs`) and the reapply chord (`mod.rs`); the PowerShell parts are in `apps/etherm/shell/` |
 | `splash.rs` | athanor's splash, native: a port of `~/.config/athanor/splash.ps1` (Windows Terminal branch) that produces the same VT bytes |
 | `sysinfo.rs` | The splash's system data with direct Win32 calls (registry, memory, disk, uptime, the shell's file version) |
 
