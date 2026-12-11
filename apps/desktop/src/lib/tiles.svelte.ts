@@ -118,6 +118,8 @@ function tile(t: TermTab) {
     host: t.host,
     local: t.local,
     cwd: t.cwd,
+    engine: t.engine,
+    eid: t.eid,
     title: t.title,
     alive: t.alive,
     sid: t.sid,
@@ -136,10 +138,12 @@ function tile(t: TermTab) {
 /** Un panel nuevo que se queda con la terminal de `m` (la misma, viva). Si `m` no tiene
  *  terminal en esta ventana, retoma su sesion desde el backend. */
 async function successor(m: TermTab): Promise<TermTab> {
-  const next: TermTab = { key: newKey(), host: m.host, local: m.local, cwd: m.cwd, title: m.title, alive: m.alive, sid: m.sid, highlight: m.highlight };
+  const next: TermTab = { key: newKey(), host: m.host, local: m.local, cwd: m.cwd, engine: m.engine, eid: m.eid, title: m.title, alive: m.alive, sid: m.sid, highlight: m.highlight };
   m.moving = true;
   // Las aprobaciones no tienen sesion: alcanza con un panel nuevo.
   if (m.approvals) return { ...next, approvals: true, sid: undefined, alive: true };
+  // Etherm: el panel nuevo toma el mismo panel de Etherm (eid); el viejo, al irse, lo suelta.
+  if (m.engine === "etherm") return next;
   if (park(m.key)) next.adopt = m.key;
   else if (m.sid) {
     leaving.add(m.sid);
@@ -253,7 +257,9 @@ function forget(t: TermTab, key: number) {
  *  si es la misma (el primer panel), TermPane ya la encuentra por clave y no se desmonta. */
 function untile(t: TermTab, m: TermTab) {
   if (m.key !== t.key) {
-    if (!m.approvals && park(m.key)) t.adopt = m.key;
+    // Etherm: la pestaña toma su panel (eid, abajo); el bloque de `m` lo suelta al irse.
+    if (m.engine === "etherm") m.moving = true;
+    else if (!m.approvals && park(m.key)) t.adopt = m.key;
     // Todavia no montada: lo que iba a tomar el panel lo toma la pestaña.
     else [t.adopt, t.attach, t.size] = [m.adopt, m.attach, m.size];
     // El bloque de la clave de la pestaña era el primer panel (el que se cerro): con otra
@@ -264,6 +270,8 @@ function untile(t: TermTab, m: TermTab) {
   t.host = m.host;
   t.local = m.local;
   t.cwd = m.cwd;
+  t.engine = m.engine;
+  t.eid = m.eid;
   t.title = m.title;
   t.alive = m.alive;
   t.sid = m.sid;

@@ -2,7 +2,7 @@
   import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
   import { open, save } from "@tauri-apps/plugin-dialog";
   import { api, errText, type ExportFormat, type OpenIn, type Settings, type SettingsFile } from "../lib/api";
-  import { app, attempt, openEtherm, toast } from "../lib/state.svelte";
+  import { app, attempt, toast } from "../lib/state.svelte";
   import KeyBinds from "../components/KeyBinds.svelte";
   import { comboOf, matches, prefs, prefsExport, prefsImport, pretty } from "../lib/prefs.svelte";
   import Select from "../components/Select.svelte";
@@ -234,17 +234,11 @@
     if (await attempt(() => api.openInSet(m))) openIn = m;
   }
 
-  // Etherm, la terminal nativa: viene con Ethereon (o instalada sola). "Ready" deja su repuesto
-  // al iniciar sesion, para que Ctrl Alt T la abra al instante desde cualquier lado.
-  let etherm = $state<{ path: string; ready: boolean } | null>(null);
-  let ethermBusy = $state(false);
+  // Etherm, la terminal nativa: viene con Ethereon (o instalada sola). Adentro de Ethereon es
+  // solo una pestaña; la de las shells locales, si se elige.
+  let etherm = $state<{ path: string } | null>(null);
   api.ethermInfo().then((i) => (etherm = i)).catch(() => {});
-  async function setEthermReady(on: boolean) {
-    ethermBusy = true;
-    if (await attempt(() => api.ethermSetReady(on), on ? "Etherm is ready: Ctrl Alt T opens it" : "Etherm no longer waits in the background") && etherm)
-      etherm.ready = on;
-    ethermBusy = false;
-  }
+  const localEngine = $derived(prefs.term.localEngine || (etherm ? "etherm" : "ethereon"));
 
   // Graba la combinacion: hace falta Ctrl, Alt o Win, y una letra, numero o F1-F12.
   function onHkKey(e: KeyboardEvent) {
@@ -557,21 +551,27 @@
       id="etherm"
       title="Etherm"
       icon={SquareTerminal}
-      summary={etherm ? (etherm.ready ? "Ready · Ctrl Alt T opens it from anywhere" : "The native terminal") : "Not installed"}
+      summary={etherm ? (localEngine === "etherm" ? "Local terminals open in Etherm" : "Local terminals open in Ethereon") : "Not installed"}
     >
       {#if etherm}
-        <div class="row">
-          <span class="grow">
-            <div>A native terminal with your PowerShell, opened in its own window</div>
-            <div class="faint small ellipsis" title={etherm.path}>{etherm.path}</div>
-          </span>
-          <button class="btn" onclick={() => openEtherm()}>Open Etherm</button>
+        <div class="grid2">
+          <div class="field">Local terminals open in
+            <Seg
+              value={localEngine}
+              options={[
+                { value: "ethereon" as const, label: "Ethereon" },
+                { value: "etherm" as const, label: "Etherm" },
+              ]}
+              onchange={(v) => (prefs.term.localEngine = v)}
+            />
+            <span class="hint">
+              {localEngine === "etherm"
+                ? "PowerShell, Command Prompt, Git Bash and WSL tabs are drawn by Etherm, the native terminal. Its settings open with Ctrl , inside the tab."
+                : "PowerShell, Command Prompt, Git Bash and WSL tabs use Ethereon's terminal. New tab still has an Etherm row."}
+            </span>
+          </div>
         </div>
-        <Switch checked={etherm.ready} disabled={ethermBusy} onchange={setEthermReady}>Keep Etherm ready</Switch>
-        <div class="faint small">
-          A hidden Etherm waits from the moment you sign in to Windows, so Ctrl Alt T opens a window instantly from
-          anywhere. It uses about 310 MB.
-        </div>
+        <div class="faint small ellipsis" title={etherm.path}>{etherm.path}</div>
       {:else}
         <div class="faint small">
           Etherm comes with Ethereon's installer, or download it alone from the Releases page on GitHub.
@@ -661,7 +661,7 @@
               {openIn === "wt"
                 ? "With your Windows Terminal profile, theme and font. Ethereon stays in the tray."
                 : openIn === "etherm"
-                  ? "A new Etherm window. Ethereon stays in the tray."
+                  ? "An Etherm tab in Ethereon."
                   : "A PowerShell 7 tab in Ethereon."}
             </span>
           </div>

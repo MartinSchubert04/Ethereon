@@ -4,6 +4,7 @@ import { api } from "./api";
 import { comboOf, matches, prefs } from "./prefs.svelte";
 import { app, closeMember, closeTab, currentTabIndex, goToTab, openEtherm, openLocal, refresh, toast, toggleSidebar } from "./state.svelte";
 import { cssVar } from "./themes";
+import { keyOfChord } from "./chords";
 import { closeLeaf, drop, geometry, leaves, moveLeaf, moveToEdge, swapLeaves, type Rect, type Side } from "./tiles.svelte";
 
 function zoom(d: number) {
@@ -20,8 +21,10 @@ async function newLocal() {
   else toast("No local shell found", true);
 }
 
+/** Dentro de una terminal: la de Ethereon (xterm) o un panel de Etherm (sus teclas llegan
+ *  reenviadas, ver runChord). */
 function inTerminal(e: KeyboardEvent) {
-  return !!(e.target as HTMLElement | null)?.closest?.(".xterm");
+  return !!(e.target as HTMLElement | null)?.closest?.(".xterm, .etherm-pane");
 }
 
 /** Dentro de un panel de archivos (SFTP), que tiene sus propias teclas. */
@@ -221,6 +224,23 @@ function onKeyUp(e: KeyboardEvent) {
   else if (m.mode === "side" && m.leaf !== m.key) moveLeaf(t, m.key, m.leaf, m.side);
   else if (m.mode === "edge") moveToEdge(t, m.key, m.side);
   t.focus = m.key;
+  // Si es un panel de Etherm, el foco vuelve a el (se habia pasado a la interfaz para ver
+  // cuando se sueltan los modificadores).
+  app.focusTick++;
+}
+
+/** Se esta moviendo un panel del mosaico con el teclado (esperando que se suelten las teclas). */
+export const movingPane = () => moving !== null;
+
+/** Una combinacion que Etherm devolvio desde uno de sus paneles: corre como si se hubiera
+ *  apretado en `el` (el panel), asi cuenta como "dentro de una terminal". Devuelve si algun
+ *  atajo la uso. */
+export function runChord(el: HTMLElement, chord: string): boolean {
+  const init = keyOfChord(chord);
+  if (!init) return false;
+  const e = new KeyboardEvent("keydown", init);
+  el.dispatchEvent(e);
+  return e.defaultPrevented;
 }
 
 /** Teclas con las que el WebView recargaria la pagina y cerraria todas las pestañas. */
@@ -248,6 +268,7 @@ function onKey(e: KeyboardEvent) {
   // Mover la terminal del mosaico: tambien antes del filtro de "escribiendo".
   if (moving && e.key === "Escape") {
     cancelMove();
+    app.focusTick++;
     e.preventDefault();
     e.stopPropagation();
     return;
@@ -284,7 +305,9 @@ function onKey(e: KeyboardEvent) {
     newLocal();
   }
   else if (matches(e, "openEtherm") && !modal) {
-    // Desde una pestaña local, la misma shell en su carpeta; si no, la de siempre.
+    // Una pestaña de Etherm. Desde una pestaña local, la misma shell en su carpeta; si no, la
+    // que elija Etherm.
+    app.quickOpen = false;
     const t = app.view === "terminal" ? app.terms.find((x) => x.key === app.activeTerm) : undefined;
     openEtherm(t?.local, t?.local ? t.cwd : undefined);
   }

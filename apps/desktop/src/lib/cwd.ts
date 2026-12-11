@@ -31,11 +31,13 @@ function fromOsc7(data: string): string | null {
   }
 }
 
-/** Escucha la carpeta de `t`. `me` da el registro actual de la terminal (cambia si se mueve). */
-export function watchCwd(t: Terminal, me: () => TermTab) {
+/** Lo que hay que hacer cada vez que la terminal avisa su carpeta: la guarda y, si se queda,
+ *  le pone su nombre a la pestaña. `me` da el registro actual de la terminal (cambia si se
+ *  mueve). Tambien lo usan los paneles de Etherm (que avisan la carpeta con "cwd"). */
+export function cwdWatcher(me: () => TermTab): (path: string | null) => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let last: string | undefined;
-  const seen = (path: string | null) => {
+  return (path: string | null) => {
     const m = me();
     // Cada prompt la repite: la espera solo vuelve a empezar si cambio de carpeta.
     if (!path || !m.local || path === last) return;
@@ -46,6 +48,11 @@ export function watchCwd(t: Terminal, me: () => TermTab) {
     if (delay < 0) return;
     timer = setTimeout(() => rename(me(), folderName(path)), delay * 1000);
   };
+}
+
+/** Escucha la carpeta de `t`. */
+export function watchCwd(t: Terminal, me: () => TermTab) {
+  const seen = cwdWatcher(me);
   t.parser.registerOscHandler(9, (d) => {
     const p = fromOsc9(d);
     seen(p);

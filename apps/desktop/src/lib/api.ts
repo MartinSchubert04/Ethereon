@@ -465,7 +465,7 @@ export const api = {
   localShells: () => invoke<LocalShell[]>("local_shells"),
   termOpenLocal: (shell: string, cols: number, rows: number, cwd: string | null, onEvent: Channel<TermEvent>) =>
     invoke<number>("term_open_local", { shell, cols, rows, cwd, onEvent }),
-  takeOpenHere: () => invoke<{ cwd: string; reuse: boolean } | null>("take_open_here"),
+  takeOpenHere: () => invoke<{ cwd: string; reuse: boolean; engine: "etherm" | null } | null>("take_open_here"),
   hotkeyGet: () => invoke<string | null>("hotkey_get"),
   hotkeySet: (combo: string | null) => invoke<void>("hotkey_set", { combo }),
   /** Vidrio de Windows detras de todas las ventanas (cuando la opacidad baja del 100 %). */
@@ -473,11 +473,39 @@ export const api = {
   openInGet: () => invoke<{ mode: OpenIn; wt_installed: boolean; etherm_installed: boolean }>("open_in_get"),
   openInSet: (mode: OpenIn) => invoke<void>("open_in_set", { mode }),
   /** Etherm, la terminal nativa: null si no esta (ni al lado de Ethereon ni instalada sola). */
-  ethermInfo: () => invoke<{ path: string; ready: boolean } | null>("etherm_info"),
-  ethermOpen: (shell: string | null, cwd: string | null) => invoke<void>("etherm_open", { shell, cwd }),
-  /** El repuesto de Etherm al iniciar sesion y ahora: Ctrl Alt T la abre al instante. */
-  ethermSetReady: (on: boolean) => invoke<void>("etherm_set_ready", { on }),
+  ethermInfo: () => invoke<{ path: string } | null>("etherm_info"),
+  // Paneles de Etherm adentro de Ethereon (ver src-tauri/src/etherm.rs y lib/etherm.svelte.ts).
+  // Los rectangulos son [x, y, ancho, alto] en pixeles fisicos de esta ventana.
+  ethermHostStart: () => invoke<void>("etherm_host_start"),
+  ethermPaneOpen: (shell: string | null, cwd: string | null, rect: EthermRect, visible: boolean, focus: boolean) =>
+    invoke<number>("etherm_pane_open", { shell, cwd, rect, visible, focus }),
+  ethermPaneAttach: (id: number, rect: EthermRect, visible: boolean) => invoke<void>("etherm_pane_attach", { id, rect, visible }),
+  ethermPaneHandoff: (ids: number[], label: string) => invoke<void>("etherm_pane_handoff", { ids, label }),
+  ethermPaneBounds: (id: number, rect: EthermRect) => invoke<void>("etherm_pane_bounds", { id, rect }),
+  ethermPaneVisible: (id: number, visible: boolean) => invoke<void>("etherm_pane_visible", { id, visible }),
+  ethermPaneHoles: (id: number, rects: EthermRect[]) => invoke<void>("etherm_pane_holes", { id, rects }),
+  ethermPaneFocus: (id: number) => invoke<void>("etherm_pane_focus", { id }),
+  ethermPaneBlur: () => invoke<void>("etherm_pane_blur"),
+  ethermPaneInput: (id: number, text: string) => invoke<void>("etherm_pane_input", { id, text }),
+  ethermPaneClose: (id: number) => invoke<void>("etherm_pane_close", { id }),
+  ethermKeys: (chords: string[]) => invoke<void>("etherm_keys", { chords }),
 };
+
+export type EthermRect = [number, number, number, number];
+
+/** Lo que avisa Etherm (evento "etherm-embed"). "gone": el proceso termino; los paneles hasta
+ *  `last` se perdieron. */
+export type EthermEvent =
+  | { ev: "hello"; version: string }
+  | { ev: "ready"; id: number }
+  | { ev: "title"; id: number; title: string }
+  | { ev: "cwd"; id: number; path: string }
+  | { ev: "focus"; id: number }
+  | { ev: "key"; id: number; chord: string }
+  | { ev: "bell"; id: number }
+  | { ev: "exit"; id: number; code: number | null }
+  | { ev: "error"; id?: number | null; message: string }
+  | { ev: "gone"; last: number };
 
 /** Donde abre la carpeta el atajo global: Windows Terminal, Etherm o una pestaña de Ethereon. */
 export type OpenIn = "wt" | "etherm" | "tab";

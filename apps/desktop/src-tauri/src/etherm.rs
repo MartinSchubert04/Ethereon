@@ -312,12 +312,11 @@ fn spawn(app: &AppHandle, hwnd: u64, gen: u64, keys: Vec<String>) -> Result<Host
         pump(std::io::BufReader::new(stdout), |ev| {
             // A la ventana de su panel; lo que no es de un panel, a todas.
             match ev.pane() {
+                // Con "exit" el panel sigue anotado: la interfaz lo cierra (`close`) al cerrar
+                // la pestaña.
                 Some(id) => {
                     if let Some(label) = st.owner(id) {
                         let _ = h.emit_to(label.as_str(), "etherm-embed", &ev);
-                    }
-                    if matches!(ev, Ev::Exit { .. }) {
-                        st.panes.lock().unwrap().remove(&id);
                     }
                 }
                 None => {
@@ -453,7 +452,8 @@ pub async fn etherm_pane_handoff(app: AppHandle, ids: Vec<u64>, label: String) -
     let parent = hwnd_of(&target).map_err(err)?;
     let st = app.state::<Embeds>();
     for id in ids {
-        let moved = st.panes.lock().unwrap().get_mut(&id).map(|o| *o = label.clone()).is_some();
+        // Si la otra ventana ya lo tomo (`etherm_pane_attach` llego antes), queda como esta.
+        let moved = st.panes.lock().unwrap().get_mut(&id).filter(|o| **o != label).map(|o| *o = label.clone()).is_some();
         if moved {
             st.send(&Op::Reparent { id, parent, rect: PARKED, visible: false });
         }

@@ -4,6 +4,8 @@
   // en el DOM, y ninguna terminal se vuelve a montar.
   import { X } from "@lucide/svelte";
   import TermPane from "./TermPane.svelte";
+  import EthermPane from "./EthermPane.svelte";
+  import { overlay } from "../lib/overlay";
   import Scramble from "./Scramble.svelte";
   import ConnState from "./ConnState.svelte";
   import ApprovalsPane from "./ApprovalsPane.svelte";
@@ -106,16 +108,18 @@
         {/if}
         {#if m.approvals}
           <ApprovalsPane bare={tiled} />
+        {:else if m.engine === "etherm"}
+          <EthermPane tab={m} active={active && (!tiled || tab.focus === m.key)} shown={active} bare={tiled} />
         {:else}
           <TermPane tab={m} active={active && (!tiled || tab.focus === m.key)} shown={active} bare={tiled} />
           <ConnState {m} onretry={() => retry(m.key)} />
         {/if}
         {#if drop.hint && drop.hint.tab === tab.key && drop.hint.leaf === m.key}
-          <div class="drop {drop.hint.side}" transition:fadeQuick></div>
+          <div class="drop {drop.hint.side}" transition:fadeQuick use:overlay></div>
         {/if}
         {#if drop.swap && drop.swap.tab === tab.key && drop.swap.leaf === m.key}
           <!-- Con el teclado: se intercambia con esta, o (si es la que se mueve) se queda. -->
-          <div class="drop full" class:here={m.key === tab.focus} transition:fadeQuick></div>
+          <div class="drop full" class:here={m.key === tab.focus} transition:fadeQuick use:overlay></div>
         {/if}
       </div>
     </div>
@@ -145,7 +149,7 @@
   {/if}
   {#if drop.edge && drop.edge.tab === tab.key}
     <!-- Con el teclado: ocupa ese lado entero del mosaico. -->
-    <div class="drop edge {drop.edge.side}" style="--share: {100 / list.length}%" transition:fadeQuick></div>
+    <div class="drop edge {drop.edge.side}" style="--share: {100 / list.length}%" transition:fadeQuick use:overlay></div>
   {/if}
 </div>
 

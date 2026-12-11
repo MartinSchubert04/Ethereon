@@ -4,11 +4,14 @@
 // Los componentes siguen usando `title={...}` como siempre.
 
 import { sw } from "./debug.svelte";
+import { addOverlay } from "./overlay";
 
 /** Cuanto hay que dejar el mouse encima para que aparezca. */
 const DELAY = 900;
 
 let tip: HTMLDivElement | null = null;
+/** Saca el tooltip de lo que flota sobre las terminales (lib/overlay.ts). */
+let unfloat: (() => void) | null = null;
 let timer = 0;
 /** El elemento bajo el mouse que tiene tooltip. */
 let current: HTMLElement | null = null;
@@ -31,6 +34,8 @@ function hide() {
   clearTimeout(timer);
   tip?.remove();
   tip = null;
+  unfloat?.();
+  unfloat = null;
 }
 
 function show(el: HTMLElement) {
@@ -51,6 +56,7 @@ function show(el: HTMLElement) {
   const top = r.bottom + 6 + h > innerHeight - 6 ? r.top - 6 - h : r.bottom + 6;
   tip.style.left = `${left}px`;
   tip.style.top = `${Math.max(6, top)}px`;
+  unfloat = addOverlay(tip);
 }
 
 let installed = false;

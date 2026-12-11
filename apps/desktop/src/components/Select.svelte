@@ -3,6 +3,7 @@
   // Teclado: flechas, Inicio/Fin, Enter, Esc y escribir para saltar a una opcion. Con
   // muchas opciones aparece un buscador.
   import { Check, ChevronDown, Search } from "@lucide/svelte";
+  import { overlay } from "../lib/overlay";
   import { tick } from "svelte";
   import { pop } from "../lib/motion";
 
@@ -151,6 +152,7 @@
   <div
     bind:this={list}
     use:portal
+    use:overlay
     class="select-pop"
     class:up={pos.up}
     role="listbox"

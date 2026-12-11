@@ -14,10 +14,12 @@
     X,
   } from "@lucide/svelte";
   import { api } from "./lib/api";
-  import { app, attempt, openLocal, start, type View } from "./lib/state.svelte";
+  import { app, attempt, localInEtherm, openLocal, start, type View } from "./lib/state.svelte";
+  import { initEtherm, prestart } from "./lib/etherm.svelte";
   import { prefs } from "./lib/prefs.svelte";
   import { dragApprovals } from "./lib/tiles.svelte";
   import { installShortcuts } from "./lib/shortcuts";
+  import { overlay as floating } from "./lib/overlay";
   import { confirmKey, prompt } from "./lib/hostkey.svelte";
   import HostKeyPrompt from "./components/HostKeyPrompt.svelte";
   import Unlock from "./views/Unlock.svelte";
@@ -43,6 +45,7 @@
 
   start();
   installShortcuts();
+  initEtherm();
   // Pestañas que vuelven de otras ventanas.
   initWindows();
 
@@ -54,6 +57,13 @@
       restored = true;
       restoreSession().then(shellOnStart);
     }
+  });
+
+  // Con las pestañas locales en Etherm, Etherm arranca ya (sin ventanas propias): asi la
+  // primera tambien abre al instante.
+  $effect(() => {
+    void prefs.term.localEngine;
+    if (app.status?.unlocked) localInEtherm().then((yes) => yes && prestart());
   });
 
   async function shellOnStart() {
@@ -113,7 +123,7 @@
     class:hidden={locked}
     inert={locked}
   >
-    <aside class="sidebar">
+    <aside class="sidebar" use:floating={overlay}>
       <nav>
         {#each nav as n}
           <!-- Approvals tambien se arrastra a una pestaña: queda en mosaico al lado de la terminal. -->
@@ -222,7 +232,7 @@
 
 <div class="toasts">
   {#each app.toasts as t (t.id)}
-    <div class="toast card" class:bad={t.bad} in:toastIn out:fade={{ duration: 150 }} animate:flip={{ duration: flipMs() }}>{t.text}</div>
+    <div class="toast card" class:bad={t.bad} in:toastIn out:fade={{ duration: 150 }} animate:flip={{ duration: flipMs() }} use:floating>{t.text}</div>
   {/each}
 </div>
 
