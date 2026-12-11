@@ -1,0 +1,113 @@
+name: Etherm
+
+# - En cada push a main y PR que toque Etherm: sus tests (`cargo test -p etherm`, que no estan en el
+#   `cargo test` de la raiz ni en desktop.yml).
+# - Al etiquetar etherm-vX.Y.Z: compila Etherm y publica en el Release de ese tag su instalador
+#   (Etherm-X.Y.Z-setup.exe, apps/etherm/installer/etherm.nsi) y un zip portable. Ese Release nunca
+#   queda como "latest" del repo (release.sh): las Ethereon instaladas buscan su actualizacion en
+#   releases/latest/download/latest.json, que solo tienen los Releases de Ethereon.
+#
+#     git tag etherm-v0.4.0
+#     git push origin etherm-v0.4.0
+#
+# La version sale del tag y tiene que ser la de apps/etherm/Cargo.toml. Los filtros de carpetas no
+# aplican a los tags: un tag etherm-v* siempre compila. Ethereon (tags v*) trae Etherm en su propio
+# instalador, desde desktop.yml.
+on:
+  push:
+    branches: [main]
+    tags: ['etherm-v*']
+    paths:
+      - 'apps/etherm/**'
+      - 'apps/desktop/src-tauri/conpty/**'
+      - 'Cargo.toml'
+      - '.github/workflows/etherm.yml'
+      - '.github/scripts/release.sh'
+  pull_request:
+    paths:
+      - 'apps/etherm/**'
+      - 'apps/desktop/src-tauri/conpty/**'
+      - 'Cargo.toml'
+      - '.github/workflows/etherm.yml'
+      - '.github/scripts/release.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Tests y build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Los tags solo pueden leer la cache de main (ver desktop.yml).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          key: etherm-solo
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Tests
+        run: cargo test -p etherm
+
+      - name: Version desde el tag
+        if: startsWith(github.ref, 'refs/tags/etherm-v')
+        id: version
+        shell: bash
+        run: |
+          V="${GITHUB_REF_NAME#etherm-v}"
+          if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "El tag '$GITHUB_REF_NAME' no tiene la forma etherm-vMAYOR.MENOR.PARCHE" >&2
+            exit 1
+          fi
+          C=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/etherm/Cargo.toml | head -n 1)
+          if [ "$C" != "$V" ]; then
+            echo "El tag es $V pero apps/etherm/Cargo.toml dice $C: subi la version y volve a etiquetar" >&2
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        if: steps.version.outputs.version
+        run: cargo build -p etherm --release
+
+      # La carpeta que se instala y la que va en el zip son la misma: el exe y la ConPTY de Windows
+      # Terminal (sin ella no hay Sixel), con su licencia.
+      - name: Instalador y zip
+        if: steps.version.outputs.version
+        shell: pwsh
+        run: |
+          $V = '${{ steps.version.outputs.version }}'
+          $D = (New-Item -ItemType Directory -Force dist\Etherm).FullName
+          Copy-Item target\release\etherm.exe, apps\desktop\src-tauri\conpty\conpty.dll, apps\desktop\src-tauri\conpty\OpenConsole.exe $D
+          Copy-Item apps\desktop\src-tauri\conpty\LICENSE "$D\conpty-LICENSE.txt"
+
+          # makensis: el de la imagen si esta, si no NSIS de Chocolatey.
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) { $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          & $makensis -INPUTCHARSET UTF8 -V2 "-DVERSION=$V" "-DSRCDIR=$D" "-DOUTFILE=$PWD\Etherm-$V-setup.exe" apps\etherm\installer\etherm.nsi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          Compress-Archive -Path "$D\*" -DestinationPath "Etherm-$V-portable.zip"
+
+      - name: Publicar el Release
+        if: steps.version.outputs.version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${{ steps.version.outputs.version }}"
+          bash .github/scripts/release.sh "$V" "Etherm-$V-setup.exe" "Etherm-$V-portable.zip"

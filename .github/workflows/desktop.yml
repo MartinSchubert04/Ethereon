@@ -3,6 +3,8 @@ name: Escritorio
 # - En cada push y PR que toque algo de escritorio: tests de Rust y chequeo de tipos.
 # - Al etiquetar vX.Y.Z: compila el instalador de Windows, lo firma y lo publica en el
 #   Release de esa version junto con latest.json (lo que consultan las apps instaladas).
+#   El instalador trae Etherm (etherm.exe al lado de ethereon.exe); Etherm solo, con sus tags
+#   etherm-vX.Y.Z, sale de etherm.yml. `v*` no agarra `etherm-v*` (el patron es desde el principio).
 #
 #     git tag v0.2.0
 #     git push origin v0.2.0
@@ -62,6 +64,8 @@ jobs:
         with:
           # Workspace de Cargo en la raiz: target/ queda ahi.
           workspaces: .
+          # "etherm": la cache de antes no tenia Etherm en release; con otra clave main guarda una nueva.
+          key: etherm
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: npm ci
@@ -78,7 +82,9 @@ jobs:
       - name: Calentar cache de release
         if: github.ref == 'refs/heads/main'
         working-directory: apps/desktop
-        run: npx tauri build --no-bundle
+        run: |
+          cargo build -p etherm --release
+          npx tauri build --no-bundle
 
       - name: Version desde el tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -91,6 +97,11 @@ jobs:
             exit 1
           fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      # Va dentro del instalador de Ethereon (ver "Instalador").
+      - name: Etherm
+        if: steps.version.outputs.version
+        run: cargo build -p etherm --release
 
       - name: Instalador
         if: steps.version.outputs.version
@@ -108,7 +119,13 @@ jobs:
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then FIRMA=true; else FIRMA=false
             echo "::warning::Falta el secret TAURI_SIGNING_PRIVATE_KEY: esta version no se ofrece como actualizacion automatica."
           fi
-          npx tauri build --config "{\"version\":\"$V\",\"bundle\":{\"createUpdaterArtifacts\":$FIRMA}}"
+          # etherm.exe se suma a bundle.resources aca y no en tauri.conf.json: tauri-build exige que
+          # los recursos existan en cada build (tambien `cargo build` y `npm run dev`), y Etherm solo
+          # se compila en release. --config es un JSON merge patch: los recursos de tauri.conf.json
+          # (la ConPTY) quedan. El hook de NSIS (src-tauri/nsis/hooks.nsh) lo reemplaza aunque haya
+          # un Etherm abierto.
+          ETHERM='"../../../target/release/etherm.exe":"etherm.exe"'
+          npx tauri build --config "{\"version\":\"$V\",\"bundle\":{\"createUpdaterArtifacts\":$FIRMA,\"resources\":{$ETHERM}}}"
 
       - name: Publicar el Release
         if: steps.version.outputs.version

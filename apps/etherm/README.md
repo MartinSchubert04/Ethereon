@@ -8,6 +8,39 @@ in a ConPTY, `alacritty_terminal` for the emulation and a Direct3D 11 renderer o
 Status: **phase 3, to try out** (see "Test" below and stage 7 in
 [docs/PLAN.md](../../docs/PLAN.md)).
 
+## Install
+
+Two downloads, both on the [Releases](https://github.com/MartinSchubert04/Ethereon/releases) page:
+
+- **With Ethereon:** `Ethereon-X.Y.Z-setup.exe` (tags `vX.Y.Z`) installs `etherm.exe` next to
+  `ethereon.exe` (`%LOCALAPPDATA%\Ethereon`), beside the ConPTY Ethereon already ships, and updates
+  with Ethereon. Ethereon opens it from there; it has no Start menu shortcut or Win+R entry of its own.
+- **Etherm alone:** `Etherm-X.Y.Z-setup.exe` (tags `etherm-vX.Y.Z`, a release that is never marked
+  as the latest) installs for the current user, without admin, into `%LOCALAPPDATA%\Programs\Etherm`:
+  `etherm.exe`, `conpty.dll`, `OpenConsole.exe`, a Start menu shortcut `Etherm`, an App Paths entry
+  (Win+R `etherm`) and an uninstaller in Settings > Apps. English or Spanish, following Windows. `/S`
+  installs silently and `/D=<folder>` (last) picks another folder. It installs over a copy put there
+  by hand. There is no updater: run the new installer over the old one.
+  `Etherm-X.Y.Z-portable.zip` has the same three files plus the ConPTY license; keep them together.
+
+What both installers do with an Etherm that is running from the folder they update
+(`installer/etherm-common.nsh`, used by `installer/etherm.nsi` and by Ethereon's
+`apps/desktop/src-tauri/nsis/hooks.nsh`):
+
+- Open windows keep running: Windows lets a running exe or a loaded DLL be renamed, so the files in
+  use become `<file>.<n>.old`, the new ones are written, and the next install or the uninstall deletes
+  the `.old` files nobody uses anymore. New windows get the new version.
+- If autostart (`--autostart=on`) points to that folder, the resident Etherm is closed with
+  `--resident=off` before copying and started again from the new exe afterwards. A resident Etherm
+  from another folder is left alone (there is one per user).
+- Uninstalling removes the autostart value if it points to that folder, closes the Etherm windows
+  and their OpenConsole running from it (asking first, unless silent), and removes the Start menu
+  shortcut and the App Paths entry only if they point to it.
+
+Releasing Etherm alone: bump `version` in `apps/etherm/Cargo.toml` (and its entry in `Cargo.lock`),
+commit, then `git tag etherm-vX.Y.Z` and push the tag. `.github/workflows/etherm.yml` runs the tests,
+checks that the tag matches `Cargo.toml`, builds and publishes both files.
+
 ## Usage
 
 ```
