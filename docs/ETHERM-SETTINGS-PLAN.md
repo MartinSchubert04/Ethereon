@@ -815,9 +815,9 @@ later still parses.
 method is gone), `sample::prompt_lines` (D). Key → search goes through
 `Action::Find` and `search_key` as before.
 
-**Known gaps**: highlighting is per window, not per profile; the dropdown appears without a slide;
-the palette fades in (no scale); no file dialog in test mode; `Kind::Path` has no folder picker; the
-profile hook button is D's.
+**Known gaps**: the dropdown appears without a slide; the palette fades in (no scale); no file
+dialog in test mode; `Kind::Path` has no folder picker. (Highlighting per profile and the profile
+hook button: done, §8.12.)
 
 ### 8.8 Package B status (appearance)
 
@@ -904,11 +904,8 @@ Done: everything in D's row except the drawer widgets, which are A2's.
 - Sample: `shell::sample(cfg, pal, cwd, cols)` (VT bytes; `sample::lines` with a prompt already rendered) and
   `etherm --shell-sample <file>`.
 
-Pending for A2's drawer: the PSReadLine and Prompt pages are the generic rows from the registry; still to
-wire are (1) a "Connect to my profile" / "Disconnect" button calling `shell::hook::run(.., false,
-Some(hwnd))` with the label from `status()`, (2) the segment list of the Prompt page on `PromptDoc`
-(A2's list editor; reorder, left/right, template/colors per segment), (3) the Sample pane fed by
-`sample::lines` + `prompt::preview` (150 ms debounce).
+The three drawer pieces that were pending here (profile button, segment list, Sample prompt pane)
+are done on `etherm-settings`: §8.12.
 
 ### 8.11 Integration on `etherm-settings` (A2 + B + C + D)
 
@@ -931,14 +928,52 @@ without warnings. What the merges changed beyond putting both sides together:
   look-back, no 200 ms throttle; still `try_lock`), and the bar's marks show whenever the bar does
   (`scrollbar = "always"` included).
 - `settings/fontpick.rs`: the embedded families, then `render::monospace_families()` (which now
-  also skips symbol fonts, as A2's list did). `render::font_features` stays unused: `font.features`
-  is a comma-separated text row in the drawer (no checklist yet).
+  also skips symbol fonts, as A2's list did). `font.features` got its checklist later (§8.12).
 - Triggers stay at `[[triggers.rule]]` (C's choice while root keys were broken); A2's macro fix
   would allow a root `[[trigger]]`, but moving it changes the file format C documented.
 - D: `apply` adds `SHELL` when the style changes and D's options depend on it, before A2's
   `sync_style` overwrites `base`; `Emu::at_prompt` sits with B's and C's fields and `prompt_state`
   runs after C's `osc(…, cmd, …)` in both OSC endings of `feed_inner` (C split `feed`). D's drawer
-  pieces (Connect button, segment editor, Sample prompt pane) are still to be built (§8.10).
+  pieces: §8.12.
+
+### 8.12 Finishing on `etherm-settings`
+
+Done after the merges (one commit each):
+
+- **Shell pages of the drawer.** Prompt and PSReadLine start with a button row: "Connect to my
+  profile" / "Disconnect from my profile" / "Update the Etherm block in my profile", labelled from
+  `Profile::read(path)?.status()`, with the state on the right; it runs `shell::hook::run(connect,
+  test_mode, Some(hwnd))` (diff dialog and timestamped backup; test mode skips the dialog). With
+  `engine = "custom"` the Prompt page lists the segments of `shell/prompt.omp.json` per side
+  (`RowKind::Seg` / `SegField`): open one for Shown (`[prompt.show]`), template, text color,
+  background (palette names step with Left / Right, or type `p:name` / `#rrggbb`), style
+  (plain / powerline / diamond) and Up / Down / to the other side; Alt+Up / Alt+Down move the
+  selected one, Delete removes it, "Add a segment" opens the catalog (one that `[prompt.show]` hides
+  is switched on). Segment edits write the file at once and are not part of Ctrl+Z or "Revert all".
+- **Sample on the shell pages**: `shell::sample::lines` with the primary prompt that oh-my-posh renders
+  from the current config (`prompt::preview` on a thread, 150 ms after the last change, as wide as the
+  columns visible beside the drawer); the other pages show `sample::bytes` with that prompt.
+- **The "≡ as ««" capture** was not the atlas: cmd's `type` reads 512 bytes at a time and the
+  three-byte `≡` fell across a boundary, so ConPTY sent two U+FFFD. The replacement character comes
+  from Windows' fallback almost two cells wide and the cell clip left its left half (which looks like
+  «). A single-cell glyph from the fallback that overflows by more than half a cell (outside ASCII and
+  the private use area) is now scaled down to fit (`render::fit_scale`, test
+  `replacement_char_fits_its_cell`); small overflows (≡ at 1.27 cells) draw as before.
+- **Per profile**: `[profile.<id>.appearance]` and `[profile.<id>.cursor]` apply to that profile's tabs
+  (`App::publish_look` on tab switch, reload and at startup with `etherm <id>`), and each tab builds its
+  highlighter from its profile's config (`App::tab_cfg`; Ctrl+Shift+H too). `[window]` (margin,
+  padding, border, radius, opacity, backdrop, scrollbar, unfocused dim) stays per window: one frame
+  for all tabs, and a padding per tab would resize the grid on every switch.
+- **`theme`**: `etherm.ps1` wraps the profile's `Complete-ShellTheme` once per session. Before the
+  original runs, the colors Etherm had covered go back (so the new theme's become the profile's, the
+  ones "auto" returns to); after it, `etherm.ps1` loads again (colors, options, keys and Etherm's
+  prompt). Works with `Set-ShellTheme -Defer` too; when `etherm.ps1` itself calls `Set-ShellTheme`
+  (removing Etherm's prompt) it does not reload. Without that function in the profile, nothing.
+- **Font features**: the row opens a checklist of the main font's single-glyph features
+  (`render::font_features`); Enter or a click toggles one and saves, "Edit as text" opens the text
+  (for `-calt` or a tag the font doesn't list). The file keeps the list of tags.
+- Test mode creates the window with `WS_EX_NOACTIVATE`, so closing the focused window never
+  activates a test window.
 
 ## 9. Sources
 

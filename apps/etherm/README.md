@@ -107,9 +107,14 @@ there is no Save button.
   `~/.config/etherm/schemes/` and becomes the scheme. "Import from Windows Terminal" (Profiles) reads
   its `settings.json` (without changing it) and adds its profiles and schemes.
 - **Profiles**: the built-in shells (PowerShell, Windows PowerShell, Git Bash, WSL, cmd) plus your
-  own (`[profile.<id>]`: name, command line, start folder, hidden). A profile can override any
-  setting for its tabs (color scheme, font, size): `[profile.lab.appearance] scheme = "..."`. The
-  default profile opens with `etherm` and "+ New tab"; `etherm <id>` opens another.
+  own (`[profile.<id>]`: name, command line, start folder, hidden). A profile can override settings
+  for its tabs: `[profile.lab.appearance] scheme = "..."`. Per tab: color scheme, font and size,
+  `[appearance]` (contrast, bold, faint), `[cursor]` and highlighting (`[profile.lab.highlight]
+  profile = "network"`, its groups, tones and rules). Per window, whatever tab is showing: `[window]`
+  (margin, padding, border, opacity, backdrop, scrollbar, unfocused dim), tabs, keys and the rest.
+  The default profile opens with `etherm` and "+ New tab"; `etherm <id>` opens another.
+- **Font features**: a checklist of the single-glyph OpenType features the font has (slashed zero,
+  stylistic sets, character variants); "Edit as text" for `-calt` or one it doesn't list.
 
 **Command palette** (Ctrl+Shift+P): type to find any action (with its shortcut), "New tab: <profile>",
 "Color scheme: <name>" and "Font: <name>" (previewed while selected, Enter keeps, Esc goes back), the
@@ -301,8 +306,17 @@ predictions, its oh-my-posh theme. Only what you change is applied, on top of th
   (`[prompt.show]`: user, path, git, python, node, status, duration, time, admin, os, shell, dotnet, go,
   rust, docker, kubectl, aws, az, battery, sysinfo), the right side on or off, a newline before the
   input, the symbol, the path style, the time format, git fetch status, the window title, the
-  transient prompt and nine colors. `shell::prompt::PromptDoc` edits the copy's segments directly
-  (template, colors, style, order, left/right), keeping fields it doesn't know.
+  transient prompt and nine colors. The Prompt page then lists the copy's segments per side
+  (`shell::prompt::PromptDoc`, which keeps fields it doesn't know): open one to show or hide it and
+  set its template, text and background colors (`p:name` from the theme's palette, Left / Right step
+  through it, or `#rrggbb`), style and side; Alt+Up / Alt+Down reorder, Delete removes, "Add a
+  segment" picks from the catalog. These edits write `prompt.omp.json` at once (Ctrl+Z and "Revert
+  all" don't cover them).
+- **Sample** on these pages shows the shell sample with the prompt oh-my-posh renders from the current
+  settings (150 ms after the last change, on a thread), sized to the columns beside the drawer.
+- **`theme`** (athanor's command in the profile) puts its own colors and prompt back; `etherm.ps1`
+  wraps the profile's `Complete-ShellTheme` once per session so Etherm's choices are applied again
+  right after, and the new theme's colors become what `auto` returns to.
 
 How it reaches the shell:
 
@@ -313,7 +327,8 @@ How it reaches the shell:
   literals (typographic quotes doubled too), colors are built from numbers and key handlers come only
   from the recipe catalog, so nothing from the config runs as code.
 - Your PowerShell profile loads it through a marked block (`shell/hook.ps1`) that "Connect to my
-  profile" appends after showing the change in a dialog; the profile before it is saved next to it as
+  profile" (first row of the Prompt and PSReadLine pages, with the block's state) appends after
+  showing the change in a dialog; the profile before it is saved next to it as
   `Microsoft.PowerShell_profile.ps1.bak-etherm-YYYYMMDD-HHMMSS`. "Disconnect" removes the block.
   `etherm --connect-profile` / `--disconnect-profile` do the same from a console (`--yes` skips the
   dialog). The block does nothing outside Etherm (`TERM_PROGRAM=Etherm`); inside, it checks whether
