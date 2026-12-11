@@ -1,7 +1,7 @@
 // Icono y manifiesto (escala por monitor, UTF-8) dentro del exe, los shaders ya compilados (asi
 // Etherm no llama a D3DCompile al arrancar, ~35 ms) y la ConPTY de Windows Terminal al lado del
 // exe: el ConPTY de Windows descarta Sixel (ver apps/desktop/src-tauri/conpty).
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=etherm.rc");
@@ -16,7 +16,7 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     // OUT_DIR = target/<perfil>/build/etherm-<hash>/out
     let Some(dir) = out.ancestors().nth(3) else { return };
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../desktop/src-tauri/conpty");
+    let src = manifest_dir().join("../desktop/src-tauri/conpty");
     for f in ["conpty.dll", "OpenConsole.exe"] {
         let (from, to) = (src.join(f), dir.join(f));
         println!("cargo:rerun-if-changed={}", from.display());
@@ -29,6 +29,12 @@ fn main() {
             let _ = std::fs::copy(&from, &to);
         }
     }
+}
+
+/// La carpeta del paquete al correr (no `env!`, que queda fija al compilar el script: con un
+/// target compartido entre worktrees, el script de otro worktree buscaba los shaders alla).
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default())
 }
 
 /// Compila los shaders de src/shaders con el d3dcompiler_47.dll de Windows. Si falla, deja los
@@ -86,7 +92,7 @@ mod shaders {
 
     pub fn build() {
         let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
+        let dir = super::manifest_dir().join("src/shaders");
         for (file, entries) in [("cells.hlsl", [("cells_vs", "vs", "vs_4_0"), ("cells_ps", "ps", "ps_4_0")]), ("ui.hlsl", [("ui_vs", "qvs", "vs_4_0"), ("ui_ps", "qps", "ps_4_0")])] {
             let path = dir.join(file);
             println!("cargo:rerun-if-changed={}", path.display());

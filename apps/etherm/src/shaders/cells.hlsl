@@ -1,4 +1,4 @@
-struct Cell { uint glyph; uint fg; uint bg; uint flags; };
+struct Cell { uint glyph; uint fg; uint bg; uint flags; uint ul; };
 StructuredBuffer<Cell> cells : register(t0);
 Texture2D<float4> atlas : register(t1);
 Texture2D<float4> images : register(t2);
@@ -85,14 +85,16 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
             uint th = max(underline.y, 1);
             bool onLine = ic.y >= ul && ic.y < ul + th;
             uint gx = cp.x * cellSize.x + ic.x;
-            if ((c.flags & 1) && onLine) col = fg;
-            if ((c.flags & 2) && (onLine || (ic.y + 2 * th >= ul && ic.y + th < ul))) col = fg;
+            // Subrayados (SGR 4:1 a 4:5) en su color propio (SGR 58) o en el de la letra.
+            float3 ulc = (c.flags & 2048) ? rgb(c.ul) : fg;
+            if ((c.flags & 1) && onLine) col = ulc;
+            if ((c.flags & 2) && (onLine || (ic.y + 2 * th >= ul && ic.y + th < ul))) col = ulc;
             if (c.flags & 4) {
                 float wave = ul + th - (sin(gx * 6.2831853 / cellSize.x) * 0.5 + 0.5) * th * 2.0;
-                if (abs((float)ic.y - wave) < th * 0.75) col = fg;
+                if (abs((float)ic.y - wave) < th * 0.75) col = ulc;
             }
-            if ((c.flags & 8) && onLine && ((gx / (th * 2)) % 2 == 0)) col = fg;
-            if ((c.flags & 16) && onLine && ((gx / max(cellSize.x / 2, 1)) % 2 == 0)) col = fg;
+            if ((c.flags & 8) && onLine && ((gx / (th * 2)) % 2 == 0)) col = ulc;
+            if ((c.flags & 16) && onLine && ((gx / max(cellSize.x / 2, 1)) % 2 == 0)) col = ulc;
             if ((c.flags & 32) && ic.y >= cellSize.y / 2 - th / 2 && ic.y < cellSize.y / 2 - th / 2 + th) col = fg;
             uint cw = max(th, 1);
             if ((c.flags & 256) && (ic.x < cw || ic.x >= cellSize.x - cw || ic.y < cw || ic.y >= cellSize.y - cw)) col = rgb(cursorColor);

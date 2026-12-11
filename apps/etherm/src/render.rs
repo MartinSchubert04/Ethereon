@@ -33,6 +33,8 @@ pub struct GpuCell {
     pub fg: u32,
     pub bg: u32,
     pub flags: u32,
+    /// Color del subrayado (SGR 58) si `flags` tiene `flag::UL_COLOR`; si no, el de la letra.
+    pub ul: u32,
 }
 
 pub mod flag {
@@ -48,6 +50,8 @@ pub mod flag {
     pub const CURSOR_HOLLOW: u32 = 256;
     pub const CURSOR_BAR: u32 = 512;
     pub const CURSOR_UNDER: u32 = 1024;
+    /// El subrayado va en el color de `GpuCell::ul`.
+    pub const UL_COLOR: u32 = 2048;
 }
 
 /// Estilo del glifo dentro del atlas.
@@ -482,7 +486,8 @@ impl Renderer {
             let n = cells.len().max(1);
             if self.cells.as_ref().map(|c| c.2 < n).unwrap_or(true) {
                 let cap = n.next_power_of_two();
-                let buf = buffer(&self.device, (cap * 16) as u32, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32, 16)?;
+                let stride = std::mem::size_of::<GpuCell>();
+                let buf = buffer(&self.device, (cap * stride) as u32, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32, stride as u32)?;
                 let mut srv = None;
                 self.device.CreateShaderResourceView(&buf, None, Some(&mut srv))?;
                 self.cells = Some((buf, srv.unwrap(), cap));

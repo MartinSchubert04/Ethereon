@@ -11,7 +11,7 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 
 use crate::config::Palette;
-use crate::emu::{image_cell, xterm256, Emu, IMAGE_CELL};
+use crate::emu::{cell_mark, image_cell, is_mark_char, xterm256, Emu, Mark, IMAGE_CELL};
 use crate::highlight::{Highlighter, Tone};
 use crate::render::{flag, GpuCell, Renderer, BOLD, ITALIC};
 
@@ -111,7 +111,7 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
     let content = term.renderable_content();
     let offset = content.display_offset as i32;
     let res = Resolver { pal, colors: content.colors };
-    let blank = GpuCell { glyph: 0, fg: pal.fg, bg: pal.bg, flags: 0 };
+    let blank = GpuCell { glyph: 0, fg: pal.fg, bg: pal.bg, flags: 0, ul: 0 };
     out.clear();
     out.resize(cols * rows, blank);
     // Por celda: si la letra es la de por defecto (se puede resaltar) y el caracter (para el texto).
@@ -121,6 +121,7 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
     let selection = content.selection;
     let mut prev_slot = 0u32;
     let mut text = String::new();
+    let mut marks: Vec<(usize, Mark)> = Vec::new();
 
     for item in content.display_iter {
         let row = item.point.line.0 + offset;
@@ -129,6 +130,11 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
         }
         let i = row as usize * cols + item.point.column.0;
         let cell = item.cell;
+        if cell.extra.is_some() && marks.last().is_none_or(|m| m.0 != row as usize) {
+            if let Some(m) = cell_mark(cell) {
+                marks.push((row as usize, m));
+            }
+        }
         let f = cell.flags;
         let bold = f.contains(Flags::BOLD);
         let mut fg = res.color(cell.fg, bold);
@@ -140,7 +146,14 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
             std::mem::swap(&mut fg, &mut bg);
         }
         let default_colors = matches!(cell.fg, Color::Named(NamedColor::Foreground)) && matches!(cell.bg, Color::Named(NamedColor::Background)) && !f.intersects(Flags::INVERSE | Flags::DIM);
-        let mut g = GpuCell { glyph: 0, fg, bg, flags: 0 };
+        let mut g = GpuCell { glyph: 0, fg, bg, flags: 0, ul: 0 };
+        // Color de subrayado propio (SGR 58), como las terminales modernas; SGR 59 lo saca.
+        if f.intersects(Flags::ALL_UNDERLINES) {
+            if let Some(c) = cell.underline_color() {
+                g.ul = res.color(c, false);
+                g.flags |= flag::UL_COLOR;
+            }
+        }
         if f.contains(Flags::UNDERLINE) {
             g.flags |= flag::UNDERLINE;
         }
@@ -183,7 +196,7 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
             text.clear();
             text.push(cell.c);
             if let Some(z) = zw {
-                text.extend(z.iter());
+                text.extend(z.iter().filter(|c| !is_mark_char(**c)));
             }
             let style = (if bold { BOLD } else { 0 }) | (if f.contains(Flags::ITALIC) { ITALIC } else { 0 });
             g.glyph = r.glyph(&text, style, wide);
@@ -356,12 +369,13 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
         fill(out, cols, row, col0, w, pal.bg, pal.accent, r);
         put(out, cols, row, col0 + 1, m, pal.bg, pal.accent, r);
     }
+    emu.visible_marks = marks;
 }
 
 fn fill(out: &mut [GpuCell], cols: usize, row: usize, col: usize, n: usize, fg: u32, bg: u32, _r: &mut Renderer) {
     for c in col..(col + n).min(cols) {
         if let Some(cell) = out.get_mut(row * cols + c) {
-            *cell = GpuCell { glyph: 0, fg, bg, flags: 0 };
+            *cell = GpuCell { glyph: 0, fg, bg, flags: 0, ul: 0 };
         }
     }
 }
@@ -375,7 +389,7 @@ fn put(out: &mut [GpuCell], cols: usize, row: usize, col: usize, s: &str, fg: u3
         }
         let glyph = if ch == ' ' { 0 } else { r.glyph(ch.encode_utf8(&mut buf), 0, false) };
         if let Some(cell) = out.get_mut(row * cols + c) {
-            *cell = GpuCell { glyph, fg, bg, flags: 0 };
+            *cell = GpuCell { glyph, fg, bg, flags: 0, ul: 0 };
         }
     }
 }

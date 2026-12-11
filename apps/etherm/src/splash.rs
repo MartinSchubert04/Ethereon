@@ -12,9 +12,13 @@
 //! `prepare` junta los datos (lee archivos, elige la imagen y actualiza `splash-seen.txt` igual que
 //! el script, asi el splash de PowerShell y el de Etherm comparten la lista de reproduccion).
 //!
-//! Lo que el script hace raro se copia tal cual, para que los dos digan lo mismo: por ejemplo
-//! `[Math]::Min(1, $x)` con `$x` double elige la sobrecarga de enteros y redondea `$x`, asi que en
-//! Buenos Aires el dia dura siempre 12 horas (ver `sun_times`).
+//! Lo que el script hace raro se copia tal cual, para que los dos digan lo mismo. (Hasta diciembre
+//! de 2026 el script hacia `[Math]::Min(1, $x)`, que elige la sobrecarga de enteros y redondeaba
+//! `$x`: el dia duraba siempre 12 horas. Se corrigio en los dos, ver `sun_times`.)
+//!
+//! Con ETHERM_TEST=1 no se toca `splash-seen.txt` (las pruebas no avanzan la lista), y un mismo
+//! proceso elige el grabado una sola vez: el repuesto, que rehace el splash cada minuto, sigue con
+//! el mismo en vez de avanzar la lista.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -166,9 +170,9 @@ fn sun_times(days: i64, offset_s: f64) -> (f64, f64) {
     let n = (days - days_from_civil(y, 1, 1) + 1) as f64;
     let decl = -23.44 * (2.0 * PI / 365.0 * (n + 10.0)).cos() * PI / 180.0;
     let x = -(LAT * PI / 180.0).tan() * decl.tan();
-    // El script hace [Math]::Max(-1, [Math]::Min(1, $x)): PowerShell elige la version de enteros y
-    // redondea $x (al par), asi que aca queda 0 y el dia dura 12 horas. Se copia para coincidir.
-    let x = x.round_ties_even().clamp(-1.0, 1.0);
+    // [Math]::Max(-1.0, [Math]::Min(1.0, $x)) en el script. Con 1 y -1 enteros PowerShell elegia la
+    // sobrecarga de enteros, redondeaba $x a 0 y el dia duraba siempre 12 horas.
+    let x = x.clamp(-1.0, 1.0);
     let ha = x.acos() * 180.0 / PI;
     let b = 2.0 * PI * (n - 81.0) / 364.0;
     let eq = 9.87 * (2.0 * b).sin() - 7.53 * b.cos() - 1.5 * b.sin();
@@ -559,6 +563,25 @@ pub fn pick(images: &[String], seen: &[String], r: u64) -> (String, Vec<String>)
     (chosen, seen)
 }
 
+/// El grabado que ya eligio este proceso.
+static CHOSEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Elige el grabado: el que ya eligio este proceso (si sigue estando) o el siguiente de la lista
+/// de reproduccion. En ese caso anota la lista nueva en `seen_file`, salvo con `advance` en false
+/// (ETHERM_TEST=1: las pruebas no avanzan la lista del usuario).
+fn choose(seen_file: &Path, images: &[String], earlier: Option<&String>, advance: bool, r: u64) -> String {
+    if let Some(e) = earlier.filter(|e| images.contains(e)) {
+        return e.clone();
+    }
+    let seen: Vec<String> = std::fs::read_to_string(seen_file).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default();
+    let (chosen, seen) = pick(images, &seen, r);
+    if advance {
+        // Set-Content: una linea por nombre, con CRLF.
+        let _ = std::fs::write(seen_file, seen.iter().map(|s| format!("{s}\r\n")).collect::<String>());
+    }
+    chosen
+}
+
 fn random() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -572,7 +595,7 @@ fn athanor_theme(dir: &Path) -> bool {
 }
 
 /// Junta los datos del splash. `start` es la carpeta donde arranca la shell. Elige la imagen y
-/// actualiza `splash-seen.txt` (como el script, aunque despues falte el `.six`).
+/// actualiza `splash-seen.txt` (como el script, aunque despues falte el `.six`; ver `choose`).
 pub fn prepare(program: &Path, shell_name: &str, start: &Path, cols: usize, rows: usize) -> Option<Inputs> {
     if cols < MIN_COLS || rows < MIN_ROWS {
         return None;
@@ -607,11 +630,9 @@ pub fn prepare(program: &Path, shell_name: &str, start: &Path, cols: usize, rows
     let chosen = match fixed {
         Some(f) => f,
         None => {
-            let seen_file = dir.join("splash-seen.txt");
-            let seen: Vec<String> = std::fs::read_to_string(&seen_file).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default();
-            let (chosen, seen) = pick(&images, &seen, random());
-            // Set-Content: una linea por nombre, con CRLF.
-            let _ = std::fs::write(&seen_file, seen.iter().map(|s| format!("{s}\r\n")).collect::<String>());
+            let mut earlier = CHOSEN.lock().unwrap();
+            let chosen = choose(&dir.join("splash-seen.txt"), &images, earlier.as_ref(), !crate::test_mode(), random());
+            *earlier = Some(chosen.clone());
             chosen
         }
     };
@@ -679,13 +700,17 @@ mod tests {
     #[test]
     fn planetary_hours_like_the_script() {
         let cases = [
-            ((2026, 12, 10, 17, 33, 0), ("Jupiter", "Venus", true, 90)),
-            ((2026, 12, 11, 3, 10, 0), ("Jupiter", "Saturn", false, 70)),
-            ((2026, 6, 21, 12, 0, 0), ("Sun", "Jupiter", true, 42)),
-            ((2027, 1, 1, 23, 59, 0), ("Venus", "Saturn", false, 42)),
-            ((2026, 3, 3, 8, 0, 0), ("Mars", "Mars", true, 7)),
-            ((2026, 12, 22, 6, 15, 0), ("Moon", "Jupiter", false, 95)),
-            ((2026, 9, 13, 19, 45, 30), ("Sun", "Jupiter", false, 8)),
+            ((2026, 12, 10, 17, 33, 0), ("Jupiter", "Venus", true, 83)),
+            ((2026, 12, 11, 3, 10, 0), ("Jupiter", "Saturn", false, 74)),
+            ((2026, 6, 21, 12, 0, 0), ("Sun", "Saturn", true, 41)),
+            ((2027, 1, 1, 23, 59, 0), ("Venus", "Moon", false, 40)),
+            ((2026, 3, 3, 8, 0, 0), ("Mars", "Sun", true, 10)),
+            ((2026, 12, 22, 6, 15, 0), ("Mars", "Mars", true, 4)),
+            ((2026, 9, 13, 19, 45, 30), ("Sun", "Mars", false, 9)),
+            // De dia a las 19:30 en diciembre y de noche a las 7:30 en junio (con el dia de 12
+            // horas eran al reves).
+            ((2026, 12, 10, 19, 30, 0), ("Jupiter", "Mercury", true, 97)),
+            ((2026, 6, 21, 7, 30, 0), ("Saturn", "Mars", false, 96)),
         ];
         for ((y, mo, d, h, mi, s), (dp, hp, day, course)) in cases {
             let sky = sky(Now::local(y, mo, d, h, mi, s, BA));
@@ -696,13 +721,29 @@ mod tests {
 
     #[test]
     fn sun_times_like_the_script() {
-        // 2026-12-10: amanecer 06:47:24.528 (ToString('fff') trunca), atardecer 18:47:24.528 (hora local)
-        let days = days_from_civil(2026, 12, 10);
-        let (rise, set) = sun_times(days, BA as f64 * 60.0);
-        let rise_ms = ((rise - days as f64 * 86400.0) * 1000.0).floor() as i64;
-        let set_ms = ((set - days as f64 * 86400.0) * 1000.0).floor() as i64;
-        assert_eq!(rise_ms, ((6 * 60 + 47) * 60 + 24) * 1000 + 528);
-        assert_eq!(set_ms, ((18 * 60 + 47) * 60 + 24) * 1000 + 528);
+        // Hora local (ToString('HH:mm:ss.fff') trunca): 2026-12-10 amanecer 05:39:13.704, atardecer
+        // 19:55:35.352; 2026-06-21 08:04:37.850 y 17:45:24.549.
+        let ms = |h: i64, m: i64, s: i64, ms: i64| ((h * 60 + m) * 60 + s) * 1000 + ms;
+        for ((y, mo, d), rise_want, set_want) in [((2026, 12, 10), ms(5, 39, 13, 704), ms(19, 55, 35, 352)), ((2026, 6, 21), ms(8, 4, 37, 850), ms(17, 45, 24, 549))] {
+            let days = days_from_civil(y, mo, d);
+            let (rise, set) = sun_times(days, BA as f64 * 60.0);
+            let rise_ms = ((rise - days as f64 * 86400.0) * 1000.0).floor() as i64;
+            let set_ms = ((set - days as f64 * 86400.0) * 1000.0).floor() as i64;
+            assert!((rise_ms - rise_want).abs() <= 1, "{y}-{mo}-{d} rise {rise_ms} vs {rise_want}");
+            assert!((set_ms - set_want).abs() <= 1, "{y}-{mo}-{d} set {set_ms} vs {set_want}");
+        }
+    }
+
+    /// El dia no dura siempre 12 horas (el error de `[Math]::Min(1, $x)` con enteros).
+    #[test]
+    fn days_follow_the_seasons() {
+        let hours = |y, m, d| {
+            let (rise, set) = sun_times(days_from_civil(y, m, d), BA as f64 * 60.0);
+            (set - rise) / 3600.0
+        };
+        assert!(hours(2026, 12, 21) > 14.0, "{}", hours(2026, 12, 21));
+        assert!(hours(2026, 6, 21) < 10.0, "{}", hours(2026, 6, 21));
+        assert!((hours(2026, 3, 20) - 12.0).abs() < 0.3, "{}", hours(2026, 3, 20));
     }
 
     #[test]
@@ -765,6 +806,27 @@ mod tests {
         }
     }
 
+    /// Las pruebas (advance = false) no tocan la lista; un proceso que ya eligio sigue con esa.
+    #[test]
+    fn choose_writes_the_playlist_only_when_asked() {
+        let dir = std::env::temp_dir().join(format!("etherm-choose-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("splash-seen.txt");
+        let imgs: Vec<String> = ["a.png", "b.png", "c.png"].iter().map(|s| s.to_string()).collect();
+        std::fs::write(&file, "a.png\r\nb.png\r\n").unwrap();
+        assert_eq!(choose(&file, &imgs, None, false, 0), "c.png");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a.png\r\nb.png\r\n");
+        let b = "b.png".to_string();
+        assert_eq!(choose(&file, &imgs, Some(&b), true, 0), "b.png");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a.png\r\nb.png\r\n");
+        assert_eq!(choose(&file, &imgs, None, true, 0), "c.png");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a.png\r\nb.png\r\nc.png\r\n");
+        // Si la que habia elegido ya no esta, elige otra.
+        let gone = "z.png".to_string();
+        assert_ne!(choose(&file, &imgs, Some(&gone), false, 0), "z.png");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn sample() -> Inputs {
         Inputs {
             sys: SysInfo {
@@ -817,7 +879,7 @@ mod tests {
             "\x1b[10;123H\x1b[38;2;251;184;41mRace    \x1b[38;2;252;232;195mWindows 11 Pro\x1b[0m",
             "\x1b[16;123H\x1b[38;2;251;184;41mMind    \x1b[38;2;252;232;195m16 GB\x1b[0m",
             "\x1b[18;123H\x1b[38;2;251;184;41mAwake   \x1b[38;2;252;232;195m0d 4h 35m\x1b[0m",
-            " day 90%\x1b[0m",
+            " day 83%\x1b[0m",
             " lit 2%\x1b[0m",
             " disk 77%\x1b[0m",
             " mem 75%\x1b[0m",

@@ -20,6 +20,7 @@ mod emu;
 mod glyphs;
 mod highlight;
 mod input;
+mod marks;
 mod os;
 mod pty;
 mod render;
@@ -28,6 +29,7 @@ mod sixel;
 mod spare;
 mod splash;
 mod sysinfo;
+mod tabdrag;
 mod trace;
 mod view;
 
@@ -282,8 +284,9 @@ impl App {
         let tabs: Vec<chrome::Tab> = self.tabs.iter().map(|t| chrome::Tab { label: &t.label, alive: t.exited.is_none() }).collect();
         self.chrome.build(&mut self.renderer, &colors, g, &tabs, self.active, maximized, &mut self.quads);
 
-        // Barra de desplazamiento, adentro del panel.
+        // Barra de desplazamiento, adentro del panel; antes, las marcas de prompt (marks.rs).
         let show_bar = offset > 0 || self.tab().scrollbar_until.is_some_and(|t| t > now);
+        self.mark_quads(show_bar, history);
         if show_bar && history > 0 {
             let top0 = self.grid[1] as f32;
             let h = (self.rows as u32 * m.cell_h) as f32;
@@ -806,6 +809,9 @@ impl App {
                     self.set_font();
                     true
                 }
+                // Prompt anterior / siguiente (marcas OSC 133, ver marks.rs); sin marcas va a la shell.
+                (input::VK_UP, false) => self.jump_prompt(true),
+                (input::VK_DOWN, false) => self.jump_prompt(false),
                 (input::VK_UP, true) => self.scroll(Scroll::Delta(1)),
                 (input::VK_DOWN, true) => self.scroll(Scroll::Delta(-1)),
                 (input::VK_HOME, true) => self.scroll(Scroll::Top),
@@ -900,6 +906,7 @@ impl App {
             (0, true, Some(Hit::Tab(i))) => {
                 self.chrome.pressed = None;
                 self.activate(i);
+                self.tab_drag_start(i);
             }
             (0, true, h) => self.chrome.pressed = h,
             (0, false, Some(h)) if self.chrome.pressed == Some(h) => {
@@ -913,6 +920,11 @@ impl App {
     }
 
     fn on_button(&mut self, button: u8, down: bool, x: i32, y: i32) {
+        // Se solto una pestaña que se estaba arrastrando (tabdrag.rs), donde sea.
+        if button == 0 && !down && self.tab_drag_end() {
+            self.render();
+            return;
+        }
         // En la barra, salvo que se este soltando algo que empezo en la terminal.
         let from_grid = !down && (self.mouse.down || self.mouse.reported.is_some());
         if self.in_bar(y) && !from_grid {
@@ -936,6 +948,8 @@ impl App {
             return;
         }
         match (button, down) {
+            // Clic en la marca de un prompt (en el margen): selecciona la salida de ese comando.
+            (0, true) if self.mark_click(x, y) => {}
             (0, true) => {
                 unsafe {
                     SetCapture(self.hwnd);
@@ -997,6 +1011,9 @@ impl App {
 
     fn on_move(&mut self, x: i32, y: i32) {
         self.mouse.pos = (x, y);
+        if self.tab_drag_move(x) {
+            return;
+        }
         // En las pruebas el mouse es de mentira (mensajes): Windows avisaria enseguida que se fue.
         if !test_mode() {
             unsafe {
