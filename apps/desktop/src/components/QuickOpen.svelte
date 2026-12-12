@@ -67,7 +67,9 @@
   function pick(it: Item, files = false) {
     close();
     if (it.kind === "etherm") openEtherm();
-    else if (it.kind === "local") openLocal(it.shell.id);
+    // Las filas de shells son la terminal de Ethereon; la de Etherm, Etherm (asi se elige aca,
+    // aunque Settings mande las pestañas locales a Etherm).
+    else if (it.kind === "local") openLocal(it.shell.id, undefined, "ethereon");
     else if (files && it.host.transport !== "serial") openSftp(it.host.name);
     else openTerminal(it.host.name);
   }

@@ -23,6 +23,8 @@ interface Pane {
   owner: symbol | null;
   /** Lo ultimo que se mando (para no repetir). */
   sent: { rect: string; visible: boolean; holes: string };
+  /** Mediciones seguidas en que se veria pero sigue oculto (ver `SHOW_AFTER`). */
+  pending: number;
   closeTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -67,6 +69,12 @@ function holesOf(el: HTMLElement): EthermRect[] {
   return out;
 }
 
+/** Un panel que pasa a verse (recien abierto, otra pestaña) se muestra despues de esta cantidad
+ *  de mediciones (cuadros) seguidas: asi el WebView ya pinto la vista nueva y la ventana de Etherm
+ *  no aparece un instante encima de lo que se estaba yendo (la barra de Hosts, la otra pestaña).
+ *  Etherm dibuja su primer cuadro aunque este oculto: mostrarlo es inmediato. */
+const SHOW_AFTER = 2;
+
 /** Mide cada panel y manda lo que cambio. Devuelve si mando algo. */
 function sync(): boolean {
   let any = false;
@@ -89,6 +97,11 @@ function sync(): boolean {
         any = true;
       }
     }
+    if (visible && !p.sent.visible && ++p.pending < SHOW_AFTER) {
+      any = true; // sigue midiendo en el proximo cuadro
+      continue;
+    }
+    p.pending = 0;
     if (visible !== p.sent.visible) {
       p.sent.visible = visible;
       api.ethermPaneVisible(p.id, visible).catch(() => {});
@@ -139,6 +152,7 @@ export function claim(
       on,
       owner,
       sent: { rect: sent ? sent.rect.join(",") : "", visible: sent?.visible ?? false, holes: "[]" },
+      pending: 0,
     });
   }
   kick();

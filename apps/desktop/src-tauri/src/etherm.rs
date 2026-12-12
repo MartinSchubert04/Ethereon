@@ -1,7 +1,7 @@
 //! Etherm, la terminal nativa (apps/etherm), adentro de Ethereon: una pestaña como las de
 //! PowerShell o Git Bash, pero dibujada por Etherm. Etherm no recibe nada del vault: solo una
-//! shell local y una carpeta. Desde Ethereon no se abre como ventana aparte: esa se abre desde
-//! su propio exe.
+//! shell local y una carpeta. Desde Ethereon no se abre como ventana aparte (esa se abre desde
+//! su propio exe), salvo la de configurarla (`etherm --settings`, Settings → Etherm).
 //!
 //! Donde esta: al lado de ethereon.exe (el instalador de Ethereon la trae; en desarrollo,
 //! `cargo build -p etherm` la deja en el mismo target/) o la que se instala sola, en
@@ -60,6 +60,15 @@ pub struct EthermInfo {
 #[tauri::command]
 pub fn etherm_info() -> Option<EthermInfo> {
     path().map(|p| EthermInfo { path: p.to_string_lossy().to_string() })
+}
+
+/// Abre la ventana de settings de Etherm (`etherm --settings`): lo que se cambia ahi va a
+/// etherm.toml y lo toman tambien los paneles abiertos. Cerrar settings cierra la ventana.
+#[tauri::command]
+pub fn etherm_settings() -> Result<(), String> {
+    let exe = path().ok_or("Etherm is not installed")?;
+    command(&exe).arg("--settings").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Could not open Etherm: {e}"))?;
+    Ok(())
 }
 
 // ---- protocolo

@@ -13,7 +13,7 @@
   import Logo from "../components/Logo.svelte";
   import { iconOptions } from "../lib/icons";
   import type { LocalShell } from "../lib/api";
-  import { ArrowDownUp, FileInput, FileOutput, FolderInput, FolderOpen, Keyboard, Palette, Play, Power, Shield, ShieldCheck, SquareTerminal, Volume2, VolumeX } from "@lucide/svelte";
+  import { ArrowDownUp, FileInput, FileOutput, FolderInput, FolderOpen, Keyboard, Palette, Play, Power, Shield, ShieldCheck, SlidersHorizontal, SquareTerminal, Volume2, VolumeX } from "@lucide/svelte";
   import { importPick } from "../lib/importer";
   import { INCLUDED, ptToPx, systemFonts, wtFont, type WtFont } from "../lib/termfonts";
   import {
@@ -566,9 +566,13 @@
             />
             <span class="hint">
               {localEngine === "etherm"
-                ? "PowerShell, Command Prompt, Git Bash and WSL tabs are drawn by Etherm, the native terminal. Its settings open with Ctrl , inside the tab."
+                ? "Local tabs opened with Ctrl Shift T or the global hotkey are drawn by Etherm, the native terminal. In New tab, the PowerShell, Command Prompt, Git Bash and WSL rows use Ethereon's terminal and the Etherm row opens Etherm."
                 : "PowerShell, Command Prompt, Git Bash and WSL tabs use Ethereon's terminal. New tab still has an Etherm row."}
             </span>
+          </div>
+          <div class="field">Etherm settings
+            <div><button class="btn" onclick={() => attempt(() => api.ethermSettings())}><SlidersHorizontal size={14} />Open Etherm settings</button></div>
+            <span class="hint">Opens in its own window. Changes apply to the Etherm tabs right away. Ctrl , inside an Etherm tab opens them too.</span>
           </div>
         </div>
         <div class="faint small ellipsis" title={etherm.path}>{etherm.path}</div>

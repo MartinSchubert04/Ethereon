@@ -8,7 +8,7 @@
   import { app, closeMember, closeTab, leaving, toast, type TermTab } from "../lib/state.svelte";
   import { closeLeaf } from "../lib/tiles.svelte";
   import { cwdWatcher } from "../lib/cwd";
-  import { claim, close, forget, hereAlready, rectOf, release, visibleOf, windowActive } from "../lib/etherm.svelte";
+  import { claim, close, forget, hereAlready, rectOf, release, windowActive } from "../lib/etherm.svelte";
 
   let { tab, active, bare = false, shown = active }: { tab: TermTab; active: boolean; bare?: boolean; shown?: boolean } = $props();
 
@@ -110,7 +110,9 @@
     why = "";
     const m = me();
     const rect = rectOf(el);
-    const visible = visibleOf(el, shown);
+    // Se abre (o se muda) oculto: lo muestra la medicion de lib/etherm cuando la interfaz ya
+    // pinto esta caja (ver SHOW_AFTER).
+    const visible = false;
     if (m.eid) {
       const eid = m.eid;
       // De otro panel de esta ventana: ya esta aca, solo cambia de caja.
@@ -226,5 +228,12 @@
   }
   .state.faint {
     color: var(--text-3);
+    /* Lo comun es que Etherm tape esto en unos cuadros: el texto sale solo si tarda. */
+    animation: late 0.15s 0.4s both;
+  }
+  @keyframes late {
+    from {
+      opacity: 0;
+    }
   }
 </style>
