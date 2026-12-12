@@ -567,6 +567,13 @@ impl App {
             self.save_now();
         }
         drop(d);
+        // `etherm --settings`: la ventana era solo para esto.
+        if self.settings_only {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
+            }
+            return;
+        }
         self.renderer.ui_grow(false);
         unsafe {
             windows::Win32::UI::Shell::DragAcceptFiles(self.hwnd, false);

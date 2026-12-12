@@ -52,6 +52,7 @@ etherm powershell       Windows PowerShell 5.1
 etherm -- prog args     any other program
 etherm --cwd C:\dir     start in that folder (combines with any of the above)
 etherm --hud            start with the performance panel on
+etherm --settings       a window with only the settings open (Sample on); closing settings closes it (Ethereon's Settings → Etherm opens this)
 etherm --resident       keep a hidden, ready Etherm: the next `etherm` opens in ~22 ms, the hotkey in ~4 ms (~310 MB)
 etherm --resident=off   close it
 etherm --autostart=on   start `etherm --resident` at logon (HKCU Run value "Etherm"); =off removes it
@@ -304,7 +305,9 @@ file, Etherm behaves as before; the extras below start off.
   (`warn_dangerous`: sudo, su, rm -rf, dd, mkfs, shutdown, reboot, `reload`, `write erase`, `erase
   startup-config`, `delete flash:`, Remove-Item -Recurse, Stop-Computer, kubectl delete...) or your
   `warn_regex`. The question is a bar at the top: Enter pastes, Esc cancels. `trim_final_newline`,
-  `strip_controls`, and `bracketed = false` for shells that mishandle it.
+  `strip_controls`, and `bracketed = false` for shells that mishandle it. With an image and no text on
+  the clipboard, Ctrl+V sends `image` (`"alt-v"` by default, how Claude Code pastes images on Windows;
+  `"ctrl-v"` or `"none"`).
 - **Bell** (`[bell]`): flash and taskbar blink as before, plus `sound` and `background_tabs`.
 - **Commands** (`[commands]`, needs OSC 133 `C` and `D`, which oh-my-posh sends): `show_time = "last"`
   or `"all"` writes how long each command took at the right of its prompt line ("2.3 s", in red "exit 1

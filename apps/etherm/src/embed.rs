@@ -629,6 +629,7 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         look_profile: None,
         dropdown: false,
         comparing: false,
+        settings_only: false,
         embed: Some(Pane { id, visible, drawn: false, stale: false, orphan: false, quiet_focus: false, cwd: None, title: None }),
     };
     let app = Rc::new(RefCell::new(app));

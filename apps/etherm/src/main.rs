@@ -253,6 +253,9 @@ struct App {
     /// Es un panel de modo embed (embed.rs): una sola pestaña, sin barra ni marco, adentro de una
     /// ventana de Ethereon.
     embed: Option<embed::Pane>,
+    /// `etherm --settings`: la ventana es solo para configurar (Ethereon, Settings → Etherm);
+    /// cerrar settings la cierra.
+    settings_only: bool,
 }
 
 /// Duracion de un refresco del monitor de la ventana, segun su modo de video; 60 Hz si no se puede
@@ -2255,6 +2258,11 @@ fn run() -> Result<(), String> {
     }
     // Etherm tampoco: en bateria Windows le baja la velocidad a lo que no esta en primer plano.
     pty::full_speed(std::process::id());
+    // Ctrl+C prendido para las shells: si quien abrio Etherm lo tenia apagado (un proceso de otro
+    // grupo, un script, Claude Code), las shells lo heredaban y Ctrl+C no cortaba lo que corria (`ping -t`).
+    unsafe {
+        let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(None, false);
+    }
     // etherm [shell] [--cwd carpeta]
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // --embed <hwnd>: paneles adentro de Ethereon, manejados por stdin / stdout (embed.rs).
@@ -2271,6 +2279,10 @@ fn run() -> Result<(), String> {
     }
     // --hud: arranca con el panel de rendimiento (Ctrl+Shift+F12 lo prende y apaga).
     let hud = args.iter().position(|a| a == "--hud").map(|i| args.remove(i)).is_some();
+    // --settings: una ventana con settings abierto y la muestra fija en la grilla; cerrar settings
+    // la cierra (el boton de Settings → Etherm de Ethereon). Lo que se cambia se guarda en
+    // etherm.toml y lo toman tambien las pestañas de Etherm abiertas en Ethereon.
+    let settings_only = args.iter().position(|a| a == "--settings").map(|i| args.remove(i)).is_some();
     // --print-config [--defaults] [archivo]: la referencia comentada de etherm.toml (con los valores
     // de ahora o los por defecto) al archivo o a la salida; no hace nada mas. PowerShell no redirige
     // la salida de una app de ventana (`> archivo` queda vacio): por eso el archivo.
@@ -2313,7 +2325,7 @@ fn run() -> Result<(), String> {
         if !spare::serve(WM_SPARE, test_mode()) {
             return Ok(()); // ya hay uno
         }
-    } else if args.is_empty() && cwd.is_none() && !hud && std::env::var_os("ETHERM_NO_SPARE").is_none() {
+    } else if args.is_empty() && cwd.is_none() && !hud && !settings_only && std::env::var_os("ETHERM_NO_SPARE").is_none() {
         let req = spare::Request { test: test_mode(), trace: std::env::var_os("ETHERM_STARTUP_TRACE"), quit: false };
         if spare::hand_off(&req) {
             trace::mark("handed-off");
@@ -2343,7 +2355,7 @@ fn run() -> Result<(), String> {
     // crea mientras tanto y el primer cuadro sale apenas esta el renderer.
     // 1. Splash de athanor en otro hilo (ver splash.rs); la shell lo espera para abrir debajo.
     let cwd = start_dir(&loaded.cfg, &shell, cwd);
-    let splash_on = loaded.cfg.startup.splash != config::sections::window::Splash::Off;
+    let splash_on = loaded.cfg.startup.splash != config::sections::window::Splash::Off && !settings_only;
     let splash = splash_on.then(|| splash::start(&shell, cwd.as_deref(), style.cols, style.rows));
     // 2. La shell de la primera pestaña: avisa a la ventana cuando exista (Target).
     let target = Target::later();
@@ -2482,6 +2494,7 @@ fn run() -> Result<(), String> {
         dropdown: false,
         comparing: false,
         embed: None,
+        settings_only,
     };
     let frame_timer = app.frame_timer;
     trace::mark("app-ready");
@@ -2506,6 +2519,15 @@ fn run() -> Result<(), String> {
             }
             a.on_size()
         });
+        if settings_only {
+            with_app_for(hwnd, |a| {
+                a.settings_open(None);
+                if let Some(d) = a.drawer.as_mut() {
+                    d.sample = true;
+                }
+                a.render();
+            });
+        }
         let _ = SetTimer(Some(hwnd), TIMER_BLINK, view::blink_ms(), None);
         let _ = SetTimer(Some(hwnd), TIMER_TICK, 250, None);
         // Solo en las pruebas: abrir settings o la paleta al arrancar (ETHERM_TEST_OPEN=settings,

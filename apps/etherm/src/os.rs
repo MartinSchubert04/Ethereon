@@ -4,7 +4,7 @@
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
-use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, SW_SHOWNORMAL};
@@ -50,6 +50,17 @@ pub fn paste(hwnd: HWND) -> Option<String> {
         })();
         let _ = CloseClipboard();
         out
+    }
+}
+
+/// El portapapeles tiene una imagen (captura, imagen copiada del navegador): bitmap, DIB o PNG.
+pub fn clipboard_has_image() -> bool {
+    const CF_BITMAP: u32 = 2;
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
+    unsafe {
+        let png = RegisterClipboardFormatW(windows::core::w!("PNG"));
+        [CF_BITMAP, CF_DIB, CF_DIBV5, png].iter().any(|&f| f != 0 && IsClipboardFormatAvailable(f).is_ok())
     }
 }
 

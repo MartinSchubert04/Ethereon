@@ -53,6 +53,15 @@ choice! {
 }
 
 choice! {
+    /// Pegar sin texto pero con una imagen en el portapapeles: la tecla que se manda a la aplicacion.
+    pub enum PasteImage {
+        AltV = "alt-v" "Send Alt+V (Claude Code pastes the image)",
+        CtrlV = "ctrl-v" "Send Ctrl+V",
+        Nothing = "none" "Nothing",
+    }
+}
+
+choice! {
     /// Lo que hace la etiqueta tipeada en el modo pistas (con Shift, pegar; con Alt, abrir).
     pub enum HintAction {
         Copy = "copy" "Copy",
@@ -117,6 +126,8 @@ settings! {
             "Drop the final newline", "A copied line that ends in a newline is pasted without it, so it does not run by itself.";
         strip_controls: bool = false, Kind::Bool, apply NONE,
             "Remove control characters", "Besides escape, remove every other control character (except tab and newlines) from pasted text.";
+        image: PasteImage = PasteImage::AltV, Kind::Choice(PasteImage::CHOICES), apply NONE,
+            "Paste an image", "When the clipboard has an image and no text, Ctrl+V sends this key so the app reads the image itself (Claude Code on Windows pastes images with Alt+V).";
     }
 
     /// [highlight]

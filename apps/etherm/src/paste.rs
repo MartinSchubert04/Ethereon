@@ -6,18 +6,29 @@
 //! comandos riesgosos (sudo, rm -rf, reload, write erase...) o lo que coincida con una expresion
 //! del usuario (la pregunta es una barra en la grilla, hints.rs: Enter pega, Esc no); sacar el
 //! salto de linea final (una linea copiada no se ejecuta sola) y los demas caracteres de control.
+//!
+//! Sin texto pero con una imagen en el portapapeles, Ctrl+V manda la tecla de `[paste] image`
+//! (Alt+V por defecto): la aplicacion lee la imagen ella misma (Claude Code en Windows pega
+//! imagenes con Alt+V; Ctrl+V es la de pegar texto, que toma la terminal).
 
 use std::sync::OnceLock;
 
 use alacritty_terminal::term::TermMode;
 
-use crate::config::sections::terminal::{Paste, WarnLines};
+use crate::config::sections::terminal::{Paste, PasteImage, WarnLines};
 use crate::hints::Hints;
 use crate::{input, os, App};
 
 impl App {
     pub(crate) fn paste(&mut self) {
-        let Some(text) = os::paste(self.hwnd) else { return };
+        let Some(text) = os::paste(self.hwnd) else {
+            if self.tab().v.search.is_none() && os::clipboard_has_image() {
+                if let Some(key) = image_key(self.cfg.paste.image) {
+                    self.write(key);
+                }
+            }
+            return;
+        };
         if self.search_paste(&text) {
             return;
         }
@@ -49,6 +60,15 @@ impl App {
     /// La aplicacion pidio marcas de pegado y la config las deja.
     fn bracketed(&self) -> bool {
         self.cfg.paste.bracketed && self.tab().emu.lock().unwrap().term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+}
+
+/// Lo que se manda a la aplicacion al pegar una imagen (`[paste] image`).
+pub fn image_key(k: PasteImage) -> Option<&'static [u8]> {
+    match k {
+        PasteImage::AltV => Some(b"\x1bv"),
+        PasteImage::CtrlV => Some(b"\x16"),
+        PasteImage::Nothing => None,
     }
 }
 
