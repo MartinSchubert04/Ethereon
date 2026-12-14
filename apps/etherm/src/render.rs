@@ -756,6 +756,22 @@ impl Renderer {
                 // Una letra de una celda que sale del respaldo de Windows mas ancha que la celda (el
                 // signo de reemplazo de Segoe UI Symbol, que deja una UTF-8 rota): achicada hasta
                 // entrar, centrada en el alto. Si no, el recorte de la celda dejaba media letra.
+                let icon = if wide || !icon_candidate(&text) {
+                    None
+                } else {
+                    let c = text.chars().next().unwrap_or(' ');
+                    ink(&self.dwrite, &t, fmt).and_then(|(l, r)| icon_fit(c, l, r, m.cell_w as f32))
+                };
+                if let Some((sx, sy, tx)) = icon {
+                    // La tinta centrada (y achicada si no entra); el alto, desde el centro de la celda.
+                    let cy = rect.top + m.cell_h as f32 / 2.0;
+                    self.d2d.SetTransform(&windows_numerics::Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: rect.left * (1.0 - sx) + tx, M32: cy * (1.0 - sy) });
+                    let r = D2D_RECT_F { right: rect.left + 4.0 * w as f32 / sx, ..rect };
+                    self.d2d.DrawText(&t, fmt, &r, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+                    self.d2d.SetTransform(&windows_numerics::Matrix3x2::identity());
+                    self.d2d.PopAxisAlignedClip();
+                    continue;
+                }
                 let fit = if wide || !fit_candidate(&text) { 1.0 } else { fit_scale(advance(&self.dwrite, &t, fmt), m.cell_w as f32) };
                 if fit < 1.0 {
                     let cy = rect.top + m.cell_h as f32 / 2.0;
@@ -904,6 +920,32 @@ fn fit_candidate(text: &str) -> bool {
     v > 0x7F && !(0xE000..=0xF8FF).contains(&v) && v < 0xF0000
 }
 
+/// Los iconos que salen de Symbols Nerd Font Mono: el unicode-range de Ethereon (term-fonts.css).
+const NERD: [(u32, u32); 6] = [(0x23FB, 0x23FE), (0x2665, 0x2665), (0x26A1, 0x26A1), (0x2B58, 0x2B58), (0xE000, 0xF8FF), (0xF0000, 0xFFFFD)];
+
+/// Si `text` es un solo icono de Nerd Font (ver `icon_fit`).
+fn icon_candidate(text: &str) -> bool {
+    let mut it = text.chars();
+    let (Some(c), None) = (it.next(), it.next()) else { return false };
+    NERD.iter().any(|&(a, b)| (a..=b).contains(&(c as u32)))
+}
+
+/// Donde va un icono cuya tinta (de `l` a `r` pixeles desde el borde izquierdo) se sale de una
+/// celda de `cell_w`: escala horizontal, vertical y corrimiento en x. Symbols Nerd Font Mono avanza
+/// 1 em y la celda tiene 0,6 (JetBrains Mono) o 0,5 (PxPlus): sin esto el recorte de la celda dejaba
+/// la mitad izquierda (la rama de git salia como una barra y el gato de GitHub como un parentesis).
+/// La tinta queda centrada y, si no entra, achicada; los separadores de powerline (E0B0-E0D7) se
+/// angostan sin cambiar el alto, para que sigan pegados arriba y abajo. `None` si ya entra.
+fn icon_fit(c: char, l: f32, r: f32, cell_w: f32) -> Option<(f32, f32, f32)> {
+    if l >= -0.5 && r <= cell_w + 0.5 {
+        return None;
+    }
+    let ink = (r - l).max(1.0);
+    let s = (cell_w / ink).min(1.0);
+    let sy = if (0xE0B0..=0xE0D7).contains(&(c as u32)) { 1.0 } else { s };
+    Some((s, sy, (cell_w - ink * s) / 2.0 - l * s))
+}
+
 /// Escala para que un avance de `adv` pixeles entre en la celda: 1 si entra o pasa el borde hasta
 /// la mitad de una celda (con xterm la celda es el avance redondeado para abajo: todas pasan un
 /// poco, ≡ del respaldo un 27 %; esas se ven como siempre).
@@ -923,6 +965,16 @@ unsafe fn advance(dw: &IDWriteFactory2, t: &[u16], fmt: &IDWriteTextFormat) -> f
         return 0.0;
     }
     tm.widthIncludingTrailingWhitespace
+}
+
+/// Donde empieza y termina la tinta de `t` con el formato (con el respaldo), en pixeles desde el
+/// origen. `None` si no se puede medir.
+unsafe fn ink(dw: &IDWriteFactory2, t: &[u16], fmt: &IDWriteTextFormat) -> Option<(f32, f32)> {
+    const W: f32 = 4096.0;
+    let l = dw.CreateTextLayout(t, fmt, W, 1024.0).ok()?;
+    let o = l.GetOverhangMetrics().ok()?;
+    // Lo que la tinta se sale de la caja del layout (alineado a la izquierda, de `W` de ancho).
+    Some((-o.left, W + o.right))
 }
 
 /// Las familias monoespaciadas instaladas, con las que vienen adentro primero (JetBrains Mono),
@@ -1357,7 +1409,7 @@ unsafe fn make_fonts(dw: &IDWriteFactory2, emb: Option<&Embedded>, style: &Style
     for (f, coll) in list.iter().skip(1) {
         // Symbols Nerd Font Mono solo para los iconos, con el unicode-range de Ethereon
         // (term-fonts.css): trae tambien flechas y signos (❯) que alla salen de otra fuente.
-        let nerd = [(0x23FB, 0x23FE), (0x2665, 0x2665), (0x26A1, 0x26A1), (0x2B58, 0x2B58), (0xE000, 0xF8FF), (0xF0000, 0xFFFFD)].map(|(first, last)| DWRITE_UNICODE_RANGE { first, last });
+        let nerd = NERD.map(|(first, last)| DWRITE_UNICODE_RANGE { first, last });
         let ranges: &[DWRITE_UNICODE_RANGE] = if f == "Symbols Nerd Font Mono" { &nerd } else { &range };
         let scale = if style.xterm {
             1.0
@@ -1482,6 +1534,43 @@ mod tests {
         let f = gsub_features(&t);
         assert_eq!(f, [("ss02".to_string(), "Stylistic set 2".to_string()), ("zero".to_string(), "Slashed zero".to_string())]);
         assert!(gsub_features(&[0, 1]).is_empty());
+    }
+
+    #[test]
+    fn nerd_icons_fit_their_cell() {
+        assert!(icon_candidate("\u{E0A0}") && icon_candidate("\u{F408}") && icon_candidate("\u{F0001}") && icon_candidate("\u{26A1}"));
+        assert!(!icon_candidate("a") && !icon_candidate("\u{276F}") && !icon_candidate("\u{E0A0}a"));
+        // Ya entra: igual.
+        assert_eq!(icon_fit('\u{E0A0}', 2.0, 8.0, 10.0), None);
+        // Tinta de 6 que empieza en 5 (se sale): centrada sin achicar.
+        assert_eq!(icon_fit('\u{E0A0}', 5.0, 11.0, 10.0), Some((1.0, 1.0, -3.0)));
+        // Tinta de 20 en una celda de 10: a la mitad, de borde a borde.
+        assert_eq!(icon_fit('\u{F408}', 0.0, 20.0, 10.0), Some((0.5, 0.5, 0.0)));
+        // Powerline: mas angosto, el mismo alto.
+        assert_eq!(icon_fit('\u{E0B0}', 0.0, 20.0, 10.0), Some((0.5, 1.0, 0.0)));
+        unsafe {
+            let dw: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            let emb = embedded(&dw);
+            let style = crate::config::Style {
+                palette: crate::config::schemes::ETHEREON_NEOVIM.palette(),
+                fonts: vec!["JetBrains Mono".into(), "Symbols Nerd Font Mono".into()],
+                size_pt: 9.75,
+                aliased: false,
+                xterm: true,
+                cols: 80,
+                rows: 24,
+                font_x: Default::default(),
+            };
+            let f = make_fonts(&dw, emb.as_ref(), &style, 96).unwrap();
+            let cell = f.metrics.cell_w as f32;
+            // El gato de GitHub de Symbols Nerd Font Mono mide 1 em: pasa la celda de 0,6 em.
+            let s: Vec<u16> = "\u{F408}".encode_utf16().collect();
+            let (l, r) = ink(&dw, &s, &f.formats[0]).unwrap();
+            assert!(r > cell + 1.0, "{l} {r} {cell}");
+            let (sx, _, tx) = icon_fit('\u{F408}', l, r, cell).unwrap();
+            let (a, b) = (l * sx + tx, r * sx + tx);
+            assert!(a >= -0.01 && b <= cell + 0.01, "{a} {b} {cell}");
+        }
     }
 
     #[test]
