@@ -1228,6 +1228,7 @@ impl App {
             }
             Btn::ImportScheme => self.import_dialog(),
             Btn::ImportWt => self.import_wt(),
+            Btn::PickPrompt => self.pick_prompt(),
             Btn::AddSend => {
                 let i = self.drawer.as_ref().map(|d| d.sel).unwrap_or(0);
                 self.start_record(i, Recording::Send);
@@ -2190,14 +2191,54 @@ impl App {
             self.drawer_message(Some("Import: file dialogs are off in test mode.".into()));
             return;
         }
-        if let Some(path) = crate::os_open_file(self.hwnd) {
+        if let Some(path) = crate::os_open_file(self.hwnd, crate::FILTER_SCHEMES) {
             self.import_files(&[path]);
         }
+    }
+
+    /// "Choose an oh-my-posh config file": el dialogo de abrir archivo, y ese archivo pasa a ser el
+    /// prompt (`engine = "file"`).
+    fn pick_prompt(&mut self) {
+        if crate::test_mode() {
+            self.drawer_message(Some("Prompt file: file dialogs are off in test mode.".into()));
+            return;
+        }
+        if let Some(path) = crate::os_open_file(self.hwnd, crate::FILTER_OMP) {
+            self.use_prompt_file(&path);
+        }
+    }
+
+    /// Un archivo de oh-my-posh (elegido o soltado en la ventana) pasa a ser el prompt, si se puede
+    /// leer como tal.
+    pub(crate) fn use_prompt_file(&mut self, path: &std::path::Path) {
+        match prompt::read_json(path) {
+            Ok(j) if j.get("blocks").is_some_and(|b| b.is_array()) => {
+                let p = path.to_string_lossy().into_owned();
+                self.commit("", move |c| {
+                    c.prompt.engine = crate::config::sections::shell::Engine::File;
+                    c.prompt.config = p;
+                    Ok(())
+                });
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.drawer_message(Some(format!("The prompt is now {name}.")));
+            }
+            Ok(_) => self.drawer_message(Some(format!("{}: not an oh-my-posh config (it has no \"blocks\").", path.display()))),
+            Err(e) => self.drawer_message(Some(e)),
+        }
+        self.render();
     }
 
     /// Importa archivos de esquemas (el dialogo o soltarlos en la ventana): los guarda en
     /// `schemes/` y elige el primero.
     pub(crate) fn import_files(&mut self, paths: &[std::path::PathBuf]) {
+        // Una config de oh-my-posh (`.omp.json`, o un JSON con `blocks`) no es un esquema: es el prompt.
+        if let [p] = paths {
+            let is_omp = p.to_string_lossy().to_ascii_lowercase().ends_with(".omp.json") || prompt::read_json(p).is_ok_and(|j| j.get("blocks").is_some_and(|b| b.is_array()));
+            if is_omp {
+                self.use_prompt_file(p);
+                return;
+            }
+        }
         let Some(dir) = config::config_dir() else { return };
         let mut ids = Vec::new();
         let mut errs = Vec::new();
@@ -2362,9 +2403,20 @@ fn prompt_job(d: &mut Drawer, cfg: &Config, pal: &config::Palette, cwd: Option<S
     use std::hash::{Hash, Hasher};
     let Some(dir) = shell::dir() else { return };
     let paths = prompt::Paths::from_env(dir);
+    let cwd = cwd.map(std::path::PathBuf::from).filter(|p| p.is_dir()).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+    // Sin oh-my-posh, el prompt de PowerShell (no hay nada que pedir).
+    if !prompt::uses_omp(cfg) {
+        let plain = prompt::plain(&cwd);
+        if d.prompt.as_ref() != Some(&plain) {
+            d.prompt = Some(plain);
+            d.sample_emu = None;
+        }
+        d.prompt_key = 0;
+        d.prompt_job = None;
+        return;
+    }
     let Ok(base) = prompt::base(cfg, &paths) else { return };
     let json = prompt::generate(cfg, pal, base);
-    let cwd = cwd.map(std::path::PathBuf::from).filter(|p| p.is_dir()).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     serde_json::to_string(&json).unwrap_or_default().hash(&mut h);
     cwd.hash(&mut h);

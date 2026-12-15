@@ -51,7 +51,7 @@ pub fn depends_on_style(cfg: &Config) -> bool {
 
 /// Los textos de `etherm.ps1` y `etherm.omp.json` para la config (`None`: el archivo no va).
 pub fn generate(cfg: &Config, pal: &Palette, paths: &prompt::Paths) -> Result<(Option<String>, Option<String>), String> {
-    let omp = if prompt::needed(cfg) {
+    let omp = if prompt::needed(cfg) && prompt::uses_omp(cfg) {
         let j = prompt::generate(cfg, pal, prompt::base(cfg, paths)?);
         let mut t = serde_json::to_string_pretty(&j).map_err(|e| e.to_string())?;
         t.push('\n');
@@ -72,13 +72,14 @@ pub fn generate(cfg: &Config, pal: &Palette, paths: &prompt::Paths) -> Result<(O
 /// Escribe los archivos de `cfg` en `paths.shell`. `live`: lo pide un cambio con Etherm abierto;
 /// sin opciones queda un `etherm.ps1` que solo deshace (las sesiones abiertas pueden tener algo
 /// puesto). Al arrancar (`live = false`) sin opciones se borran: ninguna sesion nueva hace nada.
-fn write_to(cfg: &Config, pal: &Palette, paths: &prompt::Paths, live: bool) -> Result<(), String> {
+fn write_to(cfg: &Config, pal: &Palette, paths: &prompt::Paths, live: bool) -> Result<bool, String> {
     let script_path = paths.shell.join(SCRIPT);
     let (script, omp) = generate(cfg, pal, paths)?;
     let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let mut changed = false;
     match &omp {
         Some(t) => {
-            prompt::write_if_changed(&paths.out(), t).map_err(|e| io(&paths.out(), e))?;
+            changed |= prompt::write_if_changed(&paths.out(), t).map_err(|e| io(&paths.out(), e))?;
         }
         None if !live => {
             let _ = std::fs::remove_file(paths.out());
@@ -87,11 +88,11 @@ fn write_to(cfg: &Config, pal: &Palette, paths: &prompt::Paths, live: bool) -> R
     }
     match script {
         Some(s) => {
-            prompt::write_if_changed(&script_path, &s).map_err(|e| io(&script_path, e))?;
+            changed |= prompt::write_if_changed(&script_path, &s).map_err(|e| io(&script_path, e))?;
         }
         None if live && script_path.exists() => {
             let s = psreadline::script(cfg, pal, None);
-            prompt::write_if_changed(&script_path, &s).map_err(|e| io(&script_path, e))?;
+            changed |= prompt::write_if_changed(&script_path, &s).map_err(|e| io(&script_path, e))?;
         }
         None => {
             if script_path.exists() {
@@ -99,7 +100,7 @@ fn write_to(cfg: &Config, pal: &Palette, paths: &prompt::Paths, live: bool) -> R
             }
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Al arrancar (en el hilo que lee la config, antes de abrir la shell): deja los archivos al dia
@@ -119,12 +120,13 @@ pub fn sync(cfg: &Config, pal: &Palette) {
 }
 
 /// Escribe `shell/etherm.ps1` (y `etherm.omp.json`) para `cfg`. La llama `App::apply` cuando cambia
-/// una opcion con `apply SHELL` (o el estilo, ver `depends_on_style`).
-pub fn write(cfg: &Config) -> std::io::Result<()> {
-    let Some(d) = dir() else { return Ok(()) };
+/// una opcion con `apply SHELL` (o el estilo, ver `depends_on_style`), y la recarga cuando cambia el
+/// archivo de oh-my-posh de `engine = "file"`. Devuelve si cambio alguno.
+pub fn write(cfg: &Config) -> std::io::Result<bool> {
+    let Some(d) = dir() else { return Ok(false) };
     let script = d.join(SCRIPT);
     if !any(cfg) && !script.exists() {
-        return Ok(());
+        return Ok(false);
     }
     let pal = crate::config::presets::resolve(cfg, &crate::config::presets::Env::from_env()).style.palette;
     write_to(cfg, &pal, &prompt::Paths::from_env(d), true).map_err(std::io::Error::other)
@@ -313,6 +315,11 @@ mod tests {
                 c
             }),
             ("all", all),
+            ("off", {
+                let mut c = Config::default();
+                c.prompt.engine = crate::config::sections::shell::Engine::Off;
+                c
+            }),
         ]
     }
 
@@ -329,6 +336,10 @@ mod tests {
             let out = p.out().to_string_lossy().into_owned();
             let script = script.unwrap().replace(&psreadline::quote(&out), "'<shell>\\etherm.omp.json'");
             assert!(!script.contains("if (-not $global:__etherm) { return }"));
+            // Sin oh-my-posh no hay archivo de prompt, y el script corre antes del primer prompt.
+            if name == "off" {
+                assert!(omp.is_none() && script.contains("$plain = $true") && !script.contains("Etherm.Apply"), "{script}");
+            }
             let mut files = vec![(format!("{name}.ps1"), script)];
             if let Some(o) = omp {
                 files.push((format!("{name}.omp.json"), o));
@@ -343,6 +354,33 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(p.themes.parent().unwrap());
+    }
+
+    /// `engine = "file"`: el prompt sale del archivo del usuario (que no se toca), con las opciones
+    /// encima; los segmentos que Etherm solo agrega (os, root) no se le sacan. Sin archivo, el error
+    /// lo dice.
+    #[test]
+    fn prompt_from_a_file() {
+        use crate::config::sections::shell::Engine;
+        let p = paths("file");
+        let mine = p.themes.join("mine.omp.json");
+        let text = r#"{"blocks":[{"type":"prompt","alignment":"left","segments":[{"type":"os","style":"plain","template":"{{ .Icon }} "},{"type":"path","style":"plain","template":"{{ .Path }} "},{"type":"git","style":"plain","template":"{{ .HEAD }}"}]}],"version":3}"#;
+        std::fs::write(&mine, text).unwrap();
+        let mut cfg = Config::default();
+        cfg.prompt.engine = Engine::File;
+        assert!(generate(&cfg, &ETHEREON_NEOVIM.palette(), &p).unwrap_err().contains("Prompt file"));
+        cfg.prompt.config = mine.to_string_lossy().into_owned();
+        cfg.prompt_show.git = false;
+        let (script, omp) = generate(&cfg, &ETHEREON_NEOVIM.palette(), &p).unwrap();
+        let j: serde_json::Value = serde_json::from_str(&omp.unwrap()).unwrap();
+        let kinds: Vec<&str> = j["blocks"][0]["segments"].as_array().unwrap().iter().map(|s| s["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["os", "path"]);
+        assert!(script.unwrap().contains("$plain = $false"));
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), text);
+        // El archivo se vigila con etherm.toml.
+        let l = crate::config::resolve_with(&crate::config::presets::Env::default(), cfg);
+        assert!(l.watch.stamp().len() == 1 && l.watch.stamp()[0].is_some());
         let _ = std::fs::remove_dir_all(p.themes.parent().unwrap());
     }
 
@@ -361,6 +399,9 @@ mod tests {
             std::fs::write(&f, s).unwrap();
             files.push(f);
         }
+        let load = p.shell.join("load-time.ps1");
+        std::fs::write(&load, crate::pty::LOAD_TIME).unwrap();
+        files.push(load);
         let check = "$bad = 0; foreach ($f in $args) { $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$e); foreach ($x in $e) { $bad++; Write-Output \"$f $($x.Extent.StartLineNumber): $($x.Message)\" } }; exit $bad";
         let script = p.shell.join("check.ps1");
         std::fs::write(&script, check).unwrap();

@@ -4,7 +4,10 @@
 //! - Base: el tema del usuario (`~/.posh/themes/athanor.omp.json`, o `illusi0n` si ese es el tema de
 //!   athanor, como elige el perfil), que nunca se toca, o con `engine = "custom"` la copia de Etherm
 //!   `shell/prompt.omp.json` (se hace del tema la primera vez; es del usuario: el editor de segmentos,
-//!   `PromptDoc`, y las ediciones a mano cambian esa).
+//!   `PromptDoc`, y las ediciones a mano cambian esa). Con `engine = "file"`, cualquier config de
+//!   oh-my-posh del usuario (`[prompt] config`, que tampoco se toca y se vigila como etherm.toml).
+//!   Con `engine = "off"` no hay oh-my-posh: no se genera nada y `etherm.ps1` pone el prompt de
+//!   PowerShell (`runtime.ps1`).
 //! - Encima, las opciones de `[prompt]`, `[prompt.show]` y `[prompt.colors]` (`generate`), y sale
 //!   `shell/etherm.omp.json`, el que carga la shell. Sin ninguna opcion y con el tema, no se genera
 //!   nada: el perfil sigue con su prompt.
@@ -114,12 +117,33 @@ pub fn customize(paths: &Paths) -> Result<PathBuf, String> {
     Ok(copy)
 }
 
+/// El archivo de oh-my-posh de `engine = "file"` (`[prompt] config`, con `~` y `%VARIABLES%`).
+pub fn config_file(cfg: &Config) -> Result<PathBuf, String> {
+    let c = cfg.prompt.config.trim();
+    if c.is_empty() {
+        return Err("Pick the oh-my-posh config file (Prompt file).".into());
+    }
+    Ok(crate::pty::expand(c))
+}
+
+/// Hay oh-my-posh (con `engine = "off"` la shell usa el prompt de PowerShell).
+pub fn uses_omp(cfg: &Config) -> bool {
+    cfg.prompt.engine != Engine::Off
+}
+
 /// La config de oh-my-posh de la que se parte.
 pub fn base(cfg: &Config, paths: &Paths) -> Result<J, String> {
     match cfg.prompt.engine {
         Engine::Theme => read_json(&paths.theme()),
         Engine::Custom => read_json(&customize(paths)?),
+        Engine::File => read_json(&config_file(cfg)?),
+        Engine::Off => Err("The prompt is off (PowerShell's own).".into()),
     }
+}
+
+/// Lo que dibuja PowerShell sin oh-my-posh (`engine = "off"`), para la muestra de settings.
+pub fn plain(cwd: &Path) -> Rendered {
+    Rendered { primary: format!("PS {}> ", cwd.display()).into_bytes(), right: Vec::new(), transient: Vec::new() }
 }
 
 /// Un segmento que Etherm sabe agregar: la opcion de `[prompt.show]`, el tipo de oh-my-posh, si va a
@@ -154,6 +178,9 @@ pub static CATALOG: &[Kind] = &[
     Kind { show: "battery", kind: "battery", right: true, template: "{{ if not .Error }}\u{f240} {{ .Percentage }}% {{ end }}", color: "p:dim" },
     Kind { show: "sysinfo", kind: "sysinfo", right: true, template: "\u{f2db} {{ round .PhysicalPercentUsed .Precision }}% ", color: "p:dim" },
 ];
+
+/// Las opciones de `[prompt.show]` que empiezan prendidas (los segmentos del tema).
+const THEME_KINDS: [&str; 8] = ["user", "path", "git", "python", "node", "status", "duration", "time"];
 
 fn shown(s: &PromptShow, key: &str) -> bool {
     match key {
@@ -222,8 +249,10 @@ fn has_palette_key(j: &J, key: &str) -> bool {
 pub fn generate(cfg: &Config, pal: &Palette, mut j: J) -> J {
     let p = &cfg.prompt;
     let show = &cfg.prompt_show;
-    // Segmentos que no van.
-    let hidden: Vec<&str> = CATALOG.iter().filter(|k| !shown(show, k.show)).map(|k| k.kind).collect();
+    // Segmentos que no van. En un archivo ajeno (`engine = "file"`) solo los que se apagaron: los
+    // que empiezan apagados (os, root, kubectl...) son los que Etherm agrega, no los de ese tema.
+    let foreign = cfg.prompt.engine == Engine::File;
+    let hidden: Vec<&str> = CATALOG.iter().filter(|k| !shown(show, k.show) && !(foreign && !THEME_KINDS.contains(&k.show))).map(|k| k.kind).collect();
     for b in blocks(&mut j).into_iter().flatten() {
         if let Some(segs) = segments(b) {
             segs.retain(|s| !hidden.contains(&kind_of(s)));
@@ -236,7 +265,7 @@ pub fn generate(cfg: &Config, pal: &Palette, mut j: J) -> J {
     let mut add_right = Vec::new();
     for k in CATALOG.iter().filter(|k| shown(show, k.show) && !present.iter().any(|t| t == k.kind)) {
         // Los del tema (en `true` por defecto) que este tema no trae: nada.
-        if matches!(k.show, "user" | "path" | "git" | "python" | "node" | "status" | "duration" | "time") {
+        if THEME_KINDS.contains(&k.show) {
             continue;
         }
         let seg = json!({ "type": k.kind, "style": "plain", "foreground": k.color, "template": k.template });

@@ -572,6 +572,19 @@ impl App {
         let notice = l.message();
         let old = std::mem::replace(&mut self.cfg, l.cfg);
         self.apply(&old, l.style);
+        // Con `[prompt] engine = "file"` lo que cambio puede ser ese archivo: si el prompt que sale
+        // es otro, las pestañas lo vuelven a cargar.
+        if self.cfg.prompt.engine == config::sections::shell::Engine::File {
+            match shell::write(&self.cfg) {
+                Ok(true) => {
+                    for t in &self.tabs {
+                        shell::reapply(t);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => self.set_notice(Some(format!("Could not write the shell settings: {e}"))),
+            }
+        }
         if notice != self.notice {
             self.set_notice(notice);
             self.render();
@@ -819,7 +832,11 @@ impl App {
         if self.embed.is_some() {
             return;
         }
-        let shell = shell.unwrap_or_else(|| self.shell.clone());
+        let mut shell = shell.unwrap_or_else(|| self.shell.clone());
+        shell.load_from = None;
+        if self.tab_cfg(&shell.profile).startup.load_time {
+            pty::timed(&mut shell, std::time::SystemTime::now());
+        }
         // La carpeta del perfil, o la de la pestaña de la que se abre.
         let cwd = shell.cwd.clone().or_else(|| self.tabs.get(self.active).and_then(|t| t.cwd()).map(PathBuf::from));
         let v = self.view_state(&shell);
@@ -2373,7 +2390,12 @@ fn run() -> Result<(), String> {
     } else {
         (style, loaded.style.palette.clone())
     };
-    let mut first = Session::spawn(0, shell.clone(), cwd.as_deref(), cols, rows, first_pal, v, target.clone(), WM_WAKE, WM_EXIT, pre)?;
+    // `[startup] load_time`: la primera pestaña cuenta desde que arranco el proceso.
+    let mut first_shell = shell.clone();
+    if own.as_ref().unwrap_or(&loaded.cfg).startup.load_time {
+        pty::timed(&mut first_shell, pty::process_start());
+    }
+    let mut first = Session::spawn(0, first_shell, cwd.as_deref(), cols, rows, first_pal, v, target.clone(), WM_WAKE, WM_EXIT, pre)?;
     trace::mark("shell-started");
     // 3. Direct3D, DirectWrite y los atlas, con la escala del monitor principal (donde abre la ventana).
     let dpi0 = primary_dpi();
@@ -2617,10 +2639,14 @@ unsafe fn dropped(h: windows::Win32::UI::Shell::HDROP) -> Vec<PathBuf> {
     out
 }
 
-/// El dialogo de abrir archivo de Windows, para importar un esquema.
-fn os_open_file(hwnd: HWND) -> Option<PathBuf> {
+/// Los filtros del dialogo de abrir archivo: un esquema para importar, una config de oh-my-posh.
+const FILTER_SCHEMES: &str = "Color schemes\0*.json;*.itermcolors;*.yaml;*.yml;*.toml;*.conf;*\0All files\0*.*\0\0";
+const FILTER_OMP: &str = "oh-my-posh config (*.omp.json, *.json)\0*.omp.json;*.json\0All files\0*.*\0\0";
+
+/// El dialogo de abrir archivo de Windows (`filter`: uno de los `FILTER_*`).
+fn os_open_file(hwnd: HWND, filter: &str) -> Option<PathBuf> {
     use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OPENFILENAMEW};
-    let filter: Vec<u16> = "Color schemes\0*.json;*.itermcolors;*.yaml;*.yml;*.toml;*.conf;*\0All files\0*.*\0\0".encode_utf16().collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
     let mut buf = vec![0u16; 1024];
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,

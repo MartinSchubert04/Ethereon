@@ -182,6 +182,8 @@ pub enum Btn {
     Profile,
     /// "Add a segment" a un bloque del prompt (su indice en la copia).
     AddSegment(usize),
+    /// Elegir el archivo de oh-my-posh de `[prompt] config` (y pasar a `engine = "file"`).
+    PickPrompt,
 }
 
 /// Un campo de un segmento del prompt (`shell::prompt::PromptDoc`).
@@ -516,7 +518,8 @@ fn rows_of(s: &'static Setting, cfg: &Config, keymap: &keys::Keymap, open: &Hash
             if s.key == "appearance.scheme" {
                 out.push(Row::new(RowKind::Button(Btn::ImportScheme), "Import a color scheme", "Windows Terminal JSON, iTerm2 .itermcolors, base16 YAML, Ghostty or Alacritty. You can also drop the file on the window.", 0));
             }
-            if s.key == "prompt.engine" {
+            if s.key == "prompt.config" {
+                out.push(Row::new(RowKind::Button(Btn::PickPrompt), "Choose an oh-my-posh config file", "Uses it as the prompt (An oh-my-posh config file). Any oh-my-posh JSON theme works.", 0));
                 segment_rows(cfg, open, shell, out);
             }
         }
@@ -546,9 +549,20 @@ pub fn segment_show(kind: &str) -> Option<&'static Setting> {
 /// segmento, agrupados por lado, que se despliega en sus campos, y "Add a segment" en cada lado.
 fn segment_rows(cfg: &Config, open: &HashSet<String>, shell: &ShellInfo, out: &mut Vec<Row>) {
     use crate::config::sections::shell::Engine;
-    if cfg.prompt.engine != Engine::Custom {
-        out.push(Row::new(RowKind::Note, "Segments", "Pick Etherm's copy above to add, remove, reorder and recolor the prompt's segments.", 1));
-        return;
+    match cfg.prompt.engine {
+        Engine::Custom => {}
+        Engine::Off => {
+            out.push(Row::new(RowKind::Note, "Segments", "The prompt is off: PowerShell shows PS C:\\folder>, and the options below do nothing until you pick a prompt again.", 1));
+            return;
+        }
+        Engine::File => {
+            out.push(Row::new(RowKind::Note, "Segments", "Edit the prompt file to change its segments (open tabs follow it), or pick Etherm's copy above to edit them here.", 1));
+            return;
+        }
+        Engine::Theme => {
+            out.push(Row::new(RowKind::Note, "Segments", "Pick Etherm's copy above to add, remove, reorder and recolor the prompt's segments.", 1));
+            return;
+        }
     }
     let segs = match &shell.segments {
         Some(Ok(s)) => s,

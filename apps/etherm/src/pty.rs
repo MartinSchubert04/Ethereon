@@ -32,6 +32,47 @@ pub struct Shell {
     pub env: Vec<(String, String)>,
     /// La carpeta del perfil, si tiene (la de la pestaña de al lado gana).
     pub cwd: Option<PathBuf>,
+    /// `[startup] load_time`: desde cuando se cuenta (ms desde 1970), ver `timed`.
+    pub load_from: Option<u64>,
+}
+
+/// Lo que corre PowerShell despues del perfil, antes del primer prompt, con `[startup] load_time`:
+/// cuanto tardaron PowerShell y el perfil (desde que arranco el proceso) y el total (desde
+/// `ETHERM_T0`: cuando arranco Etherm o se pidio la pestaña). Sin comillas dobles (va en la linea
+/// de comandos) y en un bloque propio (sus variables no quedan en la sesion).
+pub const LOAD_TIME: &str = "& { $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); \
+$took = [long]([DateTime]::Now - [Diagnostics.Process]::GetCurrentProcess().StartTime).TotalMilliseconds; \
+$m = 'Loading PowerShell and profiles took ' + $took + 'ms'; \
+if ($env:ETHERM_T0) { $m += ' (' + ($now - [long]$env:ETHERM_T0) + 'ms in total)' }; \
+Remove-Item Env:ETHERM_T0 -ErrorAction Ignore; \
+Write-Host ($m + '.') -ForegroundColor DarkGray }";
+
+/// Con `[startup] load_time`: la pestaña de PowerShell escribe cuanto tardo en arrancar, contando
+/// desde `since` (`LOAD_TIME`). Una linea de comandos propia que ya corre algo (`-Command`, `-File`)
+/// no se toca.
+pub fn timed(shell: &mut Shell, since: std::time::SystemTime) {
+    let runs = shell.args.iter().any(|a| {
+        let a = a.to_ascii_lowercase();
+        let a = a.trim_start_matches(['-', '/']);
+        ["c", "command", "f", "file", "e", "ec", "encodedcommand", "noexit"].contains(&a)
+    });
+    if crate::splash::is_powershell(&shell.name) && !runs {
+        shell.load_from = since.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64);
+    }
+}
+
+/// Cuando arranco este proceso (para contar desde ahi en la primera pestaña).
+pub fn process_start() -> std::time::SystemTime {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut c, mut x, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut x, &mut k, &mut u) }.is_err() {
+        return std::time::SystemTime::now();
+    }
+    // 100 ns desde 1601.
+    let t = ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64;
+    let unix_100ns = t.saturating_sub(116_444_736_000_000_000);
+    std::time::UNIX_EPOCH + std::time::Duration::from_nanos(unix_100ns * 100)
 }
 
 /// Los perfiles que estan siempre: id y nombre en el menu.
@@ -310,6 +351,10 @@ fn open(shell: &Shell, cwd: Option<&Path>, inner: &Inner, emu: Arc<Mutex<Emu>>, 
     let pair = native_pty_system().openpty(size).map_err(|e| format!("Could not create the console: {e}"))?;
     let mut cmd = CommandBuilder::new(&shell.program);
     cmd.args(&shell.args);
+    if let Some(t0) = shell.load_from {
+        cmd.args(["-NoExit", "-Command", LOAD_TIME]);
+        cmd.env("ETHERM_T0", t0.to_string());
+    }
     let home = env_path("USERPROFILE");
     if let Some(dir) = cwd.map(Path::to_path_buf).filter(|d| d.is_dir()).or(home) {
         cmd.cwd(dir);
@@ -491,6 +536,25 @@ mod profile_tests {
         let c = for_profile(&cfg, "cmd").unwrap();
         assert_eq!((c.name.as_str(), c.profile.as_str()), ("cmd", "cmd"));
         assert!(for_profile(&cfg, "nope").is_err());
+    }
+
+    /// `[startup] load_time`: solo PowerShell, y nunca una linea de comandos que ya corre algo.
+    #[test]
+    fn load_time_only_for_plain_powershell() {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_234_567);
+        let mut pw = resolve(&["powershell".to_string()]).unwrap();
+        timed(&mut pw, at);
+        assert_eq!(pw.load_from, Some(1_234_567));
+        let mut cmd = resolve(&["cmd".to_string()]).unwrap();
+        timed(&mut cmd, at);
+        assert_eq!(cmd.load_from, None);
+        for args in [&["-NoLogo", "-Command", "x"][..], &["-c", "x"], &["/File", "a.ps1"], &["-NoExit"]] {
+            let mut s = Shell { name: "pwsh".into(), args: args.iter().map(|a| a.to_string()).collect(), ..Default::default() };
+            timed(&mut s, at);
+            assert_eq!(s.load_from, None, "{args:?}");
+        }
+        let start = process_start();
+        assert!(start <= std::time::SystemTime::now() && start > std::time::SystemTime::now() - std::time::Duration::from_secs(3600));
     }
 }
 

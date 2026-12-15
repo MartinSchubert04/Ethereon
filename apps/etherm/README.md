@@ -349,6 +349,17 @@ predictions, its oh-my-posh theme. Only what you change is applied, on top of th
   through it, or `#rrggbb`), style and side; Alt+Up / Alt+Down reorder, Delete removes, "Add a
   segment" picks from the catalog. These edits write `prompt.omp.json` at once (Ctrl+Z and "Revert
   all" don't cover them).
+- **Your own oh-my-posh config**: `engine = "file"` with `[prompt] config = "<path>"` (~ and
+  `%VARIABLES%` work) uses any oh-my-posh JSON, like a theme from oh-my-posh's themes folder. "Choose
+  an oh-my-posh config file" on the Prompt page picks it, and dropping a `.omp.json` (or any JSON with
+  `blocks`) on the window does the same. The file is never written; Etherm watches it like
+  `etherm.toml`, so saving it redraws the prompt in open tabs. The options above apply on top, except
+  that the segments Etherm only adds (admin, os, shell, ...) are not taken out of it.
+- **No oh-my-posh**: `engine = "off"` unloads oh-my-posh in the session (its own module cleanup puts
+  back PowerShell's prompt and the Enter, Ctrl+C and Space keys it took) and leaves `PS C:\folder> `,
+  with the OSC 133 marks and the folder (OSC 9;9) oh-my-posh used to send, so prompt marks, command
+  durations and "new tab in this folder" keep working. Picking a prompt again brings back the
+  profile's (`Set-ShellTheme`) or Etherm's.
 - **Sample** on these pages shows the shell sample with the prompt oh-my-posh renders from the current
   settings (150 ms after the last change, on a thread), sized to the columns beside the drawer.
 - **`theme`** (athanor's command in the profile) puts its own colors and prompt back; `etherm.ps1`
@@ -525,6 +536,14 @@ grid before starting the shell and leaves the cursor below the engraving; ConPTY
 share `splash-seen.txt`, so the engravings keep cycling as a playlist (a resident Etherm keeps the engraving it
 picked when it redraws the splash every minute). If PowerShell would start in
 `$HOME`, it starts in `~\Desktop` (what the profile's `cd desktop` does).
+
+`[startup] splash = "off"` (Settings → Startup & hotkey → Splash) leaves it out: the prompt starts at
+the top. `[startup] load_time = true` ("Startup time") makes PowerShell tabs print, before the first
+prompt and in gray, `Loading PowerShell and profiles took 640ms (720ms in total).`, like PowerShell's
+own message (which `-NoLogo` hides): the first number counts from the shell process's start, the
+second from Etherm's (the first tab), the tab's request (new tabs) or Ethereon's (its panes). It runs
+as `-NoExit -Command` after the profile, so it needs no profile block; a profile whose command line
+already runs something (`-Command`, `-File`) is left alone.
 
 Each distinct glyph is drawn once with Direct2D into an atlas texture. Each frame uploads the grid as an
 array of 20-byte cells and a single full-screen pixel shader paints everything, so a frame costs the same

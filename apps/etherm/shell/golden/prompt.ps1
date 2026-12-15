@@ -3,6 +3,7 @@
 # PowerShell, solo dentro de Etherm; Ctrl+Alt+Shift+F11 lo vuelve a cargar.
 & {
     $omp = @{ Path = '<shell>\etherm.omp.json'; Id = 'dcd4dd54e758' }
+    $plain = $false
     $mode = $null
     $options = [ordered]@{}
     $colors = [ordered]@{}
@@ -63,6 +64,39 @@
         } else {
             Set-PSReadLineKeyHandler -Chord $chord -BriefDescription $v[0] -ScriptBlock $v[1]
         }
+    }
+
+    # 0. Sin oh-my-posh (`[prompt] engine = "off"`): se descarga su modulo (eso devuelve el prompt de
+    #    PowerShell y las teclas que tomo, Enter, Ctrl+c, Espacio) y queda PS C:\carpeta>, con las
+    #    marcas que mandaba oh-my-posh: OSC 133 (A, B, D;codigo; C al aceptar la linea) y la carpeta
+    #    (OSC 9;9). Se mira cada vez: `theme` vuelve a cargar oh-my-posh. Al sacarlo, vuelve el prompt
+    #    del perfil (o el de Etherm, mas abajo).
+    if ($plain) {
+        if (-not $e.Plain) { $e.Plain = @{ ReadLine = ${function:global:PSConsoleHostReadLine} } }
+        if (Get-Module oh-my-posh-core) { Remove-Module oh-my-posh-core -Force -ErrorAction Ignore }
+        $e.Omp = $null
+        ${function:global:prompt} = {
+            $code = if ($?) { 0 } elseif ($global:LASTEXITCODE) { $global:LASTEXITCODE } else { 1 }
+            $esc = [char]27; $bel = [char]7
+            $loc = $executionContext.SessionState.Path.CurrentLocation
+            $s = ''
+            if ($global:__ethermRan) { $s += "$esc]133;D;$code$bel" }
+            $global:__ethermRan = $false
+            if ($loc.Provider.Name -eq 'FileSystem') { $s += "$esc]9;9;`"$($loc.ProviderPath)`"$bel" }
+            "$s$esc]133;A${bel}PS $loc$('>' * ($nestedPromptLevel + 1)) $esc]133;B$bel"
+        }
+        if ($e.Plain.ReadLine) {
+            ${function:global:PSConsoleHostReadLine} = {
+                $line = & $global:__etherm.Plain.ReadLine
+                $global:__ethermRan = $true
+                [Console]::Write("$([char]27)]133;C$([char]7)")
+                $line
+            }
+        }
+    } elseif ($e.Plain) {
+        if ($e.Plain.ReadLine) { ${function:global:PSConsoleHostReadLine} = $e.Plain.ReadLine }
+        $e.Plain = $null
+        if (-not $omp -and (Test-Path Function:\Set-ShellTheme)) { $e.Busy = 1; try { $null = Set-ShellTheme } finally { $e.Busy = $null } }
     }
 
     # 1. El prompt de Etherm (shell/omp.ps1; solo esta si hay uno): oh-my-posh con su config. Como el
@@ -175,6 +209,16 @@
         }
         foreach ($c in $was) { if ($c -ne $toggle) { $keys[$c] = '' } }
         if ($toggle) { $keys[$toggle] = 'SwitchPredictionView' }
+    }
+    # Sin oh-my-posh: si alguna tecla todavia la tiene (un perfil que lo cargo de nuevo), vuelve a la
+    # funcion de PSReadLine; al volver oh-my-posh, la recupera como cualquier otra.
+    if ($plain) {
+        $std = @{ 'Enter' = 'AcceptLine'; 'Ctrl+c' = 'CopyOrCancelLine'; 'Spacebar' = 'SelfInsert' }
+        $mine = @($e.Keys.Keys | Where-Object { $e.Keys[$_] -isnot [string] -and "$($e.Keys[$_][0])" -like 'OhMyPosh*' })
+        foreach ($h in [Microsoft.PowerShell.PSConsoleReadLine]::GetKeyHandlers()) {
+            if ($h.Group -eq 'Custom' -and "$($h.Function)" -like 'OhMyPosh*') { $mine += $h.Key }
+        }
+        foreach ($c in $mine) { if (-not $keys.Contains($c)) { $keys[$c] = if ($std.Contains($c)) { $std[$c] } else { '' } } }
     }
     foreach ($c in $keys.Keys) {
         if (-not $e.Keys.Contains($c)) { $e.Keys[$c] = & $now $c }

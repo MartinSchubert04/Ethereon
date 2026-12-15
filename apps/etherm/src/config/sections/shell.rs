@@ -13,6 +13,8 @@ choice! {
     pub enum Engine {
         Theme = "athanor" "Your oh-my-posh theme (athanor)",
         Custom = "custom" "Etherm's copy (shell\\prompt.omp.json)",
+        File = "file" "An oh-my-posh config file (Prompt file)",
+        Off = "off" "Off: PowerShell's own prompt, without oh-my-posh",
     }
 }
 
@@ -82,7 +84,9 @@ settings! {
     /// [prompt]
     pub struct Prompt in prompt, section Prompt {
         engine: Engine = Engine::Theme, Kind::Choice(Engine::CHOICES), apply SHELL,
-            "Prompt", "Your oh-my-posh theme stays untouched. Etherm's copy is made from it the first time you pick it (shell\\prompt.omp.json next to etherm.toml) and is yours to edit. The options below apply on top of either one.";
+            "Prompt", "Your oh-my-posh theme stays untouched. Etherm's copy is made from it the first time you pick it (shell\\prompt.omp.json next to etherm.toml) and is yours to edit. A config file uses any oh-my-posh JSON you have (Prompt file). The options below apply on top of any of them. Off: PowerShell's plain PS C:\\folder> prompt, with Etherm's prompt marks.";
+        config: String = String::new(), Kind::Path, apply SHELL,
+            "Prompt file", "The oh-my-posh config used by \"An oh-my-posh config file\": a JSON theme, like the ones in oh-my-posh's themes folder. ~ and %VARIABLES% work. Edits to the file apply to open tabs. You can also drop the file on the window.", since "0.7.0";
         transient: Auto<String> = Auto::Preset, Kind::Text, apply SHELL,
             "Transient prompt", "After a command runs, its prompt is replaced by this short one (oh-my-posh template, e.g. \"❯ \"). Empty: off. auto: what the theme says.";
         newline: Auto<bool> = Auto::Preset, Kind::Bool, apply SHELL,

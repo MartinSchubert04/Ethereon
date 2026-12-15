@@ -218,6 +218,10 @@ pub fn resolve_with(env: &presets::Env, cfg: Config) -> Loaded {
         }
     }
     paths.extend(r.scheme_file);
+    // El archivo de oh-my-posh de `[prompt] engine = "file"`: editarlo se ve en las pestañas.
+    if cfg.prompt.engine == shell::Engine::File {
+        paths.extend(crate::shell::prompt::config_file(&cfg).ok());
+    }
     Loaded { cfg, style: r.style, issues, watch: Watch { paths } }
 }
 

@@ -504,6 +504,8 @@ fn apply_region(hwnd: HWND, rect: Rect, holes: &[Rect]) {
 }
 
 fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible: bool, focus: bool, parent: Option<u64>) -> Result<(), String> {
+    // `[startup] load_time` cuenta desde que Ethereon pidio el panel.
+    let asked = std::time::SystemTime::now();
     let t0 = Instant::now();
     if with_host(|h| h.panes.contains_key(&id)) == Some(true) {
         return Err(format!("pane {id} already exists"));
@@ -529,8 +531,11 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         }
     };
     let args = shell_args(shell.as_deref());
-    let shell = crate::startup_shell(&args, &cfg)?;
+    let mut shell = crate::startup_shell(&args, &cfg)?;
     let own = config::has_overrides(&cfg, &shell.profile).then(|| config::effective(&cfg, &shell.profile));
+    if own.as_ref().unwrap_or(&cfg).startup.load_time {
+        crate::pty::timed(&mut shell, asked);
+    }
     let style = match &own {
         Some(c) => config::resolve_with(&config::presets::Env::from_env(), c.clone()).style,
         None => base.clone(),

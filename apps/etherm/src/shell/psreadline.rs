@@ -8,7 +8,7 @@
 //! codigo de los atajos sale solo del catalogo (recipes.rs).
 
 use crate::config::schema::Auto;
-use crate::config::sections::shell::{BellStyle, HistorySave, PredictionSource, PredictionView, PsReadLineColors, ViIndicator};
+use crate::config::sections::shell::{BellStyle, Engine, HistorySave, PredictionSource, PredictionView, PsReadLineColors, ViIndicator};
 use crate::config::{resolve_color, ColorRef, Config, Palette};
 
 use super::recipes::{self, Handler};
@@ -247,11 +247,13 @@ pub fn script(cfg: &Config, pal: &Palette, omp: Option<Omp>) -> String {
          # cambian en Etherm (Ctrl+,) o en etherm.toml, no aca. Lo carga el bloque \"etherm\" del perfil de\n\
          # PowerShell, solo dentro de Etherm; Ctrl+Alt+Shift+F11 lo vuelve a cargar.\n",
     );
-    let empty = !any(cfg) && omp.is_none();
+    // Sin oh-my-posh: el prompt de PowerShell tiene que estar antes del primero, como uno de Etherm.
+    let plain = cfg.prompt.engine == Engine::Off;
+    let empty = !any(cfg) && omp.is_none() && !plain;
     if empty {
         // Sin opciones: solo deshace lo que haya hecho en esta sesion (una sesion nueva no hace nada).
         s.push_str("if (-not $global:__etherm) { return }\n");
-    } else if omp.is_none() {
+    } else if omp.is_none() && !plain {
         // Al abrir, lo de PSReadLine espera a que el prompt este en pantalla: aplicarlo en frio cuesta
         // ~70 ms de PowerShell y no cambia nada hasta que se escribe. Un evento propio (el OnIdle del
         // perfil se da de baja con todos sus suscriptores) lo corre cuando PSReadLine espera teclas.
@@ -262,6 +264,7 @@ pub fn script(cfg: &Config, pal: &Palette, omp: Option<Omp>) -> String {
         Some(o) => s.push_str(&format!("    $omp = @{{ Path = {}; Id = {} }}\n", quote(o.path), quote(o.id))),
         None => s.push_str("    $omp = $null\n"),
     }
+    s.push_str(if plain { "    $plain = $true\n" } else { "    $plain = $false\n" });
     let mode = cfg.psreadline.edit_mode.get().map(|m| format!("{m:?}"));
     match mode {
         Some(m) => s.push_str(&format!("    $mode = {}\n", quote(&m))),
