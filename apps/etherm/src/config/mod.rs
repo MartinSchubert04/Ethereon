@@ -5,6 +5,8 @@
 //!   seccion (`sections/*.rs`) con `settings!` (schema.rs), que tambien lo registra.
 //! - `Style`: lo que usa el renderer (paleta, fuentes, tamaño, grilla inicial); sale de `Config`
 //!   con `presets::resolve`.
+//! - `etherm.json` (json.rs): la misma config en JSON, para editarla y copiarla; si existe, se
+//!   mantiene igual a `etherm.toml`.
 //! - `load_all` lee todo; `Watch::stamp` dice si cambio algun archivo del que depende (el timer de
 //!   250 ms de la ventana lo mira y recarga, como Windows Terminal con su settings.json): el
 //!   `etherm.toml`, los archivos que cambia `theme` de athanor (si el preset o el esquema los usan)
@@ -16,6 +18,7 @@
 
 pub mod file;
 pub mod import;
+pub mod json;
 pub mod presets;
 pub mod schema;
 pub mod schemes;
@@ -177,25 +180,33 @@ pub fn load_all(prev: Option<&Config>) -> Loaded {
 pub fn load_with(env: &presets::Env, prev: Option<&Config>) -> Loaded {
     let path = env.config.as_ref().map(|d| d.join(file::FILE));
     let mut issues = Vec::new();
-    let cfg = match path.as_ref().map(std::fs::read_to_string) {
+    // Lo que dice el TOML; `ok`: se puede usar (y mantener igual a etherm.json).
+    let (mut cfg, ok) = match path.as_ref().map(std::fs::read_to_string) {
         Some(Ok(text)) => {
             let (cfg, mut found) = file::parse(&text);
             let bad = found.iter().any(|i| i.error);
             issues.append(&mut found);
             if bad {
-                prev.cloned().unwrap_or_default()
+                (prev.cloned().unwrap_or_default(), false)
             } else {
-                cfg
+                (cfg, true)
             }
         }
         // Sin archivo (lo comun): los valores por defecto.
-        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), true),
         Some(Err(e)) => {
-            issues.push(Issue { line: 0, col: 0, message: e.to_string(), error: true });
-            prev.cloned().unwrap_or_default()
+            issues.push(Issue { line: 0, col: 0, message: e.to_string(), error: true, file: file::FILE });
+            (prev.cloned().unwrap_or_default(), false)
         }
-        None => Config::default(),
+        None => (Config::default(), false),
     };
+    // etherm.json, si esta: el que se guardo ultimo gana (json.rs).
+    if let (true, Some(dir)) = (ok, env.config.as_ref()) {
+        if let Some(mut s) = json::sync(dir, &cfg) {
+            cfg = s.cfg;
+            issues.append(&mut s.issues);
+        }
+    }
     let mut l = resolve_with(env, cfg);
     issues.append(&mut l.issues);
     l.issues = issues;
@@ -209,9 +220,10 @@ pub fn resolve_with(env: &presets::Env, cfg: Config) -> Loaded {
     let mut issues = Vec::new();
     let r = presets::resolve(&cfg, env);
     for p in r.problems {
-        issues.push(Issue { line: 0, col: 0, message: p, error: false });
+        issues.push(Issue { line: 0, col: 0, message: p, error: false, file: file::FILE });
     }
     let mut paths: Vec<PathBuf> = path.into_iter().collect();
+    paths.extend(env.config.as_ref().map(|d| d.join(json::FILE)));
     if r.athanor {
         if let Some(a) = &env.athanor {
             paths.extend(["theme", "palette", "palettes.json"].iter().map(|f| a.join(f)));

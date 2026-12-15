@@ -2315,6 +2315,33 @@ fn run() -> Result<(), String> {
             }
         };
     }
+    // --export-config [archivo]: las opciones como JSON (config/json.rs), para llevarlas a otra
+    // instalacion. --import-config <archivo>: las reemplaza con las de ese JSON (etherm.toml queda con
+    // sus comentarios; las ventanas abiertas lo recargan solas).
+    if let Some(i) = args.iter().position(|a| a == "--export-config") {
+        let text = config::json::to_text(&loaded(&mut loading).cfg);
+        return match args.get(i + 1) {
+            Some(path) => std::fs::write(path, text).map_err(|e| format!("{path}: {e}")),
+            None => {
+                os::print(&text);
+                Ok(())
+            }
+        };
+    }
+    if let Some(i) = args.iter().position(|a| a == "--import-config") {
+        let path = args.get(i + 1).ok_or("--import-config needs a JSON file.")?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let (cfg, issues) = config::json::parse(&text);
+        if let Some(e) = issues.iter().find(|i| i.error) {
+            let at = if e.line > 0 { format!(":{}:{}", e.line, e.col) } else { String::new() };
+            return Err(format!("{path}{at}: {}", e.message));
+        }
+        let current = loaded(&mut loading).cfg;
+        let dir = config::config_dir().ok_or("No configuration folder (USERPROFILE is not set).")?;
+        config::file::save_changes(&dir.join(config::file::FILE), &current, &cfg)?;
+        config::json::refresh(&dir, &cfg);
+        return Ok(());
+    }
     // Paquete D: --connect-profile / --disconnect-profile [--yes], --shell-sample <archivo> (shell::cli).
     if let Some(r) = shell::cli(&args) {
         return r;

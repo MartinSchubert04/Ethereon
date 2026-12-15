@@ -88,10 +88,12 @@ pub enum Foot {
     Redo,
     Revert,
     Open,
+    /// "Edit as JSON": abre `etherm.json` (lo crea si no esta).
+    Json,
     Reveal,
 }
 
-pub const FOOT: [Foot; 5] = [Foot::Undo, Foot::Redo, Foot::Revert, Foot::Open, Foot::Reveal];
+pub const FOOT: [Foot; 6] = [Foot::Undo, Foot::Redo, Foot::Revert, Foot::Open, Foot::Json, Foot::Reveal];
 
 /// Lo que se puede tocar en el cajon (lo anota draw.rs con su rectangulo).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -477,18 +479,12 @@ impl App {
         }
         let Some(dir) = config::config_dir() else { return };
         let path = dir.join(config::file::FILE);
-        let r = config::file::Doc::open(&path).and_then(|mut doc| {
-            for s in config::sections::all() {
-                let (old, new) = ((s.get)(&ed.saved), (s.get)(&ed.committed));
-                if old != new {
-                    write_value(&mut doc, s.key, Some(&old), &new)?;
-                }
-            }
-            doc.save()
-        });
+        let r = config::file::save_changes(&path, &ed.saved, &ed.committed);
         match r {
             Ok(()) => {
                 ed.saved = ed.committed.clone();
+                // etherm.json (si se pidio) dice lo mismo.
+                config::json::refresh(&dir, &ed.saved);
                 // La escritura propia no es una edicion de afuera: no se recarga.
                 self.stamp = self.watch.stamp();
                 if self.notice.as_deref().is_some_and(|n| n.starts_with("Could not save")) {
@@ -1229,6 +1225,9 @@ impl App {
             Btn::ImportScheme => self.import_dialog(),
             Btn::ImportWt => self.import_wt(),
             Btn::PickPrompt => self.pick_prompt(),
+            Btn::JsonEdit => self.json_edit(),
+            Btn::JsonCopy => self.json_copy(),
+            Btn::JsonPaste => self.json_paste(),
             Btn::AddSend => {
                 let i = self.drawer.as_ref().map(|d| d.sel).unwrap_or(0);
                 self.start_record(i, Recording::Send);
@@ -1281,6 +1280,7 @@ impl App {
                     }
                 }
             }
+            Foot::Json => self.json_edit(),
             Foot::Reveal => {
                 if let Some(dir) = config::config_dir() {
                     let _ = std::fs::create_dir_all(&dir);
@@ -1290,6 +1290,58 @@ impl App {
                 }
             }
         }
+    }
+
+    // --- Las opciones como JSON (config/json.rs) ---
+
+    /// "Edit as JSON": escribe `etherm.json` con lo de ahora (y su esquema) y lo abre en el editor.
+    /// Mientras exista, lo que se guarde ahi pasa a `etherm.toml`.
+    pub(crate) fn json_edit(&mut self) {
+        self.save_now();
+        let Some(dir) = config::config_dir() else { return };
+        let cfg = self.edits.as_ref().map(|e| e.committed.clone()).unwrap_or_else(|| self.cfg.clone());
+        match config::json::write(&dir, &cfg) {
+            Ok(()) => {
+                // La escritura propia no es una edicion de afuera.
+                self.stamp = self.watch.stamp();
+                if !crate::test_mode() {
+                    crate::os::open(&dir.join(config::json::FILE).to_string_lossy());
+                }
+                self.drawer_message(Some("etherm.json: what you save there applies here, and changes made here are written there.".into()));
+            }
+            Err(e) => self.drawer_message(Some(e)),
+        }
+        self.render();
+    }
+
+    /// "Copy settings as JSON": todas las opciones que no estan en su valor por defecto.
+    pub(crate) fn json_copy(&mut self) {
+        let cfg = self.edits.as_ref().map(|e| e.committed.clone()).unwrap_or_else(|| self.cfg.clone());
+        let n = config::sections::all().filter(|s| !s.is_default(&cfg)).count();
+        crate::os::copy(self.hwnd, &config::json::to_text(&cfg));
+        self.drawer_message(Some(format!("Copied {n} setting{} as JSON. Paste them in another Etherm with \"Paste settings from JSON\".", if n == 1 { "" } else { "s" })));
+        self.render();
+    }
+
+    /// "Paste settings from JSON": el JSON del portapapeles reemplaza todas las opciones (lo que no
+    /// esta vuelve a su valor por defecto). Se puede deshacer.
+    pub(crate) fn json_paste(&mut self) {
+        let Some(text) = crate::os::paste(self.hwnd) else {
+            self.drawer_message(Some("The clipboard has no text.".into()));
+            self.render();
+            return;
+        };
+        let (cfg, issues) = config::json::parse(&text);
+        if let Some(e) = issues.iter().find(|i| i.error) {
+            self.drawer_message(Some(format!("Nothing pasted: {e}")));
+            self.render();
+            return;
+        }
+        let n = config::diff(&self.edits().committed, &cfg).1.len();
+        self.commit_cfg("", cfg);
+        let warn = issues.first().map(|i| format!(" ({i})")).unwrap_or_default();
+        self.drawer_message(Some(format!("Pasted: {n} setting{} changed{warn}. Ctrl+Z undoes it.", if n == 1 { "" } else { "s" })));
+        self.render();
     }
 
     // --- Texto en una fila ---
@@ -2501,33 +2553,6 @@ fn hotkey_text(vk: u16, m: Mods) -> String {
     s + &key
 }
 
-/// Escribe en el documento el cambio de una opcion: las tablas (`[keys]`, `[profile.*]`) clave por
-/// clave, asi lo demas del archivo (y sus comentarios) queda igual.
-fn write_value(doc: &mut config::file::Doc, key: &str, old: Option<&Value>, new: &Value) -> Result<(), String> {
-    let default = config::file::lookup(key).map(|s| (s.default)());
-    if let (Some(Value::Table(o)), Value::Table(n)) = (old, new) {
-        let dotted = o.iter().chain(n.iter()).any(|(k, _)| k.contains('.') || k.contains('"'));
-        if !dotted && !n.is_empty() {
-            for (k, v) in n {
-                let ov = o.iter().find(|(ok, _)| ok == k).map(|(_, v)| v);
-                if ov != Some(v) {
-                    write_value(doc, &format!("{key}.{k}"), ov, v)?;
-                }
-            }
-            for (k, _) in o {
-                if !n.iter().any(|(nk, _)| nk == k) {
-                    doc.remove(&format!("{key}.{k}"));
-                }
-            }
-            return Ok(());
-        }
-    }
-    if default.as_ref() == Some(new) {
-        doc.remove(key);
-        return Ok(());
-    }
-    doc.set(key, new)
-}
 
 #[cfg(test)]
 mod tests {
@@ -2576,7 +2601,7 @@ mod tests {
         for s in config::sections::all() {
             let (o, n) = ((s.get)(&old), (s.get)(&new));
             if o != n {
-                write_value(&mut doc, s.key, Some(&o), &n).unwrap();
+                config::file::write_value(&mut doc, s.key, Some(&o), &n).unwrap();
             }
         }
         let out = doc.text();
@@ -2588,7 +2613,7 @@ mod tests {
         for s in config::sections::all() {
             let (o, n) = ((s.get)(&new), (s.get)(&old));
             if o != n {
-                write_value(&mut doc, s.key, Some(&o), &n).unwrap();
+                config::file::write_value(&mut doc, s.key, Some(&o), &n).unwrap();
             }
         }
         assert_eq!(config::file::parse(&doc.text()).0, old);

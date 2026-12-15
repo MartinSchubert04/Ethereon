@@ -773,7 +773,7 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
             }
             RowKind::Button(b) => {
                 let icon = match b {
-                    Btn::ImportScheme | Btn::ImportWt | Btn::Profile | Btn::PickPrompt => Icon::File,
+                    Btn::ImportScheme | Btn::ImportWt | Btn::Profile | Btn::PickPrompt | Btn::JsonEdit | Btn::JsonCopy | Btn::JsonPaste => Icon::File,
                     Btn::AddProfile | Btn::AddSend | Btn::AddSegment(_) => Icon::Plus,
                 };
                 p.icon(r, icon, 13.0, lx + 6.0, cy, OPAQUE | th.c.text3);
@@ -1020,6 +1020,7 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
             Foot::Redo => (Icon::Redo, ""),
             Foot::Revert => (Icon::Reset, "Revert all"),
             Foot::Open => (Icon::File, "etherm.toml"),
+            Foot::Json => (Icon::File, "JSON"),
             Foot::Reveal => (Icon::Folder, ""),
         };
         let lw = if label.is_empty() { 0.0 } else { measure(r, label, FS_SM, &Face::Regular, s) + 6.0 };

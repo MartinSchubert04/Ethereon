@@ -184,6 +184,10 @@ pub enum Btn {
     AddSegment(usize),
     /// Elegir el archivo de oh-my-posh de `[prompt] config` (y pasar a `engine = "file"`).
     PickPrompt,
+    /// Las opciones como JSON (config/json.rs): abrir `etherm.json`, copiar, pegar.
+    JsonEdit,
+    JsonCopy,
+    JsonPaste,
 }
 
 /// Un campo de un segmento del prompt (`shell::prompt::PromptDoc`).
@@ -650,6 +654,9 @@ pub fn build(section: Section, query: &str, cfg: &Config, keymap: &keys::Keymap,
         for s in settings_of(section) {
             rows_of(s, cfg, keymap, open, shell, &mut out);
         }
+        if section == Section::Advanced {
+            json_rows(&mut out);
+        }
         return out;
     }
     for sec in Section::ALL {
@@ -658,12 +665,16 @@ pub fn build(section: Section, query: &str, cfg: &Config, keymap: &keys::Keymap,
         let keys_hit: Vec<Action> = if sec == Section::Keys { keys::actions().filter(|a| q.split_whitespace().all(|w| word_hit(w, &format!("{} {}", a.label(), a.id())))).collect() } else { Vec::new() };
         // El boton del perfil se busca por lo que dice (en la pagina Prompt).
         let hook_hit = sec == Section::Prompt && q.split_whitespace().all(|w| word_hit(w, &format!("Connect disconnect to my PowerShell profile hook block {HOOK_HELP}")));
-        if found.is_empty() && keys_hit.is_empty() && !hook_hit {
+        let json_hit = sec == Section::Advanced && q.split_whitespace().all(|w| word_hit(w, &format!("Edit copy paste settings as from JSON export import etherm.json {JSON_HELP}")));
+        if found.is_empty() && keys_hit.is_empty() && !hook_hit && !json_hit {
             continue;
         }
         out.push(Row::new(RowKind::Header(sec), sec.title(), "", 0));
         if hook_hit {
             hook_row(shell, &mut out);
+        }
+        if json_hit {
+            json_rows(&mut out);
         }
         for s in found {
             if s.key == "keys" {
@@ -676,6 +687,16 @@ pub fn build(section: Section, query: &str, cfg: &Config, keymap: &keys::Keymap,
         }
     }
     out
+}
+
+const JSON_HELP: &str = "Every setting that differs from its default, as JSON, to edit in any editor or to carry to another Etherm (or Ethereon) installation. etherm.json stays in step with etherm.toml while it exists; an editor that reads JSON Schema (VS Code) completes the keys and shows their help.";
+
+/// Las opciones como JSON: editar, copiar, pegar (al final de Advanced).
+fn json_rows(out: &mut Vec<Row>) {
+    out.push(Row::new(RowKind::Note, "Settings as JSON", JSON_HELP, 0));
+    out.push(Row::new(RowKind::Button(Btn::JsonEdit), "Edit as JSON (etherm.json)", "Opens it in your editor; what you save there applies right away.", 0));
+    out.push(Row::new(RowKind::Button(Btn::JsonCopy), "Copy settings as JSON", "To the clipboard.", 0));
+    out.push(Row::new(RowKind::Button(Btn::JsonPaste), "Paste settings from JSON", "Replaces every setting with the clipboard's (what it leaves out goes back to its default). Ctrl+Z undoes it.", 0));
 }
 
 /// "Connect to my profile" (o "Disconnect"), con el estado del perfil; si no se pudo leer, el porque.

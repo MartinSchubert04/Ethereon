@@ -57,6 +57,8 @@ etherm --resident       keep a hidden, ready Etherm: the next `etherm` opens in 
 etherm --resident=off   close it
 etherm --autostart=on   start `etherm --resident` at logon (HKCU Run value "Etherm"); =off removes it
 etherm --embed <hwnd>   host Etherm panes inside Ethereon's windows (see "Embedded in Ethereon")
+etherm --export-config [file]   the settings as JSON (see "Settings as JSON"), to the file or the output
+etherm --import-config <file>   replace the settings with a JSON file's (open windows pick it up)
 ```
 
 ### Hotkey
@@ -153,7 +155,39 @@ there is no Save button.
 
 **Command palette** (Ctrl+Shift+P): type to find any action (with its shortcut), "New tab: <profile>",
 "Color scheme: <name>" and "Font: <name>" (previewed while selected, Enter keeps, Esc goes back), the
-values of any choice or toggle, and "Settings: <row>" to jump to a row.
+values of any choice or toggle, "Settings: <row>" to jump to a row, and "Settings: edit as JSON",
+"copy as JSON" and "paste from JSON".
+
+### Settings as JSON
+
+To carry the settings to another Etherm (or Ethereon) installation, or to edit them in an editor,
+they also come as JSON, not YAML, because a pasted JSON doesn't depend on its indentation. The JSON
+has one object per table of `etherm.toml`, with only what differs from the default:
+
+```json
+{
+  "$schema": "./etherm.schema.json",
+  "font": { "size": 13 },
+  "startup": { "load_time": true },
+  "prompt": { "engine": "file", "config": "~/themes/mine.omp.json", "show": { "git": false } },
+  "keys": { "ctrl+shift+t": "new_tab" },
+  "profile": { "lab": { "command": "ssh lab", "font": { "size": 14 } } }
+}
+```
+
+- **Edit as JSON** (Advanced, the footer's "JSON" button, or the palette) writes `etherm.json` and
+  `etherm.schema.json` next to `etherm.toml` and opens it. VS Code reads the schema: it completes the
+  keys, shows each one's help and default, and marks the values that don't fit. While `etherm.json`
+  exists, the two files say the same: whichever was saved last wins. The JSON is copied into the TOML
+  (only the keys that change, comments stay), or a newer TOML rewrites the JSON. A JSON with an error
+  changes nothing, and the notice says where (`etherm.json:2:24: ...`). Delete `etherm.json` to stop.
+- **Copy settings as JSON** puts the same text on the clipboard. **Paste settings from JSON**
+  replaces every setting with the clipboard's (what it leaves out goes back to its default). Ctrl+Z
+  undoes it, and a JSON with an error pastes nothing.
+- From the command line: `etherm --export-config <file>` and `etherm --import-config <file>`.
+
+Paths in it are copied as they are; `prompt.config` accepts `~` and `%VARIABLES%`, so it still points
+at the right file on another PC.
 
 ## Style
 
@@ -523,7 +557,7 @@ waits for the graphics card's device); `reparent` → `ready` 7–9 ms, also for
 | `ui.rs` | The second pass: rounded rectangles plus an atlas of the bar's texts and icons |
 | `highlight.rs` | Output highlighting: Ethereon's rules (`highlight.ts`) by group and profile, plus the user's |
 | `input.rs` | Keys and mouse -> VT sequences |
-| `config/` | `etherm.toml`: the registry of settings (`schema.rs`, one file per area in `sections/`), reading and surgical writing (`file.rs`), presets that keep today's look (`presets.rs`: Ethereon's Neovim terminal, the old athanor look, Dark+) and color schemes (`schemes.rs`, `schemes_gen.rs` from `scripts/gen-schemes.py`) |
+| `config/` | `etherm.toml`: the registry of settings (`schema.rs`, one file per area in `sections/`), reading and surgical writing (`file.rs`), the same settings as JSON (`json.rs`: `etherm.json`, its schema, copy and paste), presets that keep today's look (`presets.rs`: Ethereon's Neovim terminal, the old athanor look, Dark+) and color schemes (`schemes.rs`, `schemes_gen.rs` from `scripts/gen-schemes.py`) |
 | `shell/` | What Etherm hands PowerShell: `etherm.ps1` from `[psreadline]` (`psreadline.rs`, `recipes.rs`), the oh-my-posh copy and its preview (`prompt.rs`), the profile block (`hook.rs`), the settings sample (`sample.rs`) and the reapply chord (`mod.rs`); the PowerShell parts are in `apps/etherm/shell/` |
 | `splash.rs` | athanor's splash, native: a port of `~/.config/athanor/splash.ps1` (Windows Terminal branch) that produces the same VT bytes |
 | `sysinfo.rs` | The splash's system data with direct Win32 calls (registry, memory, disk, uptime, the shell's file version) |

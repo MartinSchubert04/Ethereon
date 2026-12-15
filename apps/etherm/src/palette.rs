@@ -26,6 +26,8 @@ pub enum What {
     Jump(Section, &'static str),
     /// Elige este valor de una opcion (los esquemas y las fuentes se ven antes de elegirlos).
     Set(&'static str, Value),
+    /// Lo mismo que un boton de settings (las opciones como JSON).
+    Button(crate::settings::rows::Btn),
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +87,12 @@ pub fn items(cfg: &Config, keymap: &keys::Keymap, fonts: Option<Vec<String>>) ->
     if let Some(fonts) = fonts {
         for f in fonts {
             out.push(Item { what: What::Set("font.family", Value::Str(f.clone())), label: format!("Font: {f}"), hint: String::new(), face: Face::Family(f), swatch: None, preview: true });
+        }
+    }
+    {
+        use crate::settings::rows::Btn;
+        for (b, label) in [(Btn::JsonEdit, "Settings: edit as JSON (etherm.json)"), (Btn::JsonCopy, "Settings: copy as JSON"), (Btn::JsonPaste, "Settings: paste from JSON")] {
+            out.push(plain(What::Button(b), label.into(), Section::Advanced.title().into()));
         }
     }
     for s in config::sections::all() {
@@ -200,6 +208,11 @@ impl App {
                 if let Some(s) = config::file::lookup(key) {
                     self.commit("", move |c| (s.set)(c, &v));
                 }
+            }
+            What::Button(b) => {
+                // Con el cajon abierto, para que se vea lo que paso.
+                self.settings_open(Some(Section::Advanced));
+                self.button(b);
             }
             What::Jump(sec, key) => {
                 self.settings_open(Some(sec));

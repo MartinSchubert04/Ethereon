@@ -28,14 +28,16 @@ pub struct Issue {
     pub message: String,
     /// Error (el archivo no se usa) o aviso (se usa igual).
     pub error: bool,
+    /// De que archivo (`etherm.toml` o `etherm.json`).
+    pub file: &'static str,
 }
 
 impl std::fmt::Display for Issue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.line == 0 {
-            write!(f, "{FILE}: {}", self.message)
+            write!(f, "{}: {}", self.file, self.message)
         } else {
-            write!(f, "{FILE}:{}:{}: {}", self.line, self.col, self.message)
+            write!(f, "{}:{}:{}: {}", self.file, self.line, self.col, self.message)
         }
     }
 }
@@ -47,7 +49,7 @@ pub fn lookup(key: &str) -> Option<&'static Setting> {
 }
 
 /// Hay alguna opcion debajo de esta tabla.
-fn is_table(prefix: &str) -> bool {
+pub(crate) fn is_table(prefix: &str) -> bool {
     sections::all().any(|s| s.key.len() > prefix.len() && s.key.starts_with(prefix) && s.key.as_bytes()[prefix.len()] == b'.')
 }
 
@@ -83,13 +85,13 @@ fn walk(table: &DeTable, prefix: &str, text: &str, cfg: &mut Config, issues: &mu
             let r = convert(v.get_ref()).and_then(|val| (s.set)(cfg, &val));
             if let Err(e) = r {
                 let (line, col) = line_col(text, v.span().start);
-                issues.push(Issue { line, col, message: format!("{key}: {e}"), error: true });
+                issues.push(Issue { line, col, message: format!("{key}: {e}"), error: true, file: FILE });
             }
         } else if let (DeValue::Table(t), true) = (v.get_ref(), is_table(&key)) {
             walk(t, &key, text, cfg, issues);
         } else {
             let (line, col) = line_col(text, k.span().start);
-            issues.push(Issue { line, col, message: format!("unknown key {key}"), error: false });
+            issues.push(Issue { line, col, message: format!("unknown key {key}"), error: false, file: FILE });
         }
     }
 }
@@ -103,7 +105,7 @@ pub fn parse(text: &str) -> (Config, Vec<Issue>) {
         Ok(t) => walk(t.get_ref(), "", text, &mut cfg, &mut issues),
         Err(e) => {
             let (line, col) = e.span().map(|s| line_col(text, s.start)).unwrap_or((0, 0));
-            issues.push(Issue { line, col, message: e.message().trim().to_string(), error: true });
+            issues.push(Issue { line, col, message: e.message().trim().to_string(), error: true, file: FILE });
         }
     }
     (cfg, issues)
@@ -286,6 +288,46 @@ impl Doc {
         std::fs::write(&tmp, self.doc.to_string()).map_err(|e| format!("{}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, &self.path).map_err(|e| format!("{}: {e}", self.path.display()))
     }
+}
+
+/// Escribe en el documento el cambio de una opcion: las tablas (`[keys]`, `[profile.*]`) clave por
+/// clave, asi lo demas del archivo (y sus comentarios) queda igual.
+pub fn write_value(doc: &mut Doc, key: &str, old: Option<&Value>, new: &Value) -> Result<(), String> {
+    let default = lookup(key).map(|s| (s.default)());
+    if let (Some(Value::Table(o)), Value::Table(n)) = (old, new) {
+        let dotted = o.iter().chain(n.iter()).any(|(k, _)| k.contains('.') || k.contains('"'));
+        if !dotted && !n.is_empty() {
+            for (k, v) in n {
+                let ov = o.iter().find(|(ok, _)| ok == k).map(|(_, v)| v);
+                if ov != Some(v) {
+                    write_value(doc, &format!("{key}.{k}"), ov, v)?;
+                }
+            }
+            for (k, _) in o {
+                if !n.iter().any(|(nk, _)| nk == k) {
+                    doc.remove(&format!("{key}.{k}"));
+                }
+            }
+            return Ok(());
+        }
+    }
+    if default.as_ref() == Some(new) {
+        doc.remove(key);
+        return Ok(());
+    }
+    doc.set(key, new)
+}
+
+/// Lleva `etherm.toml` de `old` (lo que tiene) a `new`: solo las claves que cambian (`write_value`).
+pub fn save_changes(path: &Path, old: &Config, new: &Config) -> Result<(), String> {
+    let mut doc = Doc::open(path)?;
+    for s in sections::all() {
+        let (o, n) = ((s.get)(old), (s.get)(new));
+        if o != n {
+            write_value(&mut doc, s.key, Some(&o), &n)?;
+        }
+    }
+    doc.save()
 }
 
 fn edit_value(v: &toml_edit::Value) -> Option<Value> {
