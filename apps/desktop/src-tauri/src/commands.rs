@@ -573,6 +573,12 @@ pub fn inspect_windows_list(s: State<AppState>) -> Vec<InspectWindow> {
     s.broker.inspect_windows()
 }
 
+/// Abre la ventana de inspeccion sin pedido: en `hosts`, o en todos los de Approval si viene vacia.
+#[tauri::command]
+pub fn inspect_windows_open(s: State<AppState>, hosts: Vec<String>, minutes: u32) -> R<Vec<String>> {
+    s.broker.open_inspect_windows(&hosts, minutes)
+}
+
 #[tauri::command]
 pub fn inspect_window_close(s: State<AppState>, host: String) {
     s.broker.close_inspect_window(&host)

@@ -953,7 +953,6 @@ impl Broker {
     /// inspeccion en su host por `minutes`. Tambien aprueba lo que solo mira y ya esperaba en
     /// ese host, y recuerda los minutos para la proxima.
     fn open_inspect_window(&self, id: u64, minutes: u32) -> Result<()> {
-        let minutes = minutes.clamp(1, MAX_INSPECT_WINDOW_MINUTES);
         let host = {
             let a = self.approvals.lock().unwrap();
             let p = a.get(&id).ok_or(Error::NotFound("that request is no longer waiting".into()))?;
@@ -962,6 +961,41 @@ impl Broker {
             }
             p.view.host.clone()
         };
+        self.start_inspect_windows(&[host], minutes)
+    }
+
+    /// La persona abre la ventana de inspeccion desde la cola sin que haya un pedido: en los
+    /// `hosts` nombrados, o en todos los que estan en modo Approval si la lista viene vacia.
+    /// Solo hosts en Approval (en los demas no cambiaria nada). Devuelve en cuales se abrio.
+    pub fn open_inspect_windows(&self, hosts: &[String], minutes: u32) -> Result<Vec<String>> {
+        self.touch_ui();
+        let targets = self.read(|d| -> Result<Vec<String>> {
+            let approval = |h: &Host| Self::effective_policy(d, h).mode == Mode::Approval;
+            if hosts.is_empty() {
+                return Ok(d.hosts.iter().filter(|h| approval(h)).map(|h| h.name.clone()).collect());
+            }
+            hosts
+                .iter()
+                .map(|name| {
+                    let h = d.hosts.iter().find(|h| &h.name == name).ok_or_else(|| Error::NotFound(format!("host `{name}`")))?;
+                    if !approval(h) {
+                        return Err(Error::Invalid(format!("`{name}` is not in Approval mode: there is nothing to skip")));
+                    }
+                    Ok(name.clone())
+                })
+                .collect()
+        })??;
+        if targets.is_empty() {
+            return Err(Error::Invalid("no host is in Approval mode".into()));
+        }
+        self.start_inspect_windows(&targets, minutes)?;
+        Ok(targets)
+    }
+
+    /// Abre (o alarga) la ventana en cada host, aprueba lo que solo mira y ya esperaba en
+    /// ellos y recuerda los minutos.
+    fn start_inspect_windows(&self, hosts: &[String], minutes: u32) -> Result<()> {
+        let minutes = minutes.clamp(1, MAX_INSPECT_WINDOW_MINUTES);
         if self.read(|d| d.settings.inspect_window_minutes)? != minutes {
             self.write(|d| {
                 d.settings.inspect_window_minutes = minutes;
@@ -969,13 +1003,16 @@ impl Broker {
             })?;
         }
         let until = chrono::Utc::now() + chrono::Duration::minutes(minutes as i64);
-        self.inspect_windows.lock().unwrap().insert(
-            host.clone(),
-            (Instant::now() + Duration::from_secs(minutes as u64 * 60), until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        );
+        let until = (Instant::now() + Duration::from_secs(minutes as u64 * 60), until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        {
+            let mut w = self.inspect_windows.lock().unwrap();
+            for h in hosts {
+                w.insert(h.clone(), until.clone());
+            }
+        }
         let ready: Vec<Pending> = {
             let mut a = self.approvals.lock().unwrap();
-            let ids: Vec<u64> = a.iter().filter(|(_, p)| p.view.host == host && p.view.inspect).map(|(k, _)| *k).collect();
+            let ids: Vec<u64> = a.iter().filter(|(_, p)| hosts.contains(&p.view.host) && p.view.inspect).map(|(k, _)| *k).collect();
             ids.iter().filter_map(|k| a.remove(k)).collect()
         };
         for p in ready {
@@ -2287,7 +2324,9 @@ mod tests {
             ("show clock\r", "show clock\r\n12:00:00\r\nsw1#"),
             ("show vlan\r", "show vlan\r\n1 default\r\nsw1#"),
             ("show vlan\r", "show vlan\r\n1 default\r\nsw1#"),
+            ("show vlan\r", "show vlan\r\n1 default\r\nsw1#"),
             ("reload\r", "reload\r\nsw1#"),
+            ("\r", "\r\nsw1#"),
             ("\r", "\r\nsw1#"),
             ("\r", "\r\nsw1#"),
             ("\r", "\r\nsw1#"),
@@ -2359,6 +2398,22 @@ mod tests {
         assert!(vlan.await.unwrap().is_ok());
         // 0 minutos se lee como 1.
         assert_eq!(b.settings().unwrap().inspect_window_minutes, 1);
+
+        // Abierta desde la cola sin pedido: vacia = todos los hosts en Approval (no el
+        // Guarded); un host que no esta en Approval o que no existe no se acepta.
+        b.close_inspect_window("sw1");
+        b.write(|d| {
+            d.hosts.push(Host { name: "g1".into(), policy: Some(Policy { mode: Mode::Guarded, ..Default::default() }), ..Default::default() });
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(b.open_inspect_windows(&[], 4).unwrap(), vec!["sw1".to_string()]);
+        assert_eq!(b.settings().unwrap().inspect_window_minutes, 4);
+        let r = b.agent_run(&ctx, "sw1", "show vlan", false, "x").await.unwrap();
+        assert!(r.stdout.contains("default"));
+        let e = b.open_inspect_windows(&["g1".into()], 4).unwrap_err().to_string();
+        assert!(e.contains("not in Approval"), "{e}");
+        assert!(b.open_inspect_windows(&["nope".into()], 4).is_err());
 
         // Al bloquear se borra.
         b.lock().await;

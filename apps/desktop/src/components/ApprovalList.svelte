@@ -8,12 +8,14 @@
   // Un pedido que solo mira (`a.inspect`) se puede aprobar con "Allow inspect for N min": lo
   // que solo mira en ese host corre sin preguntar esos minutos (ver broker.rs e intent.rs).
   // Los minutos se recuerdan en el vault; arriba de la lista se ven las ventanas abiertas,
-  // con Stop.
+  // con Stop. Mas arriba, la barra "Allow inspect on" abre la ventana sin esperar un pedido:
+  // en un host en modo Approval o en todos.
   import { Eye, FileDown, FileUp, Inbox, TriangleAlert } from "@lucide/svelte";
   import { human } from "./FilePanel.svelte";
   import Odometer from "./Odometer.svelte";
-  import { api, type Approval } from "../lib/api";
-  import { app, attempt } from "../lib/state.svelte";
+  import Select from "./Select.svelte";
+  import { api, type Approval, type Host } from "../lib/api";
+  import { app, attempt, toast } from "../lib/state.svelte";
   import { flip } from "svelte/animate";
   import { slide } from "svelte/transition";
   import { flipMs, rise } from "../lib/motion";
@@ -63,6 +65,31 @@
       .map((w) => ({ host: w.host, left: Math.ceil((Date.parse(w.until) - now) / 60000) }))
       .filter((w) => w.left > 0),
   );
+  // Los hosts donde la ventana sirve de algo: los que estan en modo Approval (propio o del grupo).
+  const modeOf = (h: Host) => (h.policy ?? app.snap?.groups.find((g) => g.name === h.group)?.policy)?.mode ?? "approval";
+  const askHosts = $derived((app.snap?.hosts ?? []).filter((h) => modeOf(h) === "approval").map((h) => h.name));
+  /** "" = todos los hosts en Approval. */
+  let target = $state("");
+  const targetOpts = $derived([
+    { value: "", label: "All hosts in Approval" },
+    ...askHosts.map((h) => ({ value: h, label: h })),
+  ]);
+  $effect(() => {
+    if (target && !askHosts.includes(target)) target = "";
+  });
+  async function openWindows() {
+    const m = Math.min(1440, Math.max(1, Math.round(mins || 0)));
+    let opened: string[] = [];
+    const ok = await attempt(async () => (opened = await api.inspectWindowsOpen(target ? [target] : [], m)));
+    if (!ok) return;
+    typedMins = null;
+    toast(`Inspect commands on ${opened.length === 1 ? opened[0] : `${opened.length} hosts`} run without asking for ${m} min`);
+  }
+  function openKey(e: KeyboardEvent) {
+    if (e.key !== "Enter" || e.isComposing || e.repeat) return;
+    e.preventDefault();
+    openWindows();
+  }
   function reject(a: Approval) {
     attempt(() => api.resolve(a.id, { action: "reject", note: notes[a.id] }));
   }
@@ -82,6 +109,16 @@
   </span>
 {/snippet}
 
+{#if askHosts.length}
+  <div class="allow" class:compact title="Commands that only look (and downloads) run without asking for these minutes. Commands that change something, sudo and uploads still ask.">
+    <Eye size={15} />
+    <button class="btn" onclick={openWindows}>Allow inspect on</button>
+    <span class="target"><Select bind:value={target} options={targetOpts} /></span>
+    <span class="faint">for</span>
+    <input type="number" class="mins" min="1" max="1440" aria-label="Minutes" value={mins} oninput={(e) => (typedMins = e.currentTarget.valueAsNumber)} onkeydown={openKey} />
+    <span class="faint">min</span>
+  </div>
+{/if}
 {#if windows.length}
   <div class="windows" class:compact>
     {#each windows as w (w.host)}
@@ -224,6 +261,26 @@
   }
   .mins {
     width: 64px;
+  }
+  .allow {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    margin-bottom: 12px;
+    color: var(--text-2);
+  }
+  .allow.compact {
+    margin-bottom: 8px;
+  }
+  .allow > :global(svg) {
+    flex: none;
+    color: var(--accent);
+  }
+  .target {
+    min-width: 0;
+    width: 200px;
+    max-width: 100%;
   }
   .windows {
     display: flex;

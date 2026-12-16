@@ -364,6 +364,7 @@ pub fn run() {
             commands::approval_resolve,
             commands::inspect_windows_list,
             commands::inspect_window_close,
+            commands::inspect_windows_open,
             commands::alerts_list,
             commands::alert_dismiss,
             commands::policy_test,

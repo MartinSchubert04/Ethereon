@@ -393,6 +393,8 @@ export const api = {
   resolve: (id: number, decision: Decision) => invoke<void>("approval_resolve", { id, decision }),
   inspectWindows: () => invoke<InspectWindow[]>("inspect_windows_list"),
   inspectWindowClose: (host: string) => invoke<void>("inspect_window_close", { host }),
+  /** `hosts` vacia: todos los hosts en modo Approval. Devuelve en cuales se abrio. */
+  inspectWindowsOpen: (hosts: string[], minutes: number) => invoke<string[]>("inspect_windows_open", { hosts, minutes }),
   alerts: () => invoke<Alert[]>("alerts_list"),
   alertDismiss: (id: number) => invoke<void>("alert_dismiss", { id }),
   policyTest: (host: string, command: string) =>
