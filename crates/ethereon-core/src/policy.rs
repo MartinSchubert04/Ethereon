@@ -61,12 +61,12 @@ pub fn default_denylist() -> Vec<String> {
 }
 
 /// La lista base del modo Inspect para un host SSH: los programas que solo miran. `oc`,
-/// `kubectl`, `curl`, `wget`, `redis-cli` y `php` no estan: los decide `intent.rs` por lo que
-/// hacen.
+/// `kubectl`, `curl`, `wget`, `redis-cli`, `php`, `awk`, `git`, `tmsh`, `hostname`, `set`,
+/// `declare`/`export`, `unzip` y `bash -n` no estan: los decide `intent.rs` por lo que hacen.
 pub fn default_allowlist() -> Vec<String> {
     [
         "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "zgrep", "rg", "wc", "uniq", "cut", "column",
-        "tr", "jq", "stat", "file", "du", "df", "free", "uptime", "ps", "pgrep", "top -b", "uname", "whoami", "id",
+        "tr", "jq", "yq !-i !--inplace !-s !--split-exp", "stat", "file", "du", "df", "free", "uptime", "ps", "pgrep", "top -b", "uname", "whoami", "id",
         "w", "who", "last", "ss", "netstat", "lsblk", "lscpu", "lsof", "nproc", "vmstat",
         "date !-s !--set", "dmesg !-C !-c !--clear !--read-clear",
         "ip !-b !-batch !-force !add !del !delete !set !change !chg !replace !append !prepend !flush !save !restore !-f !-force",
@@ -80,7 +80,6 @@ pub fn default_allowlist() -> Vec<String> {
         "docker ps|logs|images|inspect|stats|version|info|top",
         "docker compose ps|logs|config|ls",
         "docker-compose ps|logs|config",
-        "git !-c !-C !--exec-path !--output status|log|diff|show|branch|remote|ls-files|rev-parse|describe|blame|tag|cat-file",
         "nginx -t",
         // Red: resolver nombres y probar si algo responde.
         "getent", "dig", "nslookup", "host", "ping", "traceroute", "tracepath", "nc -z !-e !-c",
@@ -92,6 +91,9 @@ pub fn default_allowlist() -> Vec<String> {
         "diff", "cmp", "tac", "nl", "zcat", "comm", "paste", "printenv", "sleep", "seq", ":", "[",
         "sysctl !-w !--write !-p !--load !--system", "lsmod", "lspci", "lsusb", "getfacl", "namei", "tree",
         "hostnamectl status", "timedatectl status|show",
+        // Sintaxis y builtins de la shell que no tocan nada afuera.
+        "[[", "((", "read", "exit", "return", "break", "continue", "shift", "false", "wait", "type", "command -v|-V",
+        "bc", "mtr", "skopeo list-tags|inspect", "rabbitmq-diagnostics",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -172,7 +174,11 @@ pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], default
                 if let Err(why) = intent::redirects_ok(c) {
                     return Verdict::Deny(format!("inspect host: {why}"));
                 }
-                if c.argv.is_empty() || intent::wrapper_ok(c) {
+                if let Some(n) = &c.note {
+                    return Verdict::Deny(format!("inspect host: {n}"));
+                }
+                // Una funcion de la misma linea: su cuerpo ya se reviso como cualquier comando.
+                if c.argv.is_empty() || c.func || intent::wrapper_ok(c) {
                     continue;
                 }
                 if !own {
@@ -195,7 +201,7 @@ pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], default
 /// (`rm -r`, `shutdown`) no dicen nada de una ruta y se ignoran. Lo usan las
 /// transferencias de archivos, con la misma logica que un argumento de un comando.
 pub fn path_blocked<'a>(path: &str, rules: impl IntoIterator<Item = &'a String>) -> Option<&'a String> {
-    let w = Word { text: path.to_string(), dynamic: false, glob: false, quoted: true, hide: None };
+    let w = Word { text: path.to_string(), quoted: true, ..Default::default() };
     rules.into_iter().find(|r| matches!(Rule::parse(r), Rule::Path(p) if path_hit(&p, &w)))
 }
 
@@ -279,7 +285,9 @@ fn arg_match(alt: &str, arg: &str) -> bool {
     let b = alt.as_bytes();
     if b.len() == 2 && b[0] == b'-' && b[1] != b'-' {
         // -r tambien esta en -rf, -fr, -Rrf...
-        return arg == alt || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains(b[1] as char));
+        // Un grupo de letras termina en el primer caracter que no lo es (`-30 days` es un valor).
+        return arg == alt
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].chars().take_while(|c| c.is_ascii_alphanumeric()).any(|c| c == b[1] as char));
     }
     if alt.starts_with("--") {
         return arg == alt || arg.starts_with(&format!("{alt}="));
@@ -318,7 +326,28 @@ fn path_hit(pat: &str, w: &Word) -> bool {
     cands.iter().any(|raw| {
         let c = normalize(raw);
         if !pat.contains('/') {
-            c.split('/').any(|comp| glob(pat, comp) || (w.glob && glob(comp, pat)))
+            let comps: Vec<&str> = c.split('/').collect();
+            comps.iter().enumerate().any(|(i, comp)| {
+                if glob(pat, comp) {
+                    return true;
+                }
+                if !w.glob || !comp.contains(['*', '?', '[']) {
+                    return false;
+                }
+                // Un comodin de la shell no toca nombres ocultos (`*` no es `.ssh`, `.*` si), y
+                // en el medio de una ruta solo nombra carpetas: ahi solo cuentan las reglas de
+                // carpetas ocultas (`.ssh`), no las de archivos (`*_history`).
+                let hidden = pat.starts_with('.');
+                if (hidden && !comp.starts_with('.')) || (!hidden && i + 1 < comps.len()) {
+                    return false;
+                }
+                // `.*history` puede ser `.bash_history`; `x*` no es `x_history` salvo que sea `*`.
+                if comp.starts_with('.') {
+                    globs_meet(comp, pat)
+                } else {
+                    glob(comp, pat)
+                }
+            })
         } else {
             let p = normalize(pat);
             glob(&p, &c)
@@ -326,6 +355,60 @@ fn path_hit(pat: &str, w: &Word) -> bool {
                 || (w.glob && (glob(&c, &p) || glob(&c, &format!("{p}/x"))))
         }
     })
+}
+
+/// Si dos globs pueden nombrar lo mismo (una clase `[...]` cuenta como cualquier caracter).
+fn globs_meet(a: &str, b: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum T {
+        Star,
+        Any,
+        Lit(char),
+    }
+    fn toks(s: &str) -> Vec<T> {
+        let c: Vec<char> = s.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < c.len() {
+            match c[i] {
+                '*' => out.push(T::Star),
+                '?' => out.push(T::Any),
+                '[' => match c[i + 1..].iter().position(|&x| x == ']') {
+                    Some(e) => {
+                        out.push(T::Any);
+                        i += e + 1;
+                    }
+                    None => out.push(T::Lit('[')),
+                },
+                ch => out.push(T::Lit(ch)),
+            }
+            i += 1;
+        }
+        out
+    }
+    let (a, b) = (toks(a), toks(b));
+    // m[i][j]: a[i..] y b[j..] tienen algo en comun
+    let mut m = vec![vec![false; b.len() + 1]; a.len() + 1];
+    for i in (0..=a.len()).rev() {
+        for j in (0..=b.len()).rev() {
+            m[i][j] = if i == a.len() && j == b.len() {
+                true
+            } else if i < a.len() && a[i] == T::Star {
+                m[i + 1][j] || (j < b.len() && m[i][j + 1])
+            } else if j < b.len() && b[j] == T::Star {
+                m[i][j + 1] || (i < a.len() && m[i + 1][j])
+            } else if i < a.len() && j < b.len() {
+                let fit = match (a[i], b[j]) {
+                    (T::Lit(x), T::Lit(y)) => x == y,
+                    _ => true,
+                };
+                fit && m[i + 1][j + 1]
+            } else {
+                false
+            };
+        }
+    }
+    m[0][0]
 }
 
 /// Glob simple: `*`, `?` y clases `[abc]`, `[a-z]`, `[!x]`. `*` cruza `/`.
@@ -469,7 +552,10 @@ mod tests {
     fn hidden_commands() {
         assert!(denied(&eval("echo cm0gLXJmIC8= | base64 -d | sh", Mode::Guarded)));
         assert!(denied(&eval("X=rm; $X -rf /", Mode::Guarded)));
-        assert!(matches!(eval("X=ls; $X", Mode::Approval), Verdict::Ask(w) if !w.is_empty()));
+        assert!(matches!(eval("read X; $X", Mode::Approval), Verdict::Ask(w) if !w.is_empty()));
+        // Una variable con un texto fijo vale ese texto: se revisa lo que de verdad corre.
+        assert!(denied(&eval("X=rm; $X -rf /", Mode::Inspect)));
+        assert_eq!(eval("X=ls; $X", Mode::Inspect), Verdict::Allow);
     }
 
     #[test]
@@ -655,6 +741,21 @@ mod tests {
         assert_eq!(hit("/var/log/shutdown.log"), None);
         assert_eq!(hit("/etc/nginx/nginx.conf"), None);
         assert_eq!(hit("/home/u/notes.txt"), None);
+    }
+
+    /// Un comodin de la shell: `*` no nombra ocultos, y en el medio de la ruta es una carpeta.
+    #[test]
+    fn path_rules_with_wildcards() {
+        let blocked = |cmd: &str| denied(&eval(cmd, Mode::Guarded));
+        for cmd in ["cat ~/.s*/id_rsa", "cat /home/*/.ssh/id_rsa", "cat /root/.*history", "cat /root/.bash_h*", "cat /root/*", "cat /etc/sha*"] {
+            assert!(blocked(cmd), "{cmd}");
+        }
+        for cmd in ["grep -h pm /etc/php/*/fpm/pool.d/*.conf", "ls /tmp/stress*", "zgrep x /var/log/audit*", "cat /home/u/*/id_rsa"] {
+            assert!(!blocked(cmd), "{cmd}");
+        }
+        assert!(globs_meet(".*history", "*_history"));
+        assert!(globs_meet("*", ".ssh"));
+        assert!(!globs_meet("*.conf", "*_history"));
     }
 
     #[test]

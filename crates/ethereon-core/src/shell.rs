@@ -6,6 +6,24 @@
 //! `timeout` o `env`. Cuando no puede saber que se va a correr (un nombre de programa
 //! que sale de una variable, algo que entra a una shell por un pipe) lo marca como
 //! `hidden` y las reglas lo tratan con desconfianza.
+//!
+//! Tambien entiende lo que una linea arma para si misma:
+//!
+//! - Variables con un valor fijo (`C='--context=x'; oc $C get`): si se asignan una sola
+//!   vez (o siempre con el mismo texto), sin condiciones y antes de usarse, `$C` vale ese
+//!   texto. Si algo mas la puede cambiar (`read`, `for`, una funcion, `$(( ))`...), no.
+//! - Funciones definidas en la misma linea (`chk() { ...; }; chk a`): el cuerpo se revisa
+//!   como cualquier comando, y llamarla no corre otro programa.
+//! - `case`, `[[ ]]`, `(( ))`, `$(( ))` y `for` en cualquier lugar, como sintaxis.
+//!
+//! La aritmetica de bash (`$((x))`, `${a[x]}`, `${s:x}`, `[[ $x -eq 1 ]]`) evalua el valor
+//! de una variable como expresion, y `a[$(cmd)]` adentro corre `cmd`. Por eso, con un valor
+//! que no se sabe si es un numero, la palabra queda con una nota (`note`): corre lo que se
+//! ve, pero no cuenta como inspeccion.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Word {
@@ -19,6 +37,23 @@ pub struct Word {
     /// Algo adentro de la palabra hace que no se pueda saber que corre (por ejemplo un
     /// comando dentro de `${...}`); el motivo. El comando entero queda como oculto.
     pub hide: Option<String>,
+    /// Corre lo que se ve, pero no cuenta como inspeccion (aritmetica con un valor de
+    /// afuera, una variable que cambia que corre un programa); el motivo.
+    pub note: Option<String>,
+    /// El texto con cada parte dinamica que seguro es un numero escrita `0`, y las otras `x`:
+    /// para saber si el valor es un numero.
+    pub(crate) numtext: String,
+    /// Tiene, sin comillas, el valor de una variable conocida: la shell la parte en palabras.
+    pub(crate) split: bool,
+    /// Salio de una variable: no es una palabra clave aunque diga `if` o `case`.
+    pub(crate) expanded: bool,
+}
+
+impl Word {
+    /// El valor es un numero entero (o vacio).
+    pub(crate) fn is_num(&self) -> bool {
+        is_num_text(&self.numtext)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +79,10 @@ pub struct Simple {
     pub wrapper: bool,
     /// No se puede saber que va a correr; el motivo.
     pub hidden: Option<String>,
+    /// Corre lo que se ve, pero no cuenta como inspeccion; el motivo.
+    pub note: Option<String>,
+    /// Llama a una funcion definida antes en la misma linea (su cuerpo se reviso aparte).
+    pub func: bool,
 }
 
 impl Simple {
@@ -80,24 +119,316 @@ pub fn suspicious_char(src: &str) -> Option<String> {
 
 pub fn parse(src: &str) -> Result<Vec<Simple>, String> {
     let chars: Vec<char> = src.chars().collect();
-    let mut out = Vec::new();
+    // Cada pasada usa lo que la anterior supo de las variables y funciones; cuando ya no
+    // cambia nada, esa es la lectura.
+    let mut known = Known::default();
+    for _ in 0..4 {
+        let mut out = Out::new(known.clone());
+        parse_into(&chars, &mut out, 0)?;
+        let next = known_from(&out.facts);
+        if next == known {
+            return Ok(alternatives(&chars, &known)?.unwrap_or(out.cmds));
+        }
+        known = next;
+    }
+    // No se estabilizo: sin resolver nada.
+    let mut out = Out::new(Known::default());
     parse_into(&chars, &mut out, 0)?;
-    Ok(out)
+    Ok(out.cmds)
+}
+
+/// Las variables que toman varios textos fijos (`for c in "$A" "$B"`): la linea se lee con
+/// cada combinacion y quedan todos los comandos (cada uno corre con alguno de esos valores).
+fn alternatives(chars: &[char], known: &Known) -> Result<Option<Vec<Simple>>, String> {
+    if known.alts.is_empty() {
+        return Ok(None);
+    }
+    let keys: Vec<(&Key, &Vec<String>)> = known.alts.iter().collect();
+    let total = keys.iter().try_fold(1usize, |t, (_, v)| t.checked_mul(v.len()).filter(|t| *t <= 16));
+    let Some(total) = total else { return Ok(None) };
+    let mut cmds = Vec::new();
+    let mut seen = HashSet::new();
+    for combo in 0..total {
+        let mut k = known.clone();
+        let mut i = combo;
+        for (key, vals) in &keys {
+            k.vals.insert((*key).clone(), vals[i % vals.len()].clone());
+            i /= vals.len();
+        }
+        let mut out = Out::new(k);
+        parse_into(chars, &mut out, 0)?;
+        for c in out.cmds {
+            if seen.insert(format!("{c:?}")) {
+                cmds.push(c);
+            }
+        }
+    }
+    Ok(Some(cmds))
 }
 
 const MAX_DEPTH: usize = 8;
+
+const ARITH_NOTE: &str = "arithmetic on a value that is only known at run time can run commands";
+
+// --------------------------------------------------------------- lo que sabe la linea
+
+/// Una variable o funcion: el alcance (la linea, o el script de un `sh -c`) y el nombre.
+type Key = (u64, String);
+
+#[derive(Clone, Debug, PartialEq)]
+enum Val {
+    /// Un texto fijo.
+    Lit(String),
+    /// Seguro un numero (resultado de `$(( ))`, `$(date +%s)`...).
+    Num,
+    Other,
+}
+
+/// Lo que una pasada sabe de las variables y funciones de la linea.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Known {
+    vals: HashMap<Key, String>,
+    /// Toma uno de varios textos fijos (`for c in a b`): se lee la linea con cada uno.
+    alts: HashMap<Key, Vec<String>>,
+    nums: HashSet<Key>,
+    funcs: HashSet<Key>,
+    /// Arreglos asociativos (`declare -A`): sus indices son texto, no aritmetica.
+    assoc: HashSet<Key>,
+}
+
+/// Una asignacion (o definicion de funcion): el valor, si corre siempre que corre su
+/// bloque, el orden y el bloque.
+struct Def {
+    val: Val,
+    sure: bool,
+    seq: usize,
+    block: usize,
+}
+
+/// Un uso: el orden y los bloques abiertos en ese punto.
+struct Use {
+    seq: usize,
+    blocks: Vec<usize>,
+}
+
+/// Lo que se va viendo en una pasada, para la siguiente.
+#[derive(Default)]
+struct Facts {
+    assigns: HashMap<Key, Vec<Def>>,
+    /// Cambian de otra forma (`read`, `unset`, `select`...).
+    tainted: HashSet<Key>,
+    /// Alcances donde algo puede cambiar cualquier variable (`source`, `declare -n`).
+    opaque: HashSet<u64>,
+    uses: HashMap<Key, Vec<Use>>,
+    defs: HashMap<Key, Vec<Def>>,
+    calls: HashMap<Key, Vec<Use>>,
+    unset: HashSet<Key>,
+    assoc: HashMap<Key, Vec<Def>>,
+}
+
+/// Cada uso tiene antes una asignacion que seguro corrio: en su mismo bloque o en uno que
+/// lo contiene, sin condiciones adentro de ese bloque.
+fn covered(defs: &[Def], uses: &[Use]) -> bool {
+    uses.iter().all(|u| defs.iter().any(|d| d.sure && d.seq < u.seq && u.blocks.contains(&d.block)))
+}
+
+/// Variables de bash que no guardan lo que se les asigna.
+const SPECIAL_VARS: &[&str] = &[
+    "RANDOM", "SRANDOM", "SECONDS", "LINENO", "BASHPID", "EPOCHSECONDS", "EPOCHREALTIME", "HISTCMD", "BASH_COMMAND",
+    "FUNCNAME", "GROUPS", "DIRSTACK", "PIPESTATUS", "BASH_SUBSHELL", "OPTIND", "OPTARG", "REPLY", "PWD", "OLDPWD",
+];
+
+fn known_from(f: &Facts) -> Known {
+    let mut k = Known::default();
+    for (key, list) in &f.assigns {
+        if f.tainted.contains(key) || f.opaque.contains(&key.0) || SPECIAL_VARS.contains(&key.1.as_str()) {
+            continue;
+        }
+        if !covered(list, f.uses.get(key).map_or(&[], |u| &u[..])) {
+            continue;
+        }
+        let lits: Option<Vec<String>> = list.iter().map(|a| if let Val::Lit(v) = &a.val { Some(v.clone()) } else { None }).collect();
+        if let Some(mut l) = lits {
+            l.sort();
+            l.dedup();
+            match l.len() {
+                1 => {
+                    k.vals.insert(key.clone(), l.remove(0));
+                }
+                2..=6 => {
+                    k.alts.insert(key.clone(), l);
+                }
+                _ => {}
+            }
+        }
+        if list.iter().all(|a| match &a.val {
+            Val::Num => true,
+            Val::Lit(v) => is_num_text(v),
+            Val::Other => false,
+        }) {
+            k.nums.insert(key.clone());
+        }
+    }
+    for (key, list) in &f.defs {
+        if f.unset.contains(key) || f.opaque.contains(&key.0) {
+            continue;
+        }
+        if covered(list, f.calls.get(key).map_or(&[], |u| &u[..])) {
+            k.funcs.insert(key.clone());
+        }
+    }
+    for (key, list) in &f.assoc {
+        if !f.unset.contains(key) && !f.opaque.contains(&key.0) && covered(list, f.uses.get(key).map_or(&[], |u| &u[..])) {
+            k.assoc.insert(key.clone());
+        }
+    }
+    k
+}
+
+fn is_num_text(t: &str) -> bool {
+    let t = t.trim();
+    let t = t.strip_prefix('-').unwrap_or(t);
+    t.chars().all(|c| c.is_ascii_digit())
+}
+
+struct Out {
+    cmds: Vec<Simple>,
+    known: Known,
+    facts: Facts,
+    seq: usize,
+    /// Alcance actual: la linea (0) o el script de una shell.
+    scope: u64,
+    /// Bloques abiertos: el alcance entero, y cada `if`, rama, bucle, `{ }`, `( )`, `$( )`...
+    frames: Vec<usize>,
+    next_frame: usize,
+    /// Dentro de una lista con `&&`, `||`, `|` o `&`: lo que se asigna puede no correr, o
+    /// corre en una subshell.
+    chain: bool,
+    /// El comando lo corre un envoltorio (`timeout`, `command`, un pod): no llama funciones.
+    no_func: bool,
+}
+
+impl Out {
+    fn new(known: Known) -> Out {
+        Out {
+            cmds: Vec::new(),
+            known,
+            facts: Facts::default(),
+            seq: 0,
+            scope: 0,
+            frames: vec![0],
+            next_frame: 0,
+            chain: false,
+            no_func: false,
+        }
+    }
+    fn push(&mut self, s: Simple) {
+        self.cmds.push(s);
+    }
+    fn len(&self) -> usize {
+        self.cmds.len()
+    }
+    fn tick(&mut self) -> usize {
+        self.seq += 1;
+        self.seq
+    }
+    fn key(&self, name: &str) -> Key {
+        (self.scope, name.to_string())
+    }
+    fn block(&self) -> usize {
+        *self.frames.last().unwrap_or(&0)
+    }
+    fn open(&mut self) {
+        self.next_frame += 1;
+        self.frames.push(self.next_frame);
+    }
+    fn close(&mut self) {
+        if self.frames.len() > 1 {
+            self.frames.pop();
+        }
+    }
+    /// Una asignacion de este punto seguro corre cuando corre su bloque.
+    fn defining(&self) -> bool {
+        !self.chain
+    }
+    /// Empieza una lista con `&&`, `||`, `|` o `&`.
+    fn branch(&mut self) {
+        self.chain = true;
+    }
+    fn here(&mut self) -> Use {
+        Use { seq: self.tick(), blocks: self.frames.clone() }
+    }
+    fn def(&mut self, val: Val, sure: bool) -> Def {
+        Def { val, sure, seq: self.tick(), block: self.block() }
+    }
+    fn used(&mut self, name: &str) {
+        let k = self.key(name);
+        let u = self.here();
+        self.facts.uses.entry(k).or_default().push(u);
+    }
+    fn assign(&mut self, name: &str, val: Val, defining: bool) {
+        let k = self.key(name);
+        let d = self.def(val, defining);
+        self.facts.assigns.entry(k).or_default().push(d);
+    }
+    fn taint(&mut self, name: &str) {
+        let k = self.key(name);
+        self.facts.tainted.insert(k);
+    }
+    fn value(&self, name: &str) -> Option<String> {
+        self.known.vals.get(&self.key(name)).cloned()
+    }
+    fn num(&self, name: &str) -> bool {
+        self.known.nums.contains(&self.key(name))
+    }
+}
+
+/// `$( )`, backticks, `<( )`: corre en una subshell.
+fn sub_parse(s: &[char], out: &mut Out, depth: usize) -> Result<(), String> {
+    let (len, chain) = (out.frames.len(), std::mem::take(&mut out.chain));
+    out.open();
+    let r = parse_into(s, out, depth);
+    out.frames.truncate(len);
+    out.chain = chain;
+    r
+}
+
+/// El script de otra shell (`sh -c '...'`): sus variables y funciones son aparte.
+fn script_parse(text: &str, out: &mut Out, depth: usize) -> Result<(), String> {
+    let mut h = DefaultHasher::new();
+    out.scope.hash(&mut h);
+    text.hash(&mut h);
+    let saved = (out.scope, std::mem::take(&mut out.frames), out.chain, out.no_func);
+    out.scope = h.finish();
+    out.next_frame += 1;
+    out.frames = vec![out.next_frame];
+    out.chain = false;
+    out.no_func = false;
+    let chars: Vec<char> = text.chars().collect();
+    let r = parse_into(&chars, out, depth);
+    (out.scope, out.frames, out.chain, out.no_func) = saved;
+    r
+}
+
+// ------------------------------------------------------------------------- parser
 
 fn is_op(c: char) -> bool {
     matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '\n')
 }
 
-fn parse_into(s: &[char], out: &mut Vec<Simple>, depth: usize) -> Result<(), String> {
+fn op_word(t: &str) -> Word {
+    Word { text: t.into(), numtext: t.into(), ..Default::default() }
+}
+
+fn parse_into(s: &[char], out: &mut Out, depth: usize) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err("command is nested too deeply".into());
     }
     let mut i = 0;
     let mut cur = Simple::default();
     let mut piped = false;
+    // `case` abiertos; `true` = lo que sigue es un patron.
+    let mut cases: Vec<bool> = Vec::new();
     let n = s.len();
     while i < n {
         let c = s[i];
@@ -109,9 +440,36 @@ fn parse_into(s: &[char], out: &mut Vec<Simple>, depth: usize) -> Result<(), Str
             i += 2;
             continue;
         }
+        if cases.last() == Some(&true) && cur.argv.is_empty() {
+            if c == '\n' || c == ';' {
+                i += 1;
+                continue;
+            }
+            if word_at(s, i, "esac") {
+                cases.pop();
+                i += 4;
+                continue;
+            }
+            i = case_pattern(s, i, out, depth)?;
+            *cases.last_mut().unwrap() = false;
+            out.open();
+            continue;
+        }
         match c {
+            // `;;`, `;&`, `;;&`: termina una rama del `case`.
+            ';' if !cases.is_empty() && i + 1 < n && (s[i + 1] == ';' || s[i + 1] == '&') => {
+                finish(&mut cur, &mut piped, false, out, depth)?;
+                i += 2;
+                if i < n && s[i] == '&' {
+                    i += 1;
+                }
+                *cases.last_mut().unwrap() = true;
+                out.close();
+                out.chain = false;
+            }
             '\n' | ';' => {
                 finish(&mut cur, &mut piped, false, out, depth)?;
+                out.chain = false;
                 i += 1;
             }
             '&' if i + 1 < n && s[i + 1] == '>' => {
@@ -123,10 +481,17 @@ fn parse_into(s: &[char], out: &mut Vec<Simple>, depth: usize) -> Result<(), Str
                 cur.redirs.push(Redir { op: op.into(), target: w });
             }
             '&' => {
-                i += if i + 1 < n && s[i + 1] == '&' { 2 } else { 1 };
+                out.branch();
+                let and = i + 1 < n && s[i + 1] == '&';
+                i += if and { 2 } else { 1 };
                 finish(&mut cur, &mut piped, false, out, depth)?;
+                if !and {
+                    // `x &` corre en otra subshell; lo que sigue, como despues de `;`.
+                    out.chain = false;
+                }
             }
             '|' => {
+                out.branch();
                 if i + 1 < n && s[i + 1] == '|' {
                     i += 2;
                     finish(&mut cur, &mut piped, false, out, depth)?;
@@ -135,8 +500,64 @@ fn parse_into(s: &[char], out: &mut Vec<Simple>, depth: usize) -> Result<(), Str
                     finish(&mut cur, &mut piped, true, out, depth)?;
                 }
             }
-            '(' | ')' | '{' | '}' if c != '{' && c != '}' || is_lone_brace(s, i) => {
+            '(' => {
+                // `(( ))` (y `for (( ; ; ))`): aritmetica, no una subshell.
+                let for_head = cur.argv.split_last().is_some_and(|(l, b)| kw(l) && l.text == "for" && b.iter().all(is_keyword));
+                if i + 1 < n && s[i + 1] == '(' && (at_command(&cur) || for_head) {
+                    if let Some(end) = arith_end(s, i + 2) {
+                        if cur.argv.last().is_some_and(|w| kw(w) && w.text == "for") {
+                            cur.argv.pop();
+                        }
+                        let mut w = op_word("((");
+                        arith(&s[i + 2..end], &mut w, out, depth)?;
+                        cur.argv.push(w);
+                        i = end + 2;
+                        continue;
+                    }
+                }
+                // `nombre()`: define una funcion.
+                if let Some(name) = func_name(&cur) {
+                    let mut j = i + 1;
+                    while j < n && (s[j] == ' ' || s[j] == '\t') {
+                        j += 1;
+                    }
+                    if j < n && s[j] == ')' {
+                        define(out, &name);
+                        cur = Simple::default();
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                // `x=(a b)`: un arreglo; su valor no es un texto fijo.
+                if i > 0 && s[i - 1] == '=' {
+                    if let Some(w) = cur.argv.last().filter(|w| is_assignment(w)) {
+                        out.taint(&assignment_name(w));
+                    }
+                }
                 finish(&mut cur, &mut piped, false, out, depth)?;
+                out.open();
+                i += 1;
+            }
+            ')' => {
+                finish(&mut cur, &mut piped, false, out, depth)?;
+                out.close();
+                i += 1;
+            }
+            '{' if is_lone_brace(s, i) => {
+                // `function nombre {`
+                if cur.argv.iter().any(|w| kw(w) && w.text == "function") {
+                    if let Some(name) = func_name(&cur) {
+                        define(out, &name);
+                        cur = Simple::default();
+                    }
+                }
+                finish(&mut cur, &mut piped, false, out, depth)?;
+                out.open();
+                i += 1;
+            }
+            '}' if is_lone_brace(s, i) => {
+                finish(&mut cur, &mut piped, false, out, depth)?;
+                out.close();
                 i += 1;
             }
             '#' => {
@@ -147,8 +568,8 @@ fn parse_into(s: &[char], out: &mut Vec<Simple>, depth: usize) -> Result<(), Str
             '<' | '>' if i + 1 < n && s[i + 1] == '(' => {
                 // Sustitucion de proceso <( ) / >( ): se analiza adentro.
                 let end = matching_paren(s, i + 2)?;
-                parse_into(&s[i + 2..end], out, depth + 1)?;
-                cur.argv.push(Word { text: "<(...)".into(), dynamic: true, ..Default::default() });
+                sub_parse(&s[i + 2..end], out, depth + 1)?;
+                cur.argv.push(Word { text: "<(...)".into(), numtext: "x".into(), dynamic: true, ..Default::default() });
                 i = end + 1;
             }
             '<' | '>' => {
@@ -181,18 +602,218 @@ fn parse_into(s: &[char], out: &mut Vec<Simple>, depth: usize) -> Result<(), Str
                 }
             }
             _ => {
+                // `[[ ... ]]`: adentro `<`, `>`, `&&`, `||` y los parentesis son de la prueba.
+                if c == '[' && at_command(&cur) && i + 2 < n && s[i + 1] == '[' && s[i + 2].is_whitespace() {
+                    let (words, ni) = read_test(s, i + 2, out, depth)?;
+                    cur.argv.extend(words);
+                    i = ni;
+                    continue;
+                }
                 let (w, ni) = read_word(s, i, out, depth)?;
                 i = ni;
-                cur.argv.push(w);
+                if !cases.is_empty() && at_command(&cur) && kw(&w) && w.text == "esac" {
+                    if cases.pop() == Some(false) {
+                        out.close();
+                    }
+                    continue;
+                }
+                // Los bloques se abren y cierran al leer la palabra clave, antes de leer lo
+                // que sigue (`else echo $x` ya no ve lo asignado en el `then`).
+                if at_command(&cur) && kw(&w) {
+                    match w.text.as_str() {
+                        "if" | "while" | "until" | "for" | "select" => out.open(),
+                        "else" | "elif" => {
+                            out.close();
+                            out.open();
+                        }
+                        "fi" | "done" => out.close(),
+                        _ => {}
+                    }
+                }
+                push_word(&mut cur, w);
+                if is_case_header(&cur) {
+                    cur = Simple::default();
+                    cases.push(true);
+                }
             }
         }
     }
     finish(&mut cur, &mut piped, false, out, depth)
 }
 
+/// Solo palabras clave hasta aca: lo que sigue esta donde va un comando.
+fn at_command(cur: &Simple) -> bool {
+    cur.argv.iter().all(is_keyword)
+}
+
+/// `nombre` de `nombre()` o `function nombre`: la ultima palabra, con solo palabras clave antes.
+fn func_name(cur: &Simple) -> Option<String> {
+    let (last, before) = cur.argv.split_last()?;
+    let ok = kw(last)
+        && !last.dynamic
+        && !last.glob
+        && !KEYWORDS.contains(&last.text.as_str())
+        && last.text.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && last.text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        && before.iter().all(|w| is_keyword(w) || (kw(w) && w.text == "function"));
+    ok.then(|| last.text.clone())
+}
+
+fn define(out: &mut Out, name: &str) {
+    let sure = out.defining();
+    let k = out.key(name);
+    let d = out.def(Val::Other, sure);
+    out.facts.defs.entry(k).or_default().push(d);
+}
+
+/// `case PALABRA in`, con solo palabras clave antes.
+fn is_case_header(cur: &Simple) -> bool {
+    let a = &cur.argv;
+    let n = a.len();
+    n >= 3 && kw(&a[n - 1]) && a[n - 1].text == "in" && kw(&a[n - 3]) && a[n - 3].text == "case" && a[..n - 3].iter().all(is_keyword)
+}
+
+/// `palabra` empieza en `i` y termina ahi (espacio, `;`, `)` o fin).
+fn word_at(s: &[char], i: usize, word: &str) -> bool {
+    let w: Vec<char> = word.chars().collect();
+    s.len() >= i + w.len() && s[i..i + w.len()] == w[..] && s.get(i + w.len()).is_none_or(|c| c.is_whitespace() || matches!(c, ';' | ')' | '&' | '|'))
+}
+
+/// Un patron de `case` (`a|b*)`): se lee (puede tener `$( )`) y se descarta.
+fn case_pattern(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<usize, String> {
+    let n = s.len();
+    if s[i] == '(' {
+        i += 1;
+    }
+    loop {
+        while i < n && (s[i] == ' ' || s[i] == '\t') {
+            i += 1;
+        }
+        if i >= n {
+            return Err("unterminated case".into());
+        }
+        match s[i] {
+            ')' => return Ok(i + 1),
+            '|' => i += 1,
+            c if is_op(c) => return Err("unexpected character in a case pattern".into()),
+            _ => {
+                let (_, ni) = read_word(s, i, out, depth)?;
+                if ni == i {
+                    return Err("unexpected character in a case pattern".into());
+                }
+                i = ni;
+            }
+        }
+    }
+}
+
+const ARITH_TEST: &[&str] = &["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
+
+/// `[[ ... ]]` desde despues de `[[`: las palabras, con `[[` y `]]`.
+fn read_test(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(Vec<Word>, usize), String> {
+    let n = s.len();
+    let mut words = vec![op_word("[[")];
+    loop {
+        while i < n && matches!(s[i], ' ' | '\t' | '\r' | '\n') {
+            i += 1;
+        }
+        if i + 1 < n && s[i] == '\\' && s[i + 1] == '\n' {
+            i += 2;
+            continue;
+        }
+        if i >= n {
+            return Err("unterminated [[".into());
+        }
+        if s[i] == ']' && i + 1 < n && s[i + 1] == ']' && (i + 2 >= n || s[i + 2].is_whitespace() || matches!(s[i + 2], ';' | '&' | '|' | ')')) {
+            words.push(op_word("]]"));
+            // -eq y compania evaluan sus dos lados como aritmetica; `-v a[i]` tambien.
+            let mut risky = false;
+            for k in 0..words.len() {
+                let t = &words[k];
+                if t.quoted {
+                    continue;
+                }
+                if ARITH_TEST.contains(&t.text.as_str()) {
+                    risky |= [k.checked_sub(1), Some(k + 1)].into_iter().flatten().any(|o| words.get(o).is_some_and(|w| !w.is_num()));
+                }
+                if t.text == "-v" && words.get(k + 1).is_some_and(|w| w.text.contains('[')) {
+                    risky = true;
+                }
+            }
+            if risky {
+                words[0].note = Some(ARITH_NOTE.into());
+            }
+            return Ok((words, i + 2));
+        }
+        if matches!(s[i], '&' | '|' | '<' | '>' | '(' | ')') {
+            let st = i;
+            if matches!(s[i], '&' | '|') {
+                while i < n && s[i] == s[st] {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            let t: String = s[st..i].iter().collect();
+            words.push(op_word(&t));
+            continue;
+        }
+        let (w, ni) = read_word(s, i, out, depth)?;
+        if ni == i {
+            i += 1;
+            continue;
+        }
+        words.push(w);
+        i = ni;
+    }
+}
+
+/// Agrega una palabra al comando; si trae el valor de una variable sin comillas, la parte
+/// como lo hace la shell.
+fn push_word(cur: &mut Simple, mut w: Word) {
+    if !w.split {
+        cur.argv.push(w);
+        return;
+    }
+    w.split = false;
+    let decl = cur.argv.iter().find(|a| !is_keyword(a)).is_some_and(|a| DECL.contains(&a.text.as_str()));
+    let assign_pos = decl || cur.argv.iter().all(|a| is_keyword(a) || is_assignment(a));
+    // `X=$Y` no se parte; un texto con comillas y una variable partida no se sabe armar.
+    if assign_pos && is_assignment(&w) {
+        cur.argv.push(w);
+        return;
+    }
+    if w.quoted {
+        w.dynamic = true;
+        w.numtext = "x".into();
+        cur.argv.push(w);
+        return;
+    }
+    let mut first = true;
+    for piece in w.text.split([' ', '\t', '\n']).filter(|p| !p.is_empty()) {
+        let mut p = Word {
+            text: piece.into(),
+            numtext: if w.dynamic { "x".into() } else { piece.into() },
+            dynamic: w.dynamic,
+            glob: w.glob,
+            expanded: true,
+            ..Default::default()
+        };
+        if first {
+            p.hide = w.hide.clone();
+            p.note = w.note.clone();
+            first = false;
+        }
+        cur.argv.push(p);
+    }
+    if first && (w.hide.is_some() || w.note.is_some()) {
+        cur.argv.push(w);
+    }
+}
+
 /// `{` y `}` solo separan cuando van sueltos (grupos `{ cmd; }`), no en `a{b,c}`.
 fn is_lone_brace(s: &[char], i: usize) -> bool {
-    let before = i == 0 || s[i - 1].is_whitespace() || matches!(s[i - 1], ';' | '&' | '|');
+    let before = i == 0 || s[i - 1].is_whitespace() || matches!(s[i - 1], ';' | '&' | '|' | ')');
     let after = i + 1 >= s.len() || s[i + 1].is_whitespace() || matches!(s[i + 1], ';');
     before && after
 }
@@ -227,7 +848,7 @@ fn read_redirect_op(s: &[char], mut i: usize, mut op: String) -> (String, usize)
     (op, i)
 }
 
-fn redirect_target(s: &[char], mut i: usize, out: &mut Vec<Simple>, depth: usize) -> Result<(Word, usize), String> {
+fn redirect_target(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(Word, usize), String> {
     while i < s.len() && (s[i] == ' ' || s[i] == '\t') {
         i += 1;
     }
@@ -272,6 +893,11 @@ fn matching_paren(s: &[char], mut i: usize) -> Result<usize, String> {
     Err("unbalanced parenthesis".into())
 }
 
+/// `((` con su `))`: `start` es lo primero adentro; devuelve el indice del primer `)`.
+fn arith_end(s: &[char], start: usize) -> Option<usize> {
+    matching_paren(s, start).ok().filter(|&e| e + 1 < s.len() && s[e + 1] == ')')
+}
+
 /// Indice de la `}` que cierra un `${` cuyo contenido empieza en `i`.
 fn matching_brace(s: &[char], mut i: usize) -> Result<usize, String> {
     let mut depth = 1;
@@ -309,8 +935,9 @@ fn matching_brace(s: &[char], mut i: usize) -> Result<usize, String> {
     Err("unterminated ${".into())
 }
 
-/// Busca comandos (`$( )`, backticks, `${}` anidados) dentro del cuerpo de un `${...}`.
-fn scan_expansion(body: &[char], out: &mut Vec<Simple>, depth: usize) -> Result<(), String> {
+/// Busca comandos (`$( )`, backticks, `${}` anidados) dentro del cuerpo de un `${...}` o de
+/// una expresion aritmetica.
+fn scan_expansion(body: &[char], out: &mut Out, depth: usize) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err("command is nested too deeply".into());
     }
@@ -326,11 +953,11 @@ fn scan_expansion(body: &[char], out: &mut Vec<Simple>, depth: usize) -> Result<
                 }
                 k += 1;
             }
-            '$' => k = read_dollar(body, k, &mut scratch, out, depth)?,
+            '$' => k = read_dollar(body, k, &mut scratch, out, depth, true)?,
             '`' => {
                 let (inner, ni) = read_backtick(body, k + 1)?;
                 let chars: Vec<char> = inner.chars().collect();
-                parse_into(&chars, out, depth + 1)?;
+                sub_parse(&chars, out, depth + 1)?;
                 k = ni;
             }
             _ => k += 1,
@@ -357,20 +984,74 @@ fn read_backtick(s: &[char], mut i: usize) -> Result<(String, usize), String> {
     Err("unterminated backtick".into())
 }
 
+/// El valor conocido de una variable, en lugar de `$NOMBRE`.
+fn subst(w: &mut Word, v: &str, quoted: bool) {
+    w.text.push_str(v);
+    w.numtext.push_str(v);
+    w.expanded = true;
+    if !quoted {
+        if v.is_empty() || v.chars().any(|c| matches!(c, ' ' | '\t' | '\n')) {
+            w.split = true;
+        }
+        if v.chars().any(|c| matches!(c, '*' | '?' | '[')) {
+            w.glob = true;
+        }
+    }
+}
+
 /// `$...` a partir de `i` (que apunta al `$`). Devuelve el indice siguiente.
-fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Vec<Simple>, depth: usize) -> Result<usize, String> {
+fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, quoted: bool) -> Result<usize, String> {
     let n = s.len();
     if i + 1 >= n {
         w.text.push('$');
+        w.numtext.push('$');
         return Ok(i + 1);
     }
     match s[i + 1] {
         '(' => {
+            // $(( )): aritmetica; el resultado es un numero.
+            if i + 2 < n && s[i + 2] == '(' {
+                if let Some(end) = arith_end(s, i + 3) {
+                    arith(&s[i + 3..end], w, out, depth)?;
+                    w.text.push_str("$((...))");
+                    w.numtext.push('0');
+                    w.dynamic = true;
+                    return Ok(end + 2);
+                }
+            }
             let end = matching_paren(s, i + 2)?;
-            parse_into(&s[i + 2..end], out, depth + 1)?;
+            sub_parse(&s[i + 2..end], out, depth + 1)?;
+            let inner: String = s[i + 2..end].iter().collect();
             w.text.push_str("$(...)");
+            w.numtext.push(if num_cmd(&inner) { '0' } else { 'x' });
             w.dynamic = true;
             Ok(end + 1)
+        }
+        '[' => {
+            // $[ ]: la aritmetica vieja.
+            let mut j = i + 2;
+            let mut d = 1;
+            while j < n {
+                match s[j] {
+                    '[' => d += 1,
+                    ']' => {
+                        d -= 1;
+                        if d == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if j >= n {
+                return Err("unterminated $[".into());
+            }
+            arith(&s[i + 2..j], w, out, depth)?;
+            w.text.push_str("$[...]");
+            w.numtext.push('0');
+            w.dynamic = true;
+            Ok(j + 1)
         }
         '{' => {
             // La llave que cierra de verdad: puede haber `${` anidados, comillas, `$( )` y
@@ -388,25 +1069,57 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Vec<Simple>, depth:
             if body.ends_with(&['@', 'P']) {
                 w.hide = Some("`${...@P}` can run commands stored in a variable".into());
             }
-            let name: String = body.iter().collect();
+            let text: String = body.iter().collect();
+            let start = usize::from(matches!(body.first(), Some('#') | Some('!')));
+            let name_end = body[start..].iter().position(|c| !(c.is_ascii_alphanumeric() || *c == '_')).map_or(body.len(), |p| p + start);
+            let name: String = body[start..name_end].iter().collect();
+            let is_name = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+            if is_name {
+                out.used(&name);
+            }
+            // ${NOMBRE}: una variable conocida vale su texto.
+            if start == 0 && is_name && name_end == body.len() {
+                if let Some(v) = out.value(&name) {
+                    subst(w, &v, quoted);
+                    return Ok(j + 1);
+                }
+            }
+            // ${x:=v}, ${x=v}: tambien asigna.
+            let rest = &body[name_end..];
+            if start == 0 && is_name && (rest.starts_with(&[':', '=']) || rest.first() == Some(&'=')) {
+                out.taint(&name);
+            }
+            if !brace_arith_ok(body, out) {
+                w.note = Some(ARITH_NOTE.into());
+            }
+            let num = (body.first() == Some(&'#') && name_end == body.len()) || (start == 0 && is_name && name_end == body.len() && out.num(&name));
             w.text.push('$');
-            w.text.push_str(&name);
+            w.text.push_str(&text);
+            w.numtext.push(if num { '0' } else { 'x' });
             w.dynamic = true;
             Ok(j + 1)
         }
         c if c.is_ascii_alphabetic() || c == '_' => {
             let mut j = i + 1;
-            w.text.push('$');
             while j < n && (s[j].is_ascii_alphanumeric() || s[j] == '_') {
-                w.text.push(s[j]);
                 j += 1;
             }
+            let name: String = s[i + 1..j].iter().collect();
+            out.used(&name);
+            if let Some(v) = out.value(&name) {
+                subst(w, &v, quoted);
+                return Ok(j);
+            }
+            w.text.push('$');
+            w.text.push_str(&name);
+            w.numtext.push(if out.num(&name) { '0' } else { 'x' });
             w.dynamic = true;
             Ok(j)
         }
         c if c.is_ascii_digit() || "@*#?$!-".contains(c) => {
             w.text.push('$');
             w.text.push(c);
+            w.numtext.push(if "#?$!".contains(c) { '0' } else { 'x' });
             w.dynamic = true;
             Ok(i + 2)
         }
@@ -420,17 +1133,221 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Vec<Simple>, depth:
                 j += 1;
             }
             w.text.push_str("$'...'");
+            w.numtext.push('x');
             w.dynamic = true;
             Ok(j + 1)
         }
         _ => {
             w.text.push('$');
+            w.numtext.push('$');
             Ok(i + 1)
         }
     }
 }
 
-fn read_word(s: &[char], mut i: usize, out: &mut Vec<Simple>, depth: usize) -> Result<(Word, usize), String> {
+/// Una expresion aritmetica: corre los comandos de adentro, y si usa un valor que puede no
+/// ser un numero, la palabra queda con la nota.
+fn arith(body: &[char], w: &mut Word, out: &mut Out, depth: usize) -> Result<(), String> {
+    scan_expansion(body, out, depth + 1)?;
+    if !arith_safe(body, out) {
+        w.note.get_or_insert(ARITH_NOTE.into());
+    }
+    Ok(())
+}
+
+/// Una expresion aritmetica no puede correr nada: cada variable que lee es un numero
+/// seguro, no hay indices de arreglos ni comandos que puedan devolver otra cosa.
+fn arith_safe(b: &[char], out: &mut Out) -> bool {
+    let n = b.len();
+    let mut ok = true;
+    let mut k = 0;
+    while k < n {
+        let c = b[k];
+        if c.is_ascii_digit() {
+            // 42, 0x1f, 16#ff
+            while k < n && (b[k].is_ascii_alphanumeric() || matches!(b[k], '#' | '@' | '_')) {
+                k += 1;
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let st = k;
+            while k < n && (b[k].is_ascii_alphanumeric() || b[k] == '_') {
+                k += 1;
+            }
+            let name: String = b[st..k].iter().collect();
+            let mut j = k;
+            while j < n && b[j] == ' ' {
+                j += 1;
+            }
+            if j < n && b[j] == '[' {
+                ok = false;
+                continue;
+            }
+            let mut m = j;
+            while m < n && "+-*/%&|^<>=!".contains(b[m]) {
+                m += 1;
+            }
+            let op: String = b[j..m].iter().collect();
+            let mut p = st;
+            while p > 0 && b[p - 1] == ' ' {
+                p -= 1;
+            }
+            let pre = p >= 2 && ((b[p - 1] == '+' && b[p - 2] == '+') || (b[p - 1] == '-' && b[p - 2] == '-'));
+            let sets = pre
+                || op == "="
+                || op.starts_with("++")
+                || op.starts_with("--")
+                || (op.len() >= 2 && op.ends_with('=') && !matches!(op.as_str(), "==" | "!=" | "<=" | ">="));
+            if sets {
+                out.assign(&name, Val::Num, false);
+            }
+            if op != "=" {
+                out.used(&name);
+                if !out.num(&name) {
+                    ok = false;
+                }
+            }
+            continue;
+        }
+        match c {
+            '$' if k + 1 < n => {
+                let d = b[k + 1];
+                if d == '(' {
+                    if k + 2 < n && b[k + 2] == '(' {
+                        if let Some(e) = arith_end(b, k + 3) {
+                            ok &= arith_safe(&b[k + 3..e], out);
+                            k = e + 2;
+                            continue;
+                        }
+                    }
+                    let Ok(e) = matching_paren(b, k + 2) else { return false };
+                    let t: String = b[k + 2..e].iter().collect();
+                    ok &= num_cmd(&t);
+                    k = e + 1;
+                } else if d == '{' {
+                    let Ok(e) = matching_brace(b, k + 2) else { return false };
+                    ok &= brace_num(&b[k + 2..e], out);
+                    k = e + 1;
+                } else if d.is_ascii_alphabetic() || d == '_' {
+                    let st = k + 1;
+                    let mut e = st;
+                    while e < n && (b[e].is_ascii_alphanumeric() || b[e] == '_') {
+                        e += 1;
+                    }
+                    let name: String = b[st..e].iter().collect();
+                    out.used(&name);
+                    if !out.num(&name) {
+                        ok = false;
+                    }
+                    k = e;
+                } else {
+                    // $#, $?, $$, $! son numeros; $1, $@... no se sabe.
+                    if !"#?$!".contains(d) {
+                        ok = false;
+                    }
+                    k += 2;
+                }
+            }
+            '`' | '\'' | '[' | ']' => {
+                ok = false;
+                k += 1;
+            }
+            _ => k += 1,
+        }
+    }
+    ok
+}
+
+/// `${...}` dentro de una expresion aritmetica: un largo (`${#x}`) o una variable que es un
+/// numero, con un valor por defecto numerico si lo tiene.
+fn brace_num(body: &[char], out: &mut Out) -> bool {
+    let t: String = body.iter().collect();
+    if let Some(r) = t.strip_prefix('#') {
+        return r.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    }
+    let end = t.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(t.len());
+    let (name, rest) = t.split_at(end);
+    if !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+        return false;
+    }
+    out.used(name);
+    out.num(name) && (rest.is_empty() || rest.strip_prefix(":-").or(rest.strip_prefix('-')).is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())))
+}
+
+/// Los indices (`${a[i]}`) y el desplazamiento y largo (`${s:o:l}`) de un `${...}` son
+/// aritmetica.
+fn brace_arith_ok(body: &[char], out: &mut Out) -> bool {
+    let mut k = usize::from(matches!(body.first(), Some('#') | Some('!')));
+    while k < body.len() && (body[k].is_ascii_alphanumeric() || body[k] == '_') {
+        k += 1;
+    }
+    let name: String = body[usize::from(matches!(body.first(), Some('#') | Some('!')))..k].iter().collect();
+    let assoc = out.known.assoc.contains(&out.key(&name));
+    let mut ok = true;
+    if k < body.len() && body[k] == '[' {
+        let st = k + 1;
+        let mut d = 0;
+        let mut e = k;
+        while e < body.len() {
+            match body[e] {
+                '[' => d += 1,
+                ']' => {
+                    d -= 1;
+                    if d == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            e += 1;
+        }
+        let e = e.min(body.len());
+        let sub: String = body[st..e].iter().collect();
+        if sub != "@" && sub != "*" && !assoc {
+            ok &= arith_safe(&body[st..e], out);
+        }
+        k = e + 1;
+    }
+    if k < body.len() && body[k] == ':' && !body.get(k + 1).is_some_and(|c| "-=?+".contains(*c)) {
+        for part in body[k + 1..].split(|c| *c == ':') {
+            ok &= arith_safe(part, out);
+        }
+    }
+    ok
+}
+
+/// Un comando cuya salida seguro es un numero: `date +%s`, `date -u +%Y%m%d`.
+fn num_cmd(t: &str) -> bool {
+    let mut it = t.split_whitespace();
+    if it.next() != Some("date") {
+        return false;
+    }
+    let mut fmt = false;
+    for a in it {
+        if matches!(a, "-u" | "--utc" | "--universal") {
+            continue;
+        }
+        let a = a.trim_matches(|c| c == '\'' || c == '"');
+        let Some(f) = a.strip_prefix('+') else { return false };
+        let mut ch = f.chars();
+        while let Some(c) = ch.next() {
+            match c {
+                '%' => {
+                    if !ch.next().is_some_and(|d| "sNYmdHMSjyuwCGgVUWz".contains(d)) {
+                        return false;
+                    }
+                }
+                d if d.is_ascii_digit() => {}
+                _ => return false,
+            }
+        }
+        fmt = true;
+    }
+    fmt
+}
+
+fn read_word(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(Word, usize), String> {
     let mut w = Word::default();
     let n = s.len();
     while i < n {
@@ -441,10 +1358,23 @@ fn read_word(s: &[char], mut i: usize, out: &mut Vec<Simple>, depth: usize) -> R
             break;
         }
         match c {
+            // extglob: `?(a|b)`, `*(x)`, `a!(b)`: un patron, no una subshell.
+            '?' | '*' | '+' | '@' | '!' if i + 1 < n && s[i + 1] == '(' && (c != '!' || !w.text.is_empty()) => {
+                let end = matching_paren(s, i + 2)?;
+                let pat: String = s[i..=end].iter().collect();
+                if pat.contains(['$', '`']) {
+                    w.dynamic = true;
+                }
+                w.text.push_str(&pat);
+                w.numtext.push('x');
+                w.glob = true;
+                i = end + 1;
+            }
             '\\' => {
                 if i + 1 < n {
                     if s[i + 1] != '\n' {
                         w.text.push(s[i + 1]);
+                        w.numtext.push(s[i + 1]);
                         w.quoted = true;
                     }
                     i += 2;
@@ -463,6 +1393,7 @@ fn read_word(s: &[char], mut i: usize, out: &mut Vec<Simple>, depth: usize) -> R
                     return Err("unterminated single quote".into());
                 }
                 w.text.extend(&s[start..j]);
+                w.numtext.extend(&s[start..j]);
                 i = j + 1;
             }
             '"' => {
@@ -480,37 +1411,51 @@ fn read_word(s: &[char], mut i: usize, out: &mut Vec<Simple>, depth: usize) -> R
                         '\\' if i + 1 < n && "$`\"\\\n".contains(s[i + 1]) => {
                             if s[i + 1] != '\n' {
                                 w.text.push(s[i + 1]);
+                                w.numtext.push(s[i + 1]);
                             }
                             i += 2;
                         }
-                        '$' => i = read_dollar(s, i, &mut w, out, depth)?,
+                        '$' => i = read_dollar(s, i, &mut w, out, depth, true)?,
                         '`' => {
                             let (inner, ni) = read_backtick(s, i + 1)?;
                             let chars: Vec<char> = inner.chars().collect();
-                            parse_into(&chars, out, depth + 1)?;
+                            sub_parse(&chars, out, depth + 1)?;
                             w.text.push_str("`...`");
+                            w.numtext.push('x');
                             w.dynamic = true;
                             i = ni;
                         }
                         ch => {
                             w.text.push(ch);
+                            w.numtext.push(ch);
                             i += 1;
                         }
                     }
                 }
             }
-            '$' => i = read_dollar(s, i, &mut w, out, depth)?,
+            '$' => i = read_dollar(s, i, &mut w, out, depth, false)?,
             '`' => {
                 let (inner, ni) = read_backtick(s, i + 1)?;
                 let chars: Vec<char> = inner.chars().collect();
-                parse_into(&chars, out, depth + 1)?;
+                sub_parse(&chars, out, depth + 1)?;
                 w.text.push_str("`...`");
+                w.numtext.push('x');
                 w.dynamic = true;
                 i = ni;
             }
-            '*' | '?' | '[' => {
+            '*' | '?' => {
                 w.glob = true;
                 w.text.push(c);
+                w.numtext.push(c);
+                i += 1;
+            }
+            '[' => {
+                // Un `[` suelto (`[ -f x ]`) no es un patron: hace falta el `]`.
+                if s[i + 1..].iter().take_while(|c| !c.is_whitespace() && !is_op(**c)).any(|c| *c == ']') {
+                    w.glob = true;
+                }
+                w.text.push(c);
+                w.numtext.push(c);
                 i += 1;
             }
             '{' => {
@@ -520,10 +1465,12 @@ fn read_word(s: &[char], mut i: usize, out: &mut Vec<Simple>, depth: usize) -> R
                     w.glob = true;
                 }
                 w.text.push(c);
+                w.numtext.push(c);
                 i += 1;
             }
             _ => {
                 w.text.push(c);
+                w.numtext.push(c);
                 i += 1;
             }
         }
@@ -535,21 +1482,95 @@ const KEYWORDS: &[&str] = &[
     "if", "then", "else", "elif", "fi", "while", "until", "do", "done", "case", "esac", "!", "{", "}", "function",
     "select", "coproc", "time",
 ];
+/// Las palabras clave que abren algo condicional.
+/// Declaran variables: sus argumentos `X=valor` son asignaciones.
+const DECL: &[&str] = &["declare", "typeset", "local", "export", "readonly"];
 pub const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "mksh", "csh", "tcsh"];
 
+/// Se puede leer como palabra clave (no tiene comillas ni salio de una variable).
+fn kw(w: &Word) -> bool {
+    !w.quoted && !w.expanded
+}
+
+fn is_keyword(w: &Word) -> bool {
+    kw(w) && KEYWORDS.contains(&w.text.as_str())
+}
+
+/// `NOMBRE=`, `NOMBRE+=` o `NOMBRE[i]=`.
 fn is_assignment(w: &Word) -> bool {
     match w.text.find('=') {
         Some(p) if p > 0 => {
-            let name = &w.text[..p];
-            let mut ch = name.chars();
-            let first = ch.next().unwrap();
-            (first.is_ascii_alphabetic() || first == '_') && ch.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            let lhs = w.text[..p].strip_suffix('+').unwrap_or(&w.text[..p]);
+            let name = match lhs.find('[') {
+                Some(b) if lhs.ends_with(']') => &lhs[..b],
+                _ => lhs,
+            };
+            is_name(name)
         }
         _ => false,
     }
 }
 
-fn finish(cur: &mut Simple, piped: &mut bool, next_piped: bool, out: &mut Vec<Simple>, depth: usize) -> Result<(), String> {
+fn is_name(t: &str) -> bool {
+    let mut ch = t.chars();
+    ch.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && ch.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn assignment_name(w: &Word) -> String {
+    let lhs = &w.text[..w.text.find('=').unwrap_or(0)];
+    lhs.split(['[', '+']).next().unwrap_or(lhs).to_string()
+}
+
+/// Variables cuyo valor hace que un programa corra otra cosa (un comando, una libreria,
+/// el archivo de arranque de bash).
+fn risky_var(name: &str) -> bool {
+    matches!(
+        name,
+        "BASH_ENV" | "ENV" | "PS0" | "PS1" | "PS2" | "PS3" | "PS4" | "PROMPT_COMMAND" | "SHELLOPTS" | "BASHOPTS" | "EDITOR"
+            | "VISUAL" | "LESSOPEN" | "LESSCLOSE" | "BROWSER" | "SSH_ASKPASS" | "SUDO_ASKPASS" | "GCONV_PATH" | "NODE_OPTIONS"
+            | "PERL5OPT" | "PERL5LIB" | "RUBYOPT" | "PYTHONSTARTUP" | "PYTHONPATH" | "PYTHONHOME" | "BASH_XTRACEFD"
+            | "PATH" | "CURL_HOME" | "WGETRC" | "XDG_CONFIG_HOME"
+    ) || name.starts_with("LD_")
+        || name.ends_with("PAGER")
+        || name.starts_with("BASH_FUNC_")
+        || (name.starts_with("GIT_") && !matches!(name, "GIT_TERMINAL_PROMPT" | "GIT_OPTIONAL_LOCKS"))
+}
+
+/// Guarda una asignacion (`w` es `NOMBRE=valor`).
+fn record(out: &mut Out, w: &Word, defining: bool) {
+    let name = assignment_name(w);
+    let eq = w.text.find('=').unwrap_or(0);
+    let plain = w.text[..eq] == name;
+    let val = if !plain {
+        // `x+=`, `a[i]=`: no es el valor entero.
+        Val::Other
+    } else if !w.dynamic && !w.glob && w.hide.is_none() {
+        Val::Lit(w.text[eq + 1..].to_string())
+    } else if w.numtext.find('=').is_some_and(|p| is_num_text(&w.numtext[p + 1..])) {
+        Val::Num
+    } else {
+        Val::Other
+    };
+    out.assign(&name, val, defining && plain);
+}
+
+/// El indice de `a[i]=` es aritmetica.
+fn index_note(w: &Word, out: &mut Out) -> Option<String> {
+    let lhs = &w.text[..w.text.find('=')?];
+    let (b, e) = (lhs.find('[')?, lhs.rfind(']')?);
+    if out.known.assoc.contains(&out.key(&lhs[..b])) {
+        out.used(&lhs[..b]);
+        return None;
+    }
+    let idx = &lhs[b + 1..e];
+    (!idx.is_empty() && !idx.chars().all(|c| c.is_ascii_digit())).then(|| ARITH_NOTE.into())
+}
+
+fn risk_note(name: &str) -> String {
+    format!("setting `{name}` can make a program run something else")
+}
+
+fn finish(cur: &mut Simple, piped: &mut bool, next_piped: bool, out: &mut Out, depth: usize) -> Result<(), String> {
     let mut simple = std::mem::take(cur);
     simple.stdin_piped = *piped;
     *piped = next_piped;
@@ -561,46 +1582,152 @@ fn finish(cur: &mut Simple, piped: &mut bool, next_piped: bool, out: &mut Vec<Si
 
 /// `simple` corre `inner` en otro lado (un pod, un contenedor): queda como envoltorio y el
 /// comando de adentro se revisa aparte. Lo que entra por un pipe o `<` le llega al de adentro.
-fn wrap(mut simple: Simple, inner: Vec<Word>, out: &mut Vec<Simple>, depth: usize) -> Result<(), String> {
+fn wrap(mut simple: Simple, inner: Vec<Word>, out: &mut Out, depth: usize) -> Result<(), String> {
     let fed = simple.stdin_piped || simple.redirs.iter().any(|r| r.op.starts_with('<'));
     simple.wrapper = true;
     out.push(simple);
-    expand(Simple { argv: inner, stdin_piped: fed, ..Default::default() }, out, depth + 1)
+    inner_expand(Simple { argv: inner, stdin_piped: fed, ..Default::default() }, out, depth + 1)
+}
+
+/// El comando de un envoltorio: lo corre un programa, no esta shell (no llama funciones).
+fn inner_expand(inner: Simple, out: &mut Out, depth: usize) -> Result<(), String> {
+    let nf = std::mem::replace(&mut out.no_func, true);
+    let r = expand(inner, out, depth);
+    out.no_func = nf;
+    r
+}
+
+/// Lo que un builtin le hace a las variables de la linea.
+fn effects(prog: &str, args: &[Word], simple: &mut Simple, out: &mut Out) {
+    let names: Vec<String> = args.iter().filter(|a| !a.text.starts_with('-') && is_name(&a.text)).map(|a| a.text.clone()).collect();
+    match prog {
+        "read" | "mapfile" | "readarray" | "getopts" => names.iter().for_each(|n| out.taint(n)),
+        "printf" => {
+            if let Some(p) = args.iter().position(|a| a.text == "-v") {
+                if let Some(v) = args.get(p + 1) {
+                    out.taint(&v.text.split('[').next().unwrap_or("").to_string());
+                }
+            }
+        }
+        "let" => {
+            for a in args {
+                let n: String = a.text.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                out.taint(&n);
+            }
+        }
+        "unset" => {
+            for n in &names {
+                out.taint(n);
+                let k = out.key(n);
+                out.facts.unset.insert(k);
+            }
+        }
+        "source" | "." | "trap" | "shopt" | "alias" | "enable" => {
+            out.facts.opaque.insert(out.scope);
+        }
+        _ if DECL.contains(&prog) => {
+            if matches!(prog, "declare" | "typeset" | "local") && args.iter().any(|a| a.text.starts_with('-') && a.text.contains('A')) {
+                let sure = out.defining() && !simple.stdin_piped;
+                for a in args.iter().filter(|a| !a.text.starts_with('-')) {
+                    let n = if is_assignment(a) { assignment_name(a) } else { a.text.clone() };
+                    if is_name(&n) {
+                        let k = out.key(&n);
+                        let d = out.def(Val::Other, sure);
+                        out.facts.assoc.entry(k).or_default().push(d);
+                    }
+                }
+            }
+            // `declare -n` hace que una variable cambie otra.
+            if prog != "export" && args.iter().any(|a| a.text.starts_with('-') && a.text.contains('n')) {
+                out.facts.opaque.insert(out.scope);
+            }
+            let defining = out.defining() && !simple.stdin_piped;
+            for a in args {
+                if is_assignment(a) {
+                    record(out, a, defining);
+                    let n = assignment_name(a);
+                    if risky_var(&n) {
+                        simple.note.get_or_insert(risk_note(&n));
+                    }
+                } else if !a.text.starts_with('-') && is_name(&a.text) && !matches!(prog, "export" | "readonly") {
+                    out.taint(&a.text);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `for v in palabras`: `v` toma cada palabra, seguro, dentro del bucle (el bloque que abrio
+/// el `for`). `select`, o `for v` sin `in` (los argumentos), lo cambian a algo que no se sabe.
+fn loop_var(simple: &Simple, out: &mut Out) {
+    let a = &simple.argv;
+    let Some(v) = a.get(1).filter(|w| kw(w) && is_name(&w.text)).map(|w| w.text.clone()) else { return };
+    if a[0].text == "select" || a.get(2).is_none_or(|w| !kw(w) || w.text != "in") {
+        out.taint(&v);
+        return;
+    }
+    for w in &a[3..] {
+        let val = if !w.dynamic && !w.glob && !w.split && w.hide.is_none() {
+            Val::Lit(w.text.clone())
+        } else if is_num_text(&w.numtext) && !w.split {
+            Val::Num
+        } else {
+            Val::Other
+        };
+        out.assign(&v, val, true);
+    }
 }
 
 /// Saca palabras clave y asignaciones del principio, y abre envoltorios.
-fn expand(mut simple: Simple, out: &mut Vec<Simple>, depth: usize) -> Result<(), String> {
+fn expand(mut simple: Simple, out: &mut Out, depth: usize) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err("command is nested too deeply".into());
     }
     // Una palabra con algo oculto adentro (tambien en asignaciones o redirecciones) vuelve
     // oculto el comando entero.
-    let hide = simple.argv.iter().chain(simple.redirs.iter().map(|r| &r.target)).find_map(|w| w.hide.clone());
+    let words = || simple.argv.iter().chain(simple.redirs.iter().map(|r| &r.target));
+    let hide = words().find_map(|w| w.hide.clone());
+    let note = words().find_map(|w| w.note.clone());
     if let Some(h) = hide {
         simple.hidden.get_or_insert(h);
-        if simple.argv.iter().all(is_assignment) {
-            // Solo asignaciones: igual se registra, para que las reglas lo vean.
-            out.push(simple);
-            return Ok(());
-        }
     }
-    // `for NOMBRE in palabras`: es la estructura del bucle, no un programa (lo que haya en
-    // `$( )` dentro de las palabras ya se reviso aparte). Si algo esta oculto, queda.
-    if simple.argv.first().is_some_and(|w| !w.quoted && w.text == "for") {
-        if simple.hidden.is_some() {
+    if let Some(n) = note {
+        simple.note.get_or_insert(n);
+    }
+    while simple.argv.first().is_some_and(is_keyword) {
+        simple.argv.remove(0);
+    }
+    // `for NOMBRE in palabras` (o `select`): es la estructura del bucle, no un programa (lo
+    // que haya en `$( )` dentro de las palabras ya se reviso aparte). Si algo esta oculto, queda.
+    if simple.argv.first().is_some_and(|w| kw(w) && (w.text == "for" || w.text == "select")) {
+        loop_var(&simple, out);
+        if simple.hidden.is_some() || simple.note.is_some() {
             out.push(simple);
         }
         return Ok(());
     }
-    while let Some(w) = simple.argv.first() {
-        if (!w.quoted && KEYWORDS.contains(&w.text.as_str())) || is_assignment(w) {
-            simple.argv.remove(0);
-        } else {
-            break;
+    // Asignaciones del principio: solas cambian la variable; antes de un programa, solo
+    // el entorno de ese programa.
+    let n_assign = simple.argv.iter().take_while(|w| is_assignment(w)).count();
+    let statement = n_assign == simple.argv.len();
+    let defining = statement && out.defining() && !simple.stdin_piped;
+    for w in simple.argv[..n_assign].to_vec() {
+        let name = assignment_name(&w);
+        record(out, &w, defining);
+        if risky_var(&name) {
+            simple.note.get_or_insert(risk_note(&name));
+        }
+        if let Some(n) = index_note(&w, out) {
+            simple.note.get_or_insert(n);
+        }
+        if statement && name == "IFS" {
+            out.facts.opaque.insert(out.scope);
         }
     }
+    simple.argv.drain(..n_assign);
     if simple.argv.is_empty() {
-        if !simple.redirs.is_empty() {
+        if !simple.redirs.is_empty() || simple.hidden.is_some() || simple.note.is_some() {
             out.push(simple);
         }
         return Ok(());
@@ -614,21 +1741,47 @@ fn expand(mut simple: Simple, out: &mut Vec<Simple>, depth: usize) -> Result<(),
     let prog = simple.program().to_string();
     let args: Vec<Word> = simple.args().to_vec();
     let stdin_piped = simple.stdin_piped;
+    {
+        let k = out.key(&prog);
+        let u = out.here();
+        out.facts.calls.entry(k).or_default().push(u);
+    }
+    // Una funcion definida antes en la misma linea: su cuerpo ya se reviso.
+    if !out.no_func && out.known.funcs.contains(&out.key(&prog)) {
+        simple.func = true;
+        out.push(simple);
+        return Ok(());
+    }
+    effects(&prog, &args, &mut simple, out);
 
+    // `command -v x`: busca, no corre.
+    if prog == "command" && args.first().is_some_and(|a| a.text.starts_with('-') && (a.text.contains('v') || a.text.contains('V'))) {
+        out.push(simple);
+        return Ok(());
+    }
     // Envoltorios: el comando de adentro tambien se revisa.
     if let Some(skip) = wrapper_skip(&prog, &args) {
         let inner_start = skip.min(args.len());
         let mut inner = Simple { argv: args[inner_start..].to_vec(), stdin_piped, ..Default::default() };
-        if prog == "env" && args.iter().any(|a| a.text == "-S" || a.text.starts_with("--split-string")) {
-            simple.hidden = Some("`env -S` builds the command from a string".into());
+        if prog == "env" {
+            if args.iter().any(|a| a.text == "-S" || a.text.starts_with("--split-string")) {
+                simple.hidden = Some("`env -S` builds the command from a string".into());
+            }
+            for a in args.iter().filter(|a| is_assignment(a)) {
+                let n = assignment_name(a);
+                if risky_var(&n) {
+                    simple.note.get_or_insert(risk_note(&n));
+                }
+            }
         }
-        simple.wrapper = true;
-        out.push(simple);
         if prog == "xargs" && inner.argv.is_empty() {
             inner.argv.push(Word { text: "echo".into(), ..Default::default() });
         }
+        // Sin comando adentro, es el programa solo (`env` muestra el entorno).
+        simple.wrapper = !inner.argv.is_empty();
+        out.push(simple);
         if !inner.argv.is_empty() {
-            expand(inner, out, depth + 1)?;
+            inner_expand(inner, out, depth + 1)?;
         }
         return Ok(());
     }
@@ -641,7 +1794,7 @@ fn expand(mut simple: Simple, out: &mut Vec<Simple>, depth: usize) -> Result<(),
             simple.wrapper = true;
             out.push(simple);
             if !inner.argv.is_empty() {
-                expand(inner, out, depth + 1)?;
+                inner_expand(inner, out, depth + 1)?;
             }
             return Ok(());
         }
@@ -653,18 +1806,14 @@ fn expand(mut simple: Simple, out: &mut Vec<Simple>, depth: usize) -> Result<(),
                 break;
             }
             if let Some(v) = a.text.strip_prefix("--command=").or_else(|| a.text.strip_prefix("-c")).filter(|_| a.text.starts_with("-c") && a.text.len() > 2) {
-                let chars: Vec<char> = v.chars().collect();
-                parse_into(&chars, out, depth + 1)?;
+                script_parse(v, out, depth + 1)?;
                 out.push(simple);
                 return Ok(());
             }
         }
         match script {
             Some(w) if w.dynamic => simple.hidden = Some("the command comes from a variable".into()),
-            Some(w) => {
-                let chars: Vec<char> = w.text.chars().collect();
-                parse_into(&chars, out, depth + 1)?;
-            }
+            Some(w) => script_parse(&w.text, out, depth + 1)?,
             None => {}
         }
         out.push(simple);
@@ -778,7 +1927,7 @@ fn expand(mut simple: Simple, out: &mut Vec<Simple>, depth: usize) -> Result<(),
                 simple.wrapper = true;
                 out.push(simple);
                 if !inner.argv.is_empty() {
-                    expand(inner, out, depth + 1)?;
+                    inner_expand(inner, out, depth + 1)?;
                 }
                 return Ok(());
             }
@@ -808,8 +1957,7 @@ fn expand(mut simple: Simple, out: &mut Vec<Simple>, depth: usize) -> Result<(),
         match script {
             Some(w) if w.dynamic => simple.hidden = Some("the shell script comes from a variable".into()),
             Some(w) => {
-                let chars: Vec<char> = w.text.chars().collect();
-                parse_into(&chars, out, depth + 1)?;
+                script_parse(&w.text, out, depth + 1)?;
                 // Lo de adentro ya se reviso: la shell es solo el envoltorio.
                 simple.wrapper = true;
             }
@@ -847,7 +1995,7 @@ fn expand(mut simple: Simple, out: &mut Vec<Simple>, depth: usize) -> Result<(),
                     }
                     let inner = Simple { argv: args[start..end].to_vec(), ..Default::default() };
                     if !inner.argv.is_empty() {
-                        expand(inner, out, depth + 1)?;
+                        inner_expand(inner, out, depth + 1)?;
                     }
                     k = end;
                 }
@@ -917,6 +2065,14 @@ mod tests {
         parse(s).unwrap().iter().map(|c| c.program().to_string()).collect()
     }
 
+    fn argv(c: &Simple) -> Vec<&str> {
+        c.argv.iter().map(|w| w.text.as_str()).collect()
+    }
+
+    fn argvs(s: &str) -> Vec<Vec<String>> {
+        parse(s).unwrap().iter().map(|c| c.argv.iter().map(|w| w.text.clone()).collect()).collect()
+    }
+
     #[test]
     fn splits_operators() {
         assert_eq!(progs("ls -la | grep x && echo ok; df -h || true & uptime"), ["ls", "grep", "echo", "df", "true", "uptime"]);
@@ -981,5 +2137,129 @@ mod tests {
         assert_eq!(c.len(), 1);
         let argv: Vec<&str> = c[0].argv.iter().map(|w| w.text.as_str()).collect();
         assert_eq!(argv, ["ls\u{00a0}-la", "\u{2003}x"]);
+    }
+
+    /// Una variable con un texto fijo vale ese texto, partido en palabras si no tiene comillas.
+    #[test]
+    fn literal_variables() {
+        let c = parse("C='--context=prod -n web'; oc $C get pods").unwrap();
+        assert_eq!(argv(&c[0]), ["oc", "--context=prod", "-n", "web", "get", "pods"]);
+        let c = parse("N=/usr/lib/nagios/check_nrpe; $N -H x").unwrap();
+        assert_eq!(c[0].program(), "check_nrpe");
+        assert!(c[0].hidden.is_none());
+        let c = parse("P='a b'; grep \"$P\" f").unwrap();
+        assert_eq!(argv(&c[0]), ["grep", "a b", "f"]);
+        // encadenadas
+        let c = parse("A=web; B=\"-n $A\"; oc $B get pods").unwrap();
+        assert_eq!(argv(&c[0]), ["oc", "-n", "web", "get", "pods"]);
+        // `X=rm; $X -rf y` ahora se ve como lo que es
+        assert_eq!(parse("X=rm; $X -rf y").unwrap()[0].program(), "rm");
+    }
+
+    /// Lo que puede cambiar la variable (o la usa antes) la deja sin resolver.
+    #[test]
+    fn variables_that_change_stay_unknown() {
+        for cmd in [
+            "$X; X=ls",
+            "true && X=ls; $X",
+            "if a; then X=ls; fi; $X",
+            "X=ls | true; $X",
+            "X=ls; read X; $X",
+            "X=ls; unset X; $X",
+            "X=ls; X+=x; $X",
+            "X=ls; X[0]=rm; $X",
+            "X=ls; : ${X:=rm}; $X",
+            "X=ls; declare -n R=X; R=rm; $X",
+            "X=ls; source f; $X",
+            "X=ls; printf -v X rm; $X",
+            "X=ls; (( X=1 )); $X",
+            "X=ls; $(X=rm); $X",
+            "X=ls; while :; do $X; X=rm; done",
+            "X=ls cat; $X",
+            "X=ls; mapfile X < f; $X",
+        ] {
+            let c = parse(cmd).unwrap();
+            // o queda oculto, o `rm` aparece como uno de los valores posibles y se revisa
+            let rm = c.iter().any(|s| !s.argv.is_empty() && s.program() == "rm");
+            assert!(rm || c.iter().any(|s| s.hidden.is_some()), "should stay unknown: {cmd} -> {:?}", c.iter().map(argv).collect::<Vec<_>>());
+        }
+    }
+
+    /// Con varios textos fijos posibles, quedan todos los comandos: se revisa cada uno.
+    #[test]
+    fn variables_with_several_values() {
+        assert_eq!(argvs("X=ls; X=rm; $X"), [vec!["ls"], vec!["rm"]]);
+        assert_eq!(argvs("for c in -a -b; do ls $c; done"), [vec!["ls", "-a"], vec!["ls", "-b"]]);
+        assert_eq!(argvs("X=ls; for X in rm; do $X; done"), [vec!["ls"], vec!["rm"]]);
+        assert_eq!(argvs("X=ls; f(){ X=rm; }; f; $X"), [vec!["f"], vec!["ls"], vec!["rm"]]);
+        assert_eq!(argvs("X=ls; ( X=rm ); $X"), [vec!["ls"], vec!["rm"]]);
+        // muchas combinaciones: no se resuelve
+        let c = parse("for a in 1 2 3 4 5; do for b in 1 2 3 4 5; do $a$b; done; done").unwrap();
+        assert!(c.iter().any(|s| s.hidden.is_some()));
+    }
+
+    #[test]
+    fn functions_case_and_tests() {
+        let c = parse("chk() { echo $1; oc get ns $1; }; chk a; chk b").unwrap();
+        assert_eq!(c.iter().filter(|s| s.func).count(), 2);
+        // `command` saltea la funcion, un envoltorio corre el programa de verdad
+        let c = parse("touch() { :; }; command touch x; timeout 5 touch y").unwrap();
+        assert!(c.iter().filter(|s| s.program() == "touch").all(|s| !s.func));
+        // definida solo si algo pasa
+        let c = parse("if a; then touch() { :; }; fi; touch x").unwrap();
+        assert!(!c.iter().any(|s| s.func));
+        // llamada antes de definirla
+        let c = parse("f; f() { :; }").unwrap();
+        assert!(!c.iter().any(|s| s.func));
+        let c = parse("for i in 1 2; do s=$(oc get x); case $s in Done|Failed) break;; *) sleep 5;; esac; done").unwrap();
+        assert_eq!(progs("for i in 1 2; do s=$(oc get x); case $s in Done|Failed) break;; *) sleep 5;; esac; done"), ["oc", "break", "sleep"]);
+        assert!(c.iter().all(|s| s.hidden.is_none()));
+        assert_eq!(progs("case \"$x\" in (a) ls;; esac; pwd"), ["ls", "pwd"]);
+        assert_eq!(progs("[[ -f a && $b > c ]] && ls"), ["[[", "ls"]);
+        assert_eq!(progs("[ -f a ] && ls"), ["[", "ls"]);
+        assert!(parse("[ -f a ]").unwrap()[0].hidden.is_none());
+        assert_eq!(progs("while true; do for x in a b; do echo $x; done; done"), ["true", "echo", "echo"]);
+    }
+
+    /// `$((x))`, `${a[x]}`, `${s:x}` y `[[ $x -eq 1 ]]` evaluan `x`, y `a[$(cmd)]` en su
+    /// valor corre `cmd`: solo pasan sin nota con numeros seguros.
+    #[test]
+    fn arithmetic() {
+        let note = |cmd: &str| parse(cmd).unwrap().iter().any(|s| s.note.is_some());
+        for cmd in [
+            "x=$(echo 'a[$(touch p)]'); echo $((x))",
+            "echo $((ls))",
+            "read n; echo $((n+1))",
+            "echo ${a[x]}",
+            "read y; echo ${s:y}",
+            "read z; [[ $z -eq 1 ]]",
+            "echo $[x]",
+            "read v; a[v]=1",
+            "echo $(( $(cat f) ))",
+            "echo $(( $1 + 1 ))",
+        ] {
+            assert!(note(cmd), "should have a note: {cmd}");
+        }
+        for cmd in [
+            "n=0; for i in 1 2; do n=$((n+1)); done; echo $n",
+            "s=$(date +%s%N); echo $(( ($(date +%s%N)-s)/1000000 ))",
+            "echo $((16#ff + 3))",
+            "echo ${s:6:2} ${#s}",
+            "[ \"$x\" -eq 1 ]",
+            "[[ 2 -gt 1 ]]",
+        ] {
+            assert!(!note(cmd), "should not have a note: {cmd}");
+        }
+        // `$((reboot))` es aritmetica, no un comando
+        assert!(!progs("echo $((reboot))").contains(&"reboot".to_string()));
+        assert!(progs("echo $(( $(reboot) ))").contains(&"reboot".to_string()));
+    }
+
+    #[test]
+    fn risky_environment() {
+        for cmd in ["BASH_ENV='$(touch p)' bash -c ls", "export LD_PRELOAD=/tmp/x.so", "GIT_SSH_COMMAND=x git ls-remote u", "env PAGER=x git log"] {
+            assert!(parse(cmd).unwrap().iter().any(|s| s.note.is_some()), "{cmd}");
+        }
+        assert!(parse("GIT_TERMINAL_PROMPT=0 git ls-remote u; IFS=: read a b").unwrap().iter().all(|s| s.note.is_none()));
     }
 }
