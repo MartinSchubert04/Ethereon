@@ -62,6 +62,8 @@ pub mod flag {
 /// Estilo del glifo dentro del atlas.
 pub const BOLD: u8 = 1;
 pub const ITALIC: u8 = 2;
+/// Un icono que sigue en la celda de al lado (un espacio): ocupa las dos (ver `spills`).
+pub const SPILL: u8 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -756,11 +758,18 @@ impl Renderer {
                 // Una letra de una celda que sale del respaldo de Windows mas ancha que la celda (el
                 // signo de reemplazo de Segoe UI Symbol, que deja una UTF-8 rota): achicada hasta
                 // entrar, centrada en el alto. Si no, el recorte de la celda dejaba media letra.
-                let icon = if wide || !icon_candidate(&text) {
+                let spill = style & SPILL != 0;
+                let icon = if (wide && !spill) || !icon_candidate(&text) {
                     None
                 } else {
                     let c = text.chars().next().unwrap_or(' ');
-                    ink(&self.dwrite, &t, fmt).and_then(|(l, r)| icon_fit(c, l, r, m.cell_w as f32))
+                    ink(&self.dwrite, &t, fmt).and_then(|(l, r)| {
+                        if spill {
+                            Some(icon_spill(l, r, m.cell_w as f32, g.fonts.pad_x))
+                        } else {
+                            icon_fit(c, l, r, m.cell_w as f32)
+                        }
+                    })
                 };
                 if let Some((sx, sy, tx)) = icon {
                     // La tinta centrada (y achicada si no entra); el alto, desde el centro de la celda.
@@ -944,6 +953,28 @@ fn icon_fit(c: char, l: f32, r: f32, cell_w: f32) -> Option<(f32, f32, f32)> {
     let s = (cell_w / ink).min(1.0);
     let sy = if (0xE0B0..=0xE0D7).contains(&(c as u32)) { 1.0 } else { s };
     Some((s, sy, (cell_w - ink * s) / 2.0 - l * s))
+}
+
+/// Si el icono `c` puede seguir en la celda de al lado cuando es un espacio, como en Windows
+/// Terminal y WezTerm: asi sale del tamaño de la letra (el gato de GitHub de oh-my-posh) y no
+/// achicado a una celda. Los separadores de powerline no: tienen que tocar los bordes de la suya.
+pub fn spills(c: char) -> bool {
+    let v = c as u32;
+    let mut b = [0u8; 4];
+    icon_candidate(c.encode_utf8(&mut b)) && !(0xE0B0..=0xE0D7).contains(&v) && !crate::glyphs::is_custom(c)
+}
+
+/// Donde va un icono que puede usar dos celdas (la suya y un espacio): en su lugar, como lo
+/// pone la fuente (con el corrimiento `pad` de la celda), y entero. Solo si asi se sale de las
+/// dos, centrado y achicado hasta entrar.
+fn icon_spill(l: f32, r: f32, cell_w: f32, pad: f32) -> (f32, f32, f32) {
+    let two = 2.0 * cell_w;
+    if l + pad >= -0.5 && r + pad <= two + 0.5 {
+        return (1.0, 1.0, pad);
+    }
+    let ink = (r - l).max(1.0);
+    let s = (two / ink).min(1.0);
+    (s, s, (two - ink * s) / 2.0 - l * s)
 }
 
 /// Escala para que un avance de `adv` pixeles entre en la celda: 1 si entra o pasa el borde hasta
@@ -1548,6 +1579,10 @@ mod tests {
         assert_eq!(icon_fit('\u{F408}', 0.0, 20.0, 10.0), Some((0.5, 0.5, 0.0)));
         // Powerline: mas angosto, el mismo alto.
         assert_eq!(icon_fit('\u{E0B0}', 0.0, 20.0, 10.0), Some((0.5, 1.0, 0.0)));
+        // Seguido de un espacio: entero, en su lugar; achicado solo si no entra en dos celdas.
+        assert!(spills('\u{F408}') && spills('\u{E0A0}') && !spills('\u{E0B0}') && !spills('a') && !spills('\u{2500}'));
+        assert_eq!(icon_spill(0.0, 16.0, 10.0, 1.0), (1.0, 1.0, 1.0));
+        assert_eq!(icon_spill(-2.0, 38.0, 10.0, 0.0), (0.5, 0.5, 1.0));
         unsafe {
             let dw: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
             let emb = embedded(&dw);

@@ -27,8 +27,10 @@ pub struct Frame<'a> {
     pub plain: &'a [bool],
     /// El caracter de cada celda (' ' si no hay).
     pub chars: &'a [char],
-    /// Segunda mitad de un caracter ancho.
+    /// Segunda mitad de un caracter ancho (o de un icono que sigue en un espacio).
     pub spacer: &'a [bool],
+    /// Un icono que sigue en la celda de al lado (`render::SPILL`).
+    pub spill: &'a [bool],
 }
 
 /// Resaltado: solo lo que llego sin color propio (la pantalla alternativa ni llega aca). Las reglas
@@ -77,7 +79,8 @@ pub fn highlight(f: &mut Frame, h: &Highlighter, pal: &Palette, r: &mut Renderer
                     // Negrita o cursiva: el glifo con ese estilo (y su mitad derecha si es ancho).
                     if paint.style != 0 && f.chars[base + c] != ' ' && !f.spacer[base + c] {
                         let wide = c + 1 < cols && f.spacer[base + c + 1];
-                        let g = r.glyph(f.chars[base + c].encode_utf8(&mut buf), paint.style, wide);
+                        let style = paint.style | if f.spill[base + c] { crate::render::SPILL } else { 0 };
+                        let g = r.glyph(f.chars[base + c].encode_utf8(&mut buf), style, wide);
                         f.out[base + c].glyph = g;
                         if wide {
                             f.out[base + c + 1].glyph = g + 1;

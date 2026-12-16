@@ -202,7 +202,9 @@ settings and shows `etherm.toml:line:col: ...` at the bottom of the grid.
   `TermPane.svelte`): background `#0c0c0c`, text `#d4d4d4`, cursor `#d0d0d0`, its 16 ANSI colors,
   block cursor, JetBrains Mono at 14 CSS px (scaled by the monitor's DPI) with Symbols Nerd Font Mono
   for icons (only in Ethereon's unicode-range), then Consolas and Windows' fallback (❯ comes from
-  Segoe UI Symbol, as in Ethereon). 185x44 cells, the grid of the reference screenshot. The athanor
+  Segoe UI Symbol, as in Ethereon). An icon followed by a space also uses that cell, as in Windows
+  Terminal and WezTerm, so it keeps the letter's size (oh-my-posh's GitHub cat); otherwise it is
+  centered and shrunk to fit its cell. 185x44 cells, the grid of the reference screenshot. The athanor
   palette still drives what the shell prints in truecolor (splash, oh-my-posh, PSReadLine).
   `ETHERM_STYLE=athanor` brings back the previous look: the palette's colors, PxPlus IBM VGA 8x16
   with Hack Nerd Font Mono, no antialiasing, 164x46 cells.
