@@ -47,7 +47,7 @@ Ethereon → Etherm (stdin):
 | `visible` | `id`, `visible` | show / hide (tab switched away, workspace member hidden) |
 | `holes` | `id`, `rects` [[x,y,w,h]...] (parent client coords) | Ethereon overlays covering the pane: exclude them with `SetWindowRgn` so the webview shows through. Empty list = whole pane |
 | `focus` | `id` | give keyboard focus to the pane |
-| `blur` | — | Ethereon took focus back (webview); stop drawing the focused cursor |
+| `blur` | — | Ethereon took focus back (webview); stop drawing the focused cursor. Ignored by the pane that holds the keyboard focus again by the time it arrives |
 | `input` | `id`, `text` | type text into the pane's shell (snippets, paste from Ethereon) |
 | `keys` | `chords` ["ctrl+t","ctrl+tab",...] | chords Etherm must NOT handle in panes, but forward as `key` events. Sent once after start and whenever Ethereon's shortcut prefs change |
 | `close` | `id` | kill the pane's session and destroy its window |

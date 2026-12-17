@@ -603,7 +603,7 @@ Ethereon → Etherm (stdin):
 | `visible` | `id`, `visible` | show / hide (hidden panes keep reading but do not draw) |
 | `holes` | `id`, `rects` (parent client coordinates) | cut those rects out of the pane with `SetWindowRgn` so Ethereon's overlays show; `[]` = whole pane |
 | `focus` | `id` | keyboard focus (`SetFocus`) |
-| `blur` | | Ethereon took the focus: panes draw an unfocused cursor |
+| `blur` | | Ethereon took the focus: panes draw an unfocused cursor (except the one that has the keyboard focus again when it arrives; each pane also checks its focus every 250 ms and on each key) |
 | `input` | `id`, `text` | text to the shell, as is |
 | `keys` | `chords` | Ethereon's shortcuts: forwarded as `key` instead of handled |
 | `close` | `id` | kill the session, destroy the pane |

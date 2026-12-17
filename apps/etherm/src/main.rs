@@ -1021,6 +1021,9 @@ impl App {
     /// busqueda este abierta), despues la busqueda, despues el resto de los atajos (keys.rs) y lo
     /// que queda va a la shell.
     fn on_key(&mut self, vk: u16) -> bool {
+        if !self.focused {
+            self.sync_focus();
+        }
         self.on_key_with(vk, mods(), altgr())
     }
 
@@ -1110,6 +1113,9 @@ impl App {
 
     /// WM_CHAR / WM_SYSCHAR (con Alt).
     fn on_char(&mut self, unit: u16, alt: bool) {
+        if !self.focused {
+            self.sync_focus();
+        }
         let ch = if (0xD800..0xDC00).contains(&unit) {
             self.high_surrogate = Some(unit);
             return;
@@ -1385,6 +1391,7 @@ impl App {
                 }
             }
             TIMER_TICK => {
+                self.sync_focus();
                 // Si avisaron durante un movimiento o cambio de tamaño (WM_GPU_READY lo deja).
                 self.try_gpu();
                 // Un panel no recibe WM_DPICHANGED: se mira aca (y con cada `bounds`).
@@ -1780,6 +1787,19 @@ impl App {
             self.restart_blink();
         }
         self.render();
+    }
+
+    /// Si lo que cree tener no es lo que tiene: un WM_SETFOCUS que llego con la app ocupada se
+    /// pierde, y el `blur` de Ethereon puede llegar despues de que el foco volvio al panel. Sin
+    /// esto el cursor quedaba hueco mientras se escribia, hasta cambiar de pestaña.
+    fn sync_focus(&mut self) {
+        if self.embed.as_ref().is_some_and(|e| e.orphan) || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            return;
+        }
+        let has = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == self.hwnd;
+        if has != self.focused {
+            self.on_focus(has);
+        }
     }
 
     fn on_dpi(&mut self, dpi: u32, suggested: &RECT) {

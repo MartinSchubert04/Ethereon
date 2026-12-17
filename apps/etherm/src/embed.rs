@@ -895,10 +895,13 @@ fn handle(op: Op) {
             None => Err((Some(id), format!("no pane {id}"))),
         },
         Op::Blur => {
+            // Llega por el pipe, tarde: si el foco ya volvio a un panel (Alt+Tab a Ethereon se lo
+            // devuelve solo), ese se queda con el.
             let apps: Vec<Rc<RefCell<App>>> = with_host(|h| h.panes.values().map(|r| r.app.clone()).collect()).unwrap_or_default();
+            let has = unsafe { GetFocus() };
             for app in apps {
                 if let Ok(mut a) = app.try_borrow_mut() {
-                    if a.focused {
+                    if a.focused && a.hwnd != has {
                         a.on_focus(false);
                     }
                 }
