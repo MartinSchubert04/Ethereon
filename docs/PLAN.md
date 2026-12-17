@@ -114,7 +114,7 @@ Phase 6 (December 2026): designs, so a new look needs no release. How to write t
 | Next | Notes |
 |---|---|
 | Test | Use it as the main PowerShell for a day: typing feel, tabs, search, zoom, `theme`, `etherm wsl` with vim / htop, the hotkey with `etherm --resident`. Decide whether to keep the spare at logon (~310 MB) |
-| The other machine | The work notebook's profile and `splash.ps1` have the phase 2 changes, not phase 3's (Math fix, `shell_integration`, the Etherm cache fix for oh-my-posh's session id). Phase 4: press "Connect to my profile" in Etherm's settings there |
+| The other machine | The work notebook's profile and `splash.ps1` have the phase 2 changes, not phase 3's (Math fix, the Etherm cache fix for oh-my-posh's session id). Phase 4: press "Connect to my profile" in Etherm's settings there |
 | Startup leftovers | The spare's memory (~310 MB, not trimmed); fewer WARP frames before the switch (the prompt arrives 18 ms later with WARP); oh-my-posh cost per prompt; EcoQoS still on `oh-my-posh.exe` |
 | Embed leftovers | The `focus` op and focus restored by Windows not checked on screen; square corners under the pane; Etherm background is its own theme; panes not dimmed behind dialog backdrops; not tested: workspaces with Etherm members, session restore after an update, mixed-DPI monitors; GPU reset not recovered in panes |
 | Settings leftovers | No slide animation for the dropdown; no folder picker for start folders; prompt segment edits are not in undo; a custom prompt costs ~100 ms at startup (a second `oh-my-posh init`); background image not built (an overlay shader can draw one) |

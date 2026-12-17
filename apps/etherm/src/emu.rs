@@ -926,7 +926,7 @@ fn osc133(term: &mut Term<Listener>, marking: &mut bool, cmd: &mut Cmd, rest: &s
                 if stamp.is_some() {
                     cmd.next = ((cmd.next as u32 + 1) % STAMPS) as u16;
                 }
-                // Sin `C` (oh-my-posh no lo manda) no se sabe cuanto tardo, pero si como termino.
+                // Sin `C` (un prompt que solo manda `D`) no se sabe cuanto tardo, pero si como termino.
                 cmd.done.push((code, took.unwrap_or_default(), stamp));
             }
         }
@@ -1191,7 +1191,7 @@ mod tests {
     }
 
     /// La lista de marcas se corre con la salida sin recorrer todo, y da lo mismo que recorrerlo.
-    /// oh-my-posh manda `D` con el codigo pero no `C`: no se sabe cuanto tardo, pero si que termino
+    /// Un prompt que manda `D` con el codigo pero no `C`: no se sabe cuanto tardo, pero si que termino
     /// (los overlays reaccionan). `D` sin codigo es un Enter vacio.
     #[test]
     fn a_command_ends_without_a_start_mark() {
