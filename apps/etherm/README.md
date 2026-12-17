@@ -491,8 +491,9 @@ overlay = "auto"      # auto: the design's own; a design's name: that one's, wit
 
 `etherm --check-design <name or folder>` says what is wrong with one and draws it to PNG files without opening a
 window. How to write them, with every key and what a shader receives:
-[docs/etherm-designs.md](../../docs/etherm-designs.md). [`designs/ethereon`](designs/ethereon) is an example: copy
-it to the folder above to use it.
+[docs/etherm-designs.md](../../docs/etherm-designs.md). [`designs/ethereon`](designs/ethereon) is an example, and
+[`designs/mascot`](designs/mascot) a mascot that takes any sheet of sprites: copy them to the folder above to
+use them.
 
 ### Preview
 

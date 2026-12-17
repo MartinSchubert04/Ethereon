@@ -963,7 +963,7 @@ mod tests {
         for d in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/designs")).unwrap().filter_map(|e| e.ok()) {
             let (x, mut i) = Design::load(&d.path(), &pal()).map_err(|e| e.to_string()).unwrap();
             let b = build(&x, &ctx(), 200, 60, &mut |_, _, _| None);
-            assert!(b.bytes.is_some());
+            assert!(b.bytes.is_some() || x.root.get("splash").is_none());
             i.extend(b.issues);
             i.extend(overlays(&x).1);
             i.retain(|i| i.error || !(i.text.starts_with("no images at") || i.text == "could not be read"));

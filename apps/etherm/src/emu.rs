@@ -922,12 +922,12 @@ fn osc133(term: &mut Term<Listener>, marking: &mut bool, cmd: &mut Cmd, rest: &s
             if let Some(code) = parts.next().and_then(|c| c.trim().parse::<i64>().ok()) {
                 let stamp = took.map(|_| cmd.next);
                 let placed = finish(term, code == 0, stamp);
-                if let Some(t) = took {
-                    if placed {
-                        cmd.next = ((cmd.next as u32 + 1) % STAMPS) as u16;
-                    }
-                    cmd.done.push((code, t, stamp.filter(|_| placed)));
+                let stamp = stamp.filter(|_| placed);
+                if stamp.is_some() {
+                    cmd.next = ((cmd.next as u32 + 1) % STAMPS) as u16;
                 }
+                // Sin `C` (oh-my-posh no lo manda) no se sabe cuanto tardo, pero si como termino.
+                cmd.done.push((code, took.unwrap_or_default(), stamp));
             }
         }
         _ => {}
@@ -1191,6 +1191,19 @@ mod tests {
     }
 
     /// La lista de marcas se corre con la salida sin recorrer todo, y da lo mismo que recorrerlo.
+    /// oh-my-posh manda `D` con el codigo pero no `C`: no se sabe cuanto tardo, pero si que termino
+    /// (los overlays reaccionan). `D` sin codigo es un Enter vacio.
+    #[test]
+    fn a_command_ends_without_a_start_mark() {
+        let (mut e, _rx) = emu();
+        e.feed(b"\x1b]133;D\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(e.shared.events.swap(0, Ordering::AcqRel) & ev::DONE, 0);
+        e.feed(b"false\r\n\x1b]133;D;3\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(e.shared.events.swap(0, Ordering::AcqRel) & ev::DONE, ev::DONE);
+        assert_eq!(*e.shared.done.lock().unwrap(), Some((3, Duration::ZERO)));
+        assert!(e.last_stamp.is_none());
+    }
+
     #[test]
     fn marks_follow_output_incrementally() {
         let (mut e, _rx) = emu();

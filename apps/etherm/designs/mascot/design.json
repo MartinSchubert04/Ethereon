@@ -1,0 +1,24 @@
+{
+  "name": "Mascot",
+  "about": "Any sheet of sprites, living in the terminal. Change the image and the frames; no shader to write",
+  "$animations": "[first frame, how many, frames per second], counting from 0. Only IDLE is needed",
+  "overlay": {
+    "shader": "mascot.hlsl",
+    "images": "ghost.png",
+    "fps": 30,
+    "state": 3,
+    "params": {
+      "SHEET": [4, 4],
+      "IDLE": [0, 4, 5],
+      "WALK": [4, 4, 8],
+      "SLEEP": [8, 2, 1],
+      "POKE": [10, 2, 8, 4],
+      "FAIL": [12, 2, 6, 5],
+      "DONE": [14, 2, 5, 3],
+      "MOVE": 2,
+      "SPEED": 22,
+      "BOB": 3,
+      "DOT": 2
+    }
+  }
+}

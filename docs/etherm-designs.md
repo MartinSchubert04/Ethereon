@@ -23,6 +23,8 @@ overlay = "auto"         # auto: the design's own. A design's name: that one's, 
 
 [`apps/etherm/designs/ethereon`](../apps/etherm/designs/ethereon) is a complete example: engravings that
 turn to dust, the clock and the machine's data, and a cat.
+[`apps/etherm/designs/mascot`](../apps/etherm/designs/mascot) is only an overlay: any sheet of sprites, living in
+the terminal ([below](#a-mascot-without-writing-a-shader)).
 
 ## Checking one without opening a window
 
@@ -157,7 +159,7 @@ float4 overlay(float2 px) {          // every pixel of the window, premultiplied
 | `Cursor`, `CursorPrev`, `CursorTime` | x, y, width, height; where it was; seconds since it moved |
 | `KeyTime`, `Focus` | Seconds since the last key; 1 with the focus |
 | `Mouse` | x, y, seconds since it moved, 1 while pressed |
-| `Shell` | 1 while a command runs, seconds since it started or ended, last exit code, how many have ended (needs shell integration) |
+| `Shell` | 1 while a command runs, seconds since it started or ended, last exit code, how many have ended (needs a prompt that tells the terminal, like oh-my-posh with `"shell_integration": true` in its theme; without it, all 0) |
 
 To remember things (where the pet is, what it is doing), add a function that runs once per frame before the
 pixels. It writes `Next[i]`; `overlay` reads the same as `State[i]`:
@@ -169,6 +171,38 @@ pixels. It writes `Next[i]`; `overlay` reads the same as `State[i]`:
     Next[0] = a;
 }
 ```
+
+### A mascot without writing a shader
+
+Copy the `mascot` design, put your sheet of sprites in it (a PNG with every frame the same size, read left to
+right and top to bottom) and say in `params` which frames are what. With `overlay = "mascot"` it goes with any
+splash.
+
+| Animation | Plays |
+|---|---|
+| `IDLE` | Doing nothing (the only one it needs) |
+| `WALK`, `RUN` | Going somewhere, and in a hurry |
+| `TYPE`, `BUSY` | While you type; while a command runs |
+| `SLEEP` | Nobody there for `SLEEP_AFTER` seconds (90) |
+| `POKE`, `FAIL`, `DONE` | Once: a click on it, a command that failed, one that went well |
+
+Each is `[first frame, how many, frames per second]`, frames counted from 0; a reaction takes a 4th number, how
+many times it repeats. One that is missing uses the closest one (`RUN` → `WALK` → `IDLE`), and a missing reaction
+does not happen.
+
+| Param | |
+|---|---|
+| `SHEET` | `[columns, rows]`. `[1, 1]`: each image is a frame (`"images": "frames/*.png"`, up to 16) |
+| `MOVE` | 0 stays at `HOME`, 1 walks along the bottom, 2 flies anywhere |
+| `HOME` | `[0..1, 0..1]`: across and down |
+| `DOT` | Screen pixels per pixel of the drawing |
+| `SPEED`, `REST`, `BOB` | Pixels of the drawing per second; `[from, to]` seconds between walks; how much it floats |
+| `CURIOUS`, `FRONT`, `LOOKS_LEFT` | 0 / 1: goes to the cursor and the mouse; over the text; the drawings look left |
+| `TINT` | One color for all of it |
+
+Any other behavior (two that chase each other, one that follows the cursor, rain that falls when a command
+fails): edit `mascot.hlsl` or write another shader; it is a file of the design like the rest. Several mascots:
+make `overlay` a list.
 
 Good manners:
 
