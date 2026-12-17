@@ -229,6 +229,8 @@ struct App {
     /// Es un repuesto lanzado por otro (`--resident=next`): si el atajo esta ocupado no avisa.
     next_spare: bool,
     frame_pending: bool,
+    /// El timer de cuadros espera el proximo cuadro de una imagen viva (la salida nueva lo adelanta).
+    live_armed: bool,
     /// Las constantes del ultimo cuadro: con `cells` y `quads` alcanzan para volver a presentarlo
     /// sin armarlo (el repuesto al mostrarse, ver `show_frame`).
     last_consts: Option<Consts>,
@@ -328,7 +330,8 @@ impl App {
         let open = (began != 0).then(|| Duration::from_micros((pty::now_us() - began).max(0) as u64)).filter(|d| *d < PAINT_WAIT);
         if since >= self.interval && open.is_none() {
             self.render();
-        } else if !self.frame_pending {
+        } else if !self.frame_pending || self.live_armed {
+            self.live_armed = false;
             self.frame_pending = true;
             let wait = match open {
                 Some(d) if since >= self.interval => PAINT_WAIT - d,
@@ -342,10 +345,27 @@ impl App {
         }
     }
 
+    /// Una imagen viva (splash/live.rs) se vio en este cuadro: el proximo cuadro cuando le toque
+    /// cambiar. Solo con la ventana visible (el repuesto oculto no anima).
+    fn arm_live(&mut self) {
+        let Some(due) = self.renderer.live_due else { return };
+        if self.frame_pending || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            return;
+        }
+        self.frame_pending = true;
+        self.live_armed = true;
+        // En unidades de 100 ns, negativo = relativo a ahora.
+        let due = -((due.as_nanos() / 100) as i64).max(1);
+        unsafe {
+            let _ = SetWaitableTimer(self.frame_timer, &due, 0, None, None, false);
+        }
+    }
+
     fn render(&mut self) {
         let t0 = Instant::now();
         self.last_frame = t0;
         self.frame_pending = false;
+        self.live_armed = false;
         if unsafe { IsIconic(self.hwnd) }.as_bool() {
             return;
         }
@@ -386,6 +406,7 @@ impl App {
             (emu.term.grid().history_size(), emu.term.grid().display_offset())
         };
         self.after_output();
+        self.arm_live();
 
         let m = self.metrics();
         let now = Instant::now();
@@ -841,8 +862,15 @@ impl App {
         let cwd = shell.cwd.clone().or_else(|| self.tabs.get(self.active).and_then(|t| t.cwd()).map(PathBuf::from));
         let v = self.view_state(&shell);
         self.next_id += 1;
-        let pal = self.style_for(&shell.profile).palette;
-        match Session::spawn(self.next_id, shell, cwd.as_deref(), self.cols, self.rows, pal, v, Target::new(self.hwnd), WM_WAKE, WM_EXIT, None) {
+        let look = self.style_for(&shell.profile);
+        // `[splash] tabs = "all"`: tambien en las pestañas nuevas.
+        let tab_cfg = self.tab_cfg(&shell.profile).into_owned();
+        let pre: Option<pty::Pre> = (tab_cfg.splash.tabs == config::sections::splash::Tabs::All).then(|| {
+            let sp = splash::start(&tab_cfg, &look, &shell, cwd.as_deref().or(splash::start_dir(&shell, None).as_deref()), self.cols as u16, self.rows as u16);
+            Box::new(move || sp.wait()) as pty::Pre
+        });
+        let pal = look.palette;
+        match Session::spawn(self.next_id, shell, cwd.as_deref(), self.cols, self.rows, pal, v, Target::new(self.hwnd), WM_WAKE, WM_EXIT, pre) {
             Ok(t) => {
                 let m = self.metrics();
                 *t.shared.size.lock().unwrap() = alacritty_terminal::event::WindowSize { num_lines: self.rows as u16, num_cols: self.cols as u16, cell_width: m.cell_w as u16, cell_height: m.cell_h as u16 };
@@ -1610,6 +1638,7 @@ impl App {
         trace::frame_built();
         if self.renderer.draw(&self.cells, &consts, &self.quads).is_ok() {
             trace::frame_presented();
+            self.arm_live();
         } else {
             self.render();
         }
@@ -1676,8 +1705,10 @@ impl App {
         let (emu, id, shell, cwd) = (t.emu.clone(), t.id, t.shell.clone(), splash::start_dir(&t.shell, None));
         let (cols, rows) = (self.style.cols, self.style.rows);
         let hwnd = self.hwnd.0 as isize;
+        let cfg = self.tab_cfg(&shell.profile).into_owned();
+        let look = self.style_for(&shell.profile);
         std::thread::spawn(move || {
-            if let Some(bytes) = splash::start(&shell, cwd.as_deref(), cols, rows).wait() {
+            if let Some(bytes) = splash::start(&cfg, &look, &shell, cwd.as_deref(), cols, rows).wait() {
                 // En el mismo lugar, sin mover el cursor de la shell.
                 let mut wrapped = b"\x1b7".to_vec();
                 wrapped.extend_from_slice(&bytes);
@@ -2400,7 +2431,7 @@ fn run() -> Result<(), String> {
     // 1. Splash de athanor en otro hilo (ver splash.rs); la shell lo espera para abrir debajo.
     let cwd = start_dir(&loaded.cfg, &shell, cwd);
     let splash_on = loaded.cfg.startup.splash != config::sections::window::Splash::Off && !settings_only;
-    let splash = splash_on.then(|| splash::start(&shell, cwd.as_deref(), style.cols, style.rows));
+    let splash = splash_on.then(|| splash::start(own.as_ref().unwrap_or(&loaded.cfg), &style, &shell, cwd.as_deref(), style.cols, style.rows));
     // 2. La shell de la primera pestaña: avisa a la ventana cuando exista (Target).
     let target = Target::later();
     let notice = loaded.message();
@@ -2531,6 +2562,7 @@ fn run() -> Result<(), String> {
         hotkey_tries: 0,
         next_spare,
         frame_pending: false,
+        live_armed: false,
         last_consts: None,
         last_frame: Instant::now(),
         interval: refresh_interval(hwnd),

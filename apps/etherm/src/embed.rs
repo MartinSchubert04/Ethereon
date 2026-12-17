@@ -572,7 +572,7 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
     // dentro de Etherm (cuenta con que ya lo dibujo Etherm), asi que sin esto no sale nunca.
     let splash_on = tab_cfg.startup.splash != config::sections::window::Splash::Off;
     let pre: Option<crate::pty::Pre> = splash_on.then(|| {
-        let sp = crate::splash::start(&shell, dir.as_deref(), cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16);
+        let sp = crate::splash::start(&tab_cfg, &style, &shell, dir.as_deref(), cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16);
         Box::new(move || sp.wait()) as crate::pty::Pre
     });
     // La sesion avisa al host (por id), no a la ventana del panel: ver el comentario de arriba.
@@ -623,6 +623,7 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         hotkey_tries: 0,
         next_spare: false,
         frame_pending: false,
+        live_armed: false,
         last_consts: None,
         last_frame: Instant::now(),
         interval: crate::refresh_interval(hwnd),

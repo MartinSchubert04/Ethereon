@@ -233,13 +233,15 @@ pub fn xterm256(i: u8) -> u32 {
 
 pub struct Images {
     pub map: HashMap<u32, Arc<sixel::Image>>,
+    /// Imagenes vivas (splash/live.rs) que estan en esta grilla, por numero.
+    pub live: HashMap<u32, Arc<crate::splash::live::Live>>,
     next: u32,
     bytes: usize,
 }
 
 impl Images {
     fn add(&mut self, img: sixel::Image) -> u32 {
-        self.next = if self.next >= 0xFF_FFFF { 1 } else { self.next + 1 };
+        self.next = if self.next + 1 >= crate::splash::live::LIVE_BASE { 1 } else { self.next + 1 };
         self.bytes += img.px.len() * 4;
         self.map.insert(self.next, Arc::new(img));
         while self.bytes > IMAGE_BUDGET && self.map.len() > 1 {
@@ -425,7 +427,7 @@ impl Emu {
             term_opts: config,
             parser: Processor::new(),
             scan: Scan { st: St::Ground, held: Vec::new(), six: Vec::new(), osc: Vec::new() },
-            images: Images { map: HashMap::new(), next: 0, bytes: 0 },
+            images: Images { map: HashMap::new(), live: HashMap::new(), next: 0, bytes: 0 },
             cwd: None,
             marking: false,
             feeds: 0,
@@ -759,6 +761,7 @@ impl Emu {
                                 parser.advance(term, &bytes[start..i]);
                                 start = i;
                                 osc(term, cwd, marking, cmd, &scan.osc);
+                                live_osc(term, images, &scan.osc);
                                 prompt_state(at_prompt, &scan.osc);
                                 scan.st = St::Ground;
                             } else {
@@ -774,6 +777,7 @@ impl Emu {
                     parser.advance(term, &bytes[start..i]);
                     start = i;
                     osc(term, cwd, marking, cmd, &scan.osc);
+                    live_osc(term, images, &scan.osc);
                     prompt_state(at_prompt, &scan.osc);
                     scan.st = St::Ground;
                 }
@@ -990,12 +994,30 @@ fn place_image(term: &mut Term<Listener>, images: &mut Images, img: sixel::Image
     let cols_img = img.w.div_ceil(cw) as usize;
     let rows_img = img.h.div_ceil(ch) as usize;
     let col0 = term.grid().cursor.point.column.0;
+    if cols_img.min(term.columns().saturating_sub(col0)) == 0 || rows_img == 0 {
+        return;
+    }
+    let id = images.add(img);
+    place_cells(term, id, cols_img, rows_img);
+}
+
+/// Una imagen viva (OSC 9271;live;numero, ver splash/live.rs) desde el cursor, como un Sixel.
+fn live_osc(term: &mut Term<Listener>, images: &mut Images, osc: &[u8]) {
+    let Some(id) = crate::splash::live::parse_osc(osc) else { return };
+    let Some(live) = crate::splash::live::get(id) else { return };
+    let (cols, rows) = (live.cols as usize, live.rows as usize);
+    images.live.insert(id, live);
+    place_cells(term, id, cols, rows);
+}
+
+/// Escribe las celdas de la imagen `id` (cols x rows) desde el cursor.
+fn place_cells(term: &mut Term<Listener>, id: u32, cols_img: usize, rows_img: usize) {
+    let col0 = term.grid().cursor.point.column.0;
     let cols = cols_img.min(term.columns().saturating_sub(col0)).min(256);
     let rows = rows_img.min(256);
     if cols == 0 || rows == 0 {
         return;
     }
-    let id = images.add(img);
     let saved = term.grid().cursor.template.clone();
     {
         let t = &mut term.grid_mut().cursor.template;

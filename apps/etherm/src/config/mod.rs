@@ -35,7 +35,7 @@ pub use schema::{Apply, Auto, Field, Kind, Section, Setting, Value};
 #[allow(unused_imports)]
 pub use schemes::{resolve_color, ColorRef};
 
-use sections::{appearance, shell, terminal, window};
+use sections::{appearance, shell, splash, terminal, window};
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Palette {
@@ -123,6 +123,11 @@ pub struct Config {
     pub prompt_colors: shell::PromptColors,
     pub psreadline_colors: shell::PsReadLineColors,
     pub psreadline_recipes: shell::PsReadLineRecipes,
+    pub splash: splash::Splash,
+    pub splash_media: splash::SplashMedia,
+    pub splash_effects: splash::SplashEffects,
+    pub splash_info: splash::SplashInfo,
+    pub splash_modules: splash::SplashModules,
 }
 
 /// La carpeta de la config: `ETHERM_CONFIG_DIR` (las pruebas nunca tocan la del usuario) o

@@ -49,7 +49,7 @@ pub struct SysInfo {
     pub exits: Vec<String>,
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -63,7 +63,7 @@ fn from_wide(buf: &[u16]) -> String {
 }
 
 /// Un valor de texto del registro (`[Microsoft.Win32.Registry]::GetValue`). ~10 us.
-fn reg_str(root: HKEY, key: &str, value: &str) -> Option<String> {
+pub(crate) fn reg_str(root: HKEY, key: &str, value: &str) -> Option<String> {
     let (k, v) = (wide(key), wide(value));
     let mut buf = [0u16; 512];
     let mut len = (buf.len() * 2) as u32;
@@ -71,7 +71,7 @@ fn reg_str(root: HKEY, key: &str, value: &str) -> Option<String> {
     (r == ERROR_SUCCESS).then(|| from_wide(&buf))
 }
 
-fn reg_dword(root: HKEY, key: &str, value: &str) -> Option<u32> {
+pub(crate) fn reg_dword(root: HKEY, key: &str, value: &str) -> Option<u32> {
     let (k, v) = (wide(key), wide(value));
     let mut data = 0u32;
     let mut len = 4u32;

@@ -301,6 +301,12 @@ pub struct Renderer {
     /// Busca y deja su atlas en `SHARED` al cambiar de fuente (los paneles de embed.rs).
     share: bool,
     images: Option<ImageAtlas>,
+    /// Imagenes vivas (splash/live.rs): el cuadro subido de cada una, las que ya se miraron en este
+    /// cuadro y cuando toca el proximo.
+    live_n: HashMap<u32, u64>,
+    live_seen: HashMap<u32, Option<(u32, u32)>>,
+    pub live_due: Option<std::time::Duration>,
+    unpack: Vec<u32>,
     pub width: u32,
     pub height: u32,
     /// El atlas se lleno en este cuadro: hay que vaciarlo y armar el cuadro de nuevo.
@@ -368,6 +374,10 @@ impl Prepared {
                 gl: Rc::new(RefCell::new(glyphs)),
                 share: false,
                 images: None,
+                live_n: HashMap::new(),
+                live_seen: HashMap::new(),
+                live_due: None,
+                unpack: Vec::new(),
                 width: 0,
                 height: 0,
                 atlas_full: false,
@@ -426,6 +436,10 @@ impl Prepared {
             gl,
             share: true,
             images: None,
+            live_n: HashMap::new(),
+            live_seen: HashMap::new(),
+            live_due: None,
+            unpack: Vec::new(),
             width: 0,
             height: 0,
             atlas_full: false,
@@ -669,6 +683,13 @@ impl Renderer {
                 return Some(*o);
             }
         }
+        let (x, y) = self.place(id, img.w, img.h)?;
+        self.upload(x, y, img.w, img.h, &img.px);
+        Some((x, y))
+    }
+
+    /// Aparta lugar en el atlas de imagenes para `id` (w x h pixeles) y devuelve su origen.
+    fn place(&mut self, id: u32, iw: u32, ih: u32) -> Option<(u32, u32)> {
         if self.images.is_none() {
             self.images = unsafe { make_image_atlas(&self.device) }.ok();
         }
@@ -676,8 +697,8 @@ impl Renderer {
         // Se reserva en multiplos de la celda de imagen, para que el ultimo pedazo lea transparente,
         // con un pixel transparente alrededor (el filtro bilineal lee un vecino de mas).
         let (cw, ch) = crate::emu::IMAGE_CELL;
-        let w = img.w.div_ceil(cw) * cw + 2;
-        let h = img.h.div_ceil(ch) * ch + 2;
+        let w = iw.div_ceil(cw) * cw + 2;
+        let h = ih.div_ceil(ch) * ch + 2;
         if w > a.size || h > a.size {
             return None;
         }
@@ -690,22 +711,73 @@ impl Renderer {
         if y + h > a.size {
             // Lleno: se vacia y se vuelven a subir las que se vean.
             a.placed.clear();
+            self.live_n.clear();
             x = 0;
             y = 0;
             sh = 0;
         }
-        let mut px = vec![0u32; (w * h) as usize];
-        for row in 0..img.h as usize {
-            let at = (row + 1) * w as usize + 1;
-            px[at..at + img.w as usize].copy_from_slice(&img.px[row * img.w as usize..(row + 1) * img.w as usize]);
+        // El borde transparente y el relleno hasta la celda (la imagen va adentro, en x+1, y+1).
+        let clear = vec![0u32; (w * h) as usize];
+        unsafe {
+            let b = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+            self.ctx.UpdateSubresource(&a.tex, 0, Some(&b), clear.as_ptr() as *const _, w * 4, 0);
+        }
+        a.shelf = (x + w, y, sh.max(h));
+        a.placed.insert(id, (x + 1, y + 1));
+        Some((x + 1, y + 1))
+    }
+
+    fn upload(&mut self, x: u32, y: u32, w: u32, h: u32, px: &[u32]) {
+        let Some(a) = &self.images else { return };
+        if px.len() < (w * h) as usize || w == 0 || h == 0 {
+            return;
         }
         unsafe {
             let b = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
             self.ctx.UpdateSubresource(&a.tex, 0, Some(&b), px.as_ptr() as *const _, w * 4, 0);
         }
-        a.shelf = (x + w, y, sh.max(h));
-        a.placed.insert(id, (x + 1, y + 1));
-        Some((x + 1, y + 1))
+    }
+
+    /// Empieza un cuadro: las imagenes vivas se vuelven a mirar.
+    pub fn live_begin(&mut self) {
+        self.live_seen.clear();
+        self.live_due = None;
+    }
+
+    /// Origen en el atlas del cuadro actual de la imagen viva; sube el cuadro si cambio desde el
+    /// ultimo y anota cuando toca el proximo (`live_due`).
+    pub fn live(&mut self, l: &crate::splash::live::Live) -> Option<(u32, u32)> {
+        if let Some(o) = self.live_seen.get(&l.id) {
+            return *o;
+        }
+        let o = self.live_frame(l);
+        self.live_seen.insert(l.id, o);
+        o
+    }
+
+    fn live_frame(&mut self, l: &crate::splash::live::Live) -> Option<(u32, u32)> {
+        let cur = l.current(std::time::Instant::now())?;
+        if let Some(n) = cur.next {
+            self.live_due = Some(self.live_due.map_or(n, |d| d.min(n)));
+        }
+        let (fw, fh) = (cur.frame.w, cur.frame.h);
+        let (cw, ch) = crate::emu::IMAGE_CELL;
+        // El lugar es para el tamaño en celdas de la imagen (todos sus cuadros miden eso).
+        let (w, h) = (l.cols as u32 * cw, l.rows as u32 * ch);
+        let o = match self.images.as_ref().and_then(|a| a.placed.get(&l.id)) {
+            Some(o) => *o,
+            None => self.place(l.id, w, h)?,
+        };
+        if self.live_n.get(&l.id) != Some(&cur.n) {
+            let mut buf = std::mem::take(&mut self.unpack);
+            let px = cur.frame.unpack(&mut buf);
+            if fw <= w && fh <= h {
+                self.upload(o.0, o.1, fw, fh, px);
+            }
+            self.unpack = buf;
+            self.live_n.insert(l.id, cur.n);
+        }
+        Some(o)
     }
 
     fn rasterize(&mut self) -> Result<()> {

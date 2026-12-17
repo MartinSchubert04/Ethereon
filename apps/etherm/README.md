@@ -436,6 +436,118 @@ measures the four cases against a copy of the profile. Prompt on screen, release
 the desktop while it was busy (~65 % CPU from other programs): profile copy 922 ms, with the block
 931 ms, plus PSReadLine options and recipes 969 ms, plus a custom prompt 1039 ms.
 
+## Splash
+
+What a new window shows at the top before the prompt: an image next to lines of system info, like
+fastfetch, with an image that keeps moving. Settings → Splash, or `[splash]` in `etherm.toml`.
+
+`[splash] preset` is the starting point; everything set by hand wins over it, and every option left on
+`auto` comes from it:
+
+| Preset | What it is |
+|---|---|
+| `auto` | athanor's or illusi0n's, following athanor's theme (`~/.config/athanor/theme`); without athanor, `fetch` if anything else in `[splash]` is set, and nothing if not |
+| `athanor` | athanor's splash, the same bytes as `splash.ps1` (window of at least 120x43). With `[splash.media]` set, that image replaces the engraving |
+| `illusi0n` | `~/.config/fastfetch/config.jsonc` (the Hardware, Software and Uptime boxes, with their trees and colors) next to anifetch's black hole (`blackhole.mp4`, braille, only foreground), playing for as long as it is on screen |
+| `fetch` | neofetch's lines next to a generated black hole |
+| `dashboard` | Boxes with usage bars and the day (moon, planetary hour, card) next to a plasma |
+| `minimal` | Four lines, no image |
+| `media` | Only the image |
+| `off` | Nothing |
+
+`[startup] splash = "off"` still turns it all off. `[splash] shells` says which shells get it
+(PowerShell by default; empty: all), `tabs = "all"` puts it in new tabs too, and `layout`, `valign`,
+`gap` and the paddings place the image and the info. When the window is too narrow, the image goes
+above the info; when it is too short, the image shrinks.
+
+### The image (`[splash.media]`)
+
+- **Source:** `source` is a PNG, JPEG, BMP, TIFF, ICO, HEIC or AVIF (whatever WIC can open), a GIF or
+  animated WebP, a video (MP4, MOV, MKV, WebM, AVI, WMV: Media Foundation, decoded and scaled by the GPU),
+  a `.six` Sixel file or a folder (one file from it, kept for the whole process). `~` and `%VARS%` work.
+- **Generated:** `generator` is an animation drawn with no file: `blackhole` (a Schwarzschild black hole:
+  light rays bent once at start, then a rotating disk with Doppler beaming), `plasma`, `starfield`,
+  `matrix`, `fire` (Doom's), `donut` (donut.c), `life`, `tunnel`, `metaballs`, `reaction`
+  (Gray-Scott), `voronoi`, `waves`.
+- **Drawn with** (`render`): `pixels`, or terminal symbols like chafa: `half` ▀, `quadrant`, `sextant`,
+  `octant`, `braille`, `ascii` (by brightness, with `ramp`), `edges` (`/ \ | _` along edges) and `shade`
+  ░▒▓█. The symbols are drawn into the image, so they need no font support. `fg_only` leaves the cell
+  background transparent (chafa's `--fg-only`) and `threshold` decides which dots stay on.
+- **Colors:** `full`, `scheme` (the 16 colors of the scheme), `duotone` and `mono` (with `color` and
+  `color2`), `gray`, `levels` (few levels per channel). `dither`: Bayer 2, 4 and 8, noise (interleaved
+  gradient noise: still in video) and error diffusion (Floyd–Steinberg, Atkinson, Sierra Lite, JJN,
+  Stucki, Burkes). Then brightness, contrast, saturation, gamma, hue and invert.
+- **Effects** (`[[splash.effect]]`, in order, each with a strength): `crt`, `scanlines`, `chromatic`,
+  `glitch`, `vhs`, `grain`, `vignette`, `roll`, `bloom`, `edges`, `engrave`, `halftone`, `pixelate`,
+  `posterize`, `sharpen`, `mirror`, `flip`, `rainbow`, `pulse`. The ones that move turn a still image
+  into an animation.
+- **Animation:** `animate` (`always`, `once`, `off`), `speed`, and `fps` for generated animations.
+
+```toml
+[splash]
+preset = "illusi0n"
+
+[splash.media]
+render = "octant"
+dither = "atkinson"
+
+[[splash.effect]]
+name = "crt"
+strength = 0.4
+```
+
+**How it moves.** The image is a *live image*: Etherm writes its cells into the grid once (OSC
+`9271;live;<id>`, which any other terminal ignores) and only the texture behind them changes. The shell,
+ConPTY and the scrollback never see it move: it scrolls with the text, goes into the scrollback and
+`Clear-Host` erases it like any image, with no flicker. A thread per image decodes and styles the
+frames; if the whole loop fits in 96 MB (run-length packed), it is kept and later loops cost nothing
+but the upload. The clock only runs while the image is drawn: scrolled away, in a tab behind or with the
+window minimized, it stops and its thread sleeps after 1.5 s. The resident window redraws the splash
+every minute with the same image.
+
+### The info (`[splash.info]` and `[[splash.module]]`)
+
+Each `[[splash.module]]` is a line: `type`, and optionally `key`, `format`, `key_color` and
+`value_color` (`ansi:0`–`ansi:15`, `#rrggbb`, `fg`, `accent`... or `green`, `bright-blue`, `gray`).
+Empty `key` or `format` means the module's own; `key = " "` hides the key. A format takes the
+module's `{fields}`, `{#color}` to change color and `{#}` to go back. `{tree}` in a key becomes
+`│ ├` (or `└ └` on the last line before a box end, an empty line or another box).
+
+| Type | Fields (default format first) |
+|---|---|
+| `title` | `{user}@{host}` |
+| `os` | `{name} {arch}`, `{version}`, `{build}` |
+| `host` | `{name}`, `{vendor}`, `{family}`, `{computer}` |
+| `kernel` | `WIN32_NT {version}` |
+| `uptime` | `{pretty}`, `{days}`, `{hours}`, `{minutes}` |
+| `age` | `{days} days`, `{years}` (since Windows was installed) |
+| `packages` | `{count}` (installed programs) |
+| `shell`, `terminal` | `{name} {version}` |
+| `font` | `{name} ({size}pt)` |
+| `de`, `wm`, `theme`/`wmtheme` | `{name}`; theme: `{system}`, `{apps}`, `{accent}` |
+| `cpu` | `{name} ({threads}) @ {freq}` |
+| `gpu` | `{name}`, `{vram}` |
+| `memory`, `swap`, `disk` | `{used} / {total} ({percent})`, `{free}`, `{bar}`; disk: `{mount}`, `{fs}` |
+| `display` | `{width}x{height} @ {hz} Hz` |
+| `battery` | `{percent} [{status}]`, `{bar}`, `{value}` |
+| `locale`, `timezone`, `keyboard`, `localip`, `processes`, `user` | `{name}` / `{ip}` / `{count}` |
+| `bios`, `board` | `{version} ({type})`, `{vendor}`, `{date}` / `{name} ({vendor})` |
+| `datetime`, `date`, `time` | `{year}-{month}-{day} {hour}:{minute}:{second}`, `{weekday}`, `{month-name}`, `{day-ordinal}` |
+| `cwd`, `git` | `{path}`, `{full}`, `{name}` / `{branch}` |
+| `moon`, `planet`, `card` | athanor's: `{phase}`, `{age}`, `{lit}` / `{day}`, `{hour}` / `{number} {name}`, `{attribution}` |
+| `box`, `end` | A box (its title in `format`) and its end |
+| `break`, `separator`, `text` | An empty line, a rule, free text (`format`) |
+| `colors` | `{blocks}` (two rows), `{circles}`, `{squares}`, `{diamonds}` |
+
+A line with no data (no battery, no git) is left out, like fastfetch. Percentages are green, yellow and
+red. Everything is read with direct calls (registry, `GlobalMemoryStatusEx`, `EnumDisplaySettingsW`,
+`GetSystemPowerStatus`...), no WMI and no processes: all modules together take a few milliseconds, on
+the splash's thread while the window is created.
+
+`[splash.info]` has the separator, a key width to line values up, the default colors, the boxes (`none`,
+`single`, `round`, `double`, `heavy`, `dashed`, `ascii`; with or without sides; a fixed width; the title's
+position), the tree style and the bars (`bar_width`, `bar_chars`).
+
 ## Window and tabs
 
 No Windows frame: Etherm draws Ethereon's title bar (`Titlebar.svelte`, with the sizes of the theme in
@@ -561,7 +673,7 @@ waits for the graphics card's device); `reparent` → `ready` 7–9 ms, also for
 | `input.rs` | Keys and mouse -> VT sequences |
 | `config/` | `etherm.toml`: the registry of settings (`schema.rs`, one file per area in `sections/`), reading and surgical writing (`file.rs`), the same settings as JSON (`json.rs`: `etherm.json`, its schema, copy and paste), presets that keep today's look (`presets.rs`: Ethereon's Neovim terminal, the old athanor look, Dark+) and color schemes (`schemes.rs`, `schemes_gen.rs` from `scripts/gen-schemes.py`) |
 | `shell/` | What Etherm hands PowerShell: `etherm.ps1` from `[psreadline]` (`psreadline.rs`, `recipes.rs`), the oh-my-posh copy and its preview (`prompt.rs`), the profile block (`hook.rs`), the settings sample (`sample.rs`) and the reapply chord (`mod.rs`); the PowerShell parts are in `apps/etherm/shell/` |
-| `splash.rs` | athanor's splash, native: a port of `~/.config/athanor/splash.ps1` (Windows Terminal branch) that produces the same VT bytes |
+| `splash/` | The splash (see [Splash](#splash)): athanor's, native (`athanor.rs`, a port of `~/.config/athanor/splash.ps1` that produces the same VT bytes); the configurable one (`fetch.rs`: presets, layout, boxes and trees) with its info lines (`info.rs`); live images (`live.rs`); image styles (`style.rs`); files and video (`media.rs`: WIC and Media Foundation); generated animations (`gen.rs`) |
 | `sysinfo.rs` | The splash's system data with direct Win32 calls (registry, memory, disk, uptime, the shell's file version) |
 
 With PowerShell and the athanor theme, Etherm builds the splash on a thread while the window is created

@@ -273,6 +273,7 @@ fn is_emoji(c: char, extra: Option<&[char]>) -> bool {
 /// Celdas del cuadro en `out` (columnas x filas). Devuelve si hubo que vaciar el atlas.
 pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, out: &mut Vec<GpuCell>) {
     let look = look();
+    r.live_begin();
     // La forma a la que vuelve el cursor cuando la aplicacion no pide otra (o pide DECSCUSR 0).
     emu.set_cursor_default(cursor_style(look.cursor.shape));
     let cursor_color = resolve_color(&look.cursor.color, pal);
@@ -360,11 +361,13 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
         } else if let Some((id, tr, tc)) = image_cell(cell.c, &cell.fg) {
             prev_slot = 0;
             g.fg = bg;
-            if let Some(img) = emu.images.map.get(&id) {
-                if let Some((ox, oy)) = r.image(id, img) {
-                    g.glyph = (ox + tc * IMAGE_CELL.0) | ((oy + tr * IMAGE_CELL.1) << 16);
-                    g.flags |= flag::IMAGE;
-                }
+            let at = match emu.images.map.get(&id) {
+                Some(img) => r.image(id, img),
+                None => emu.images.live.get(&id).and_then(|l| r.live(l)),
+            };
+            if let Some((ox, oy)) = at {
+                g.glyph = (ox + tc * IMAGE_CELL.0) | ((oy + tr * IMAGE_CELL.1) << 16);
+                g.flags |= flag::IMAGE;
             }
         } else if cell.c != ' ' && cell.c != '\0' {
             let zw = cell.zerowidth();

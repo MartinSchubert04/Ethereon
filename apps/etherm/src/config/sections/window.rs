@@ -57,7 +57,7 @@ settings! {
     /// [startup]
     pub struct Startup in startup, section StartupHotkey {
         splash: Splash = Splash::Auto, Kind::Choice(Splash::CHOICES), apply RESTART,
-            "Splash", "athanor's splash (the engraving, the clock, the card of the day) at the top of a new PowerShell window, when athanor's theme is set up. Off: the prompt starts at the top.";
+            "Splash", "The splash at the top of a new window: what it shows is set in the Splash section (by default athanor's or illusi0n's, following athanor's theme). Off: never; the prompt starts at the top.";
         load_time: bool = false, Kind::Bool, apply NEW_TABS,
             "Startup time", "PowerShell tabs print how long PowerShell and your profile took to load, and the total since Etherm started (like PowerShell's \"Loading personal and system profiles took ...ms\").", since "0.7.0";
         start_dir: String = "desktop-if-home".to_string(), Kind::Path, apply NEW_TABS,
