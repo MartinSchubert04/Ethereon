@@ -12,6 +12,7 @@
 
 mod anim;
 mod athanor;
+mod audio;
 pub mod check;
 pub mod design;
 pub mod fx;

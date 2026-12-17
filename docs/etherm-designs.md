@@ -25,6 +25,7 @@ overlay = "auto"         # auto: the design's own. A design's name: that one's, 
 turn to dust, the clock and the machine's data, and a cat.
 [`apps/etherm/designs/mascot`](../apps/etherm/designs/mascot) is only an overlay: any sheet of sprites, living in
 the terminal ([below](#a-mascot-without-writing-a-shader)).
+[`apps/etherm/designs/music`](../apps/etherm/designs/music) shows what the PC is playing ([Sound](#sound)).
 
 ## Checking one without opening a window
 
@@ -141,7 +142,7 @@ of integers that starts at 0 every frame) and `Next` (`state` float4s that last)
 ```
 
 A list of them is applied in order, each over the previous one. `"unfocused": "pause"` freezes it without the
-focus; `"on": false` turns one off.
+focus; `"on": false` turns one off; `"audio": true` lets it hear the PC ([Sound](#sound)).
 
 ```hlsl
 float4 overlay(float2 px) {          // every pixel of the window, premultiplied
@@ -172,6 +173,32 @@ pixels. It writes `Next[i]`; `overlay` reads the same as `State[i]`:
 }
 ```
 
+### Sound
+
+With `"audio": true` an overlay hears what the PC is playing (the default output, never the microphone; nothing is
+stored or sent). Without it, or with nothing playing, all of this is 0:
+
+| | |
+|---|---|
+| `Audio` | Volume, bass, mids, treble (0..1) |
+| `Beat` | 1 on a beat and fading to 0 (~0.3 s), seconds since the last one, how many, 1 while something plays |
+| `spectrum_at(t)` | How loud (0..1) from the lowest (`t` = 0, 40 Hz) to the highest (`t` = 1, 16 kHz). 64 bands: `Spectrum` |
+| `wave_at(t)` | The wave (-1..1) along ~20 ms, steady on screen. 256 points: `Wave` |
+
+Everything is relative to how loud it has been playing, so quiet music moves as much as loud music. Values rise at
+once and fall slowly: use them as they come.
+
+```hlsl
+float4 overlay(float2 px) {          // the border breathes with the bass
+    float edge = min(min(px.x, px.y), min(Size.x - px.x, Size.y - px.y));
+    return over(float4(Accent.rgb, Audio.y * smoothstep(40 * Scale, 0, edge)), term(px));
+}
+```
+
+`--check-design` plays a pretend song (120 beats per minute) to these overlays, without making a sound. The images
+of the splash do not hear: their frames are made ahead of time. A shader that should also work before Etherm 0.12
+can ask `#ifdef ETHERM_AUDIO`.
+
 ### A mascot without writing a shader
 
 Copy the `mascot` design, put your sheet of sprites in it (a PNG with every frame the same size, read left to
@@ -184,6 +211,7 @@ splash.
 | `WALK`, `RUN` | Going somewhere, and in a hurry |
 | `TYPE`, `BUSY` | While you type; while a command runs |
 | `SLEEP` | Nobody there for `SLEEP_AFTER` seconds (90) |
+| `DANCE` | While the PC plays something, one frame per beat (`"audio": true`; without `DANCE` it ignores the music) |
 | `POKE`, `FAIL`, `DONE` | Once: a click on it, a command that failed, one that went well |
 
 Each is `[first frame, how many, frames per second]`, frames counted from 0; a reaction takes a 4th number, how
@@ -196,7 +224,7 @@ does not happen.
 | `MOVE` | 0 stays at `HOME`, 1 walks along the bottom, 2 flies anywhere |
 | `HOME` | `[0..1, 0..1]`: across and down |
 | `DOT` | Screen pixels per pixel of the drawing |
-| `SPEED`, `REST`, `BOB` | Pixels of the drawing per second; `[from, to]` seconds between walks; how much it floats |
+| `SPEED`, `REST`, `BOB`, `HOP` | Pixels of the drawing per second; `[from, to]` seconds between walks; how much it floats; how high it jumps on a beat |
 | `CURIOUS`, `FRONT`, `LOOKS_LEFT` | 0 / 1: goes to the cursor and the mouse; over the text; the drawings look left |
 | `TINT` | One color for all of it |
 

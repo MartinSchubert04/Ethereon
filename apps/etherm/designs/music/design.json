@@ -1,0 +1,11 @@
+{
+  "name": "Music",
+  "about": "What the PC is playing, as bars behind the text",
+  "overlay": {
+    "shader": "music.hlsl",
+    "audio": true,
+    "fps": 40,
+    "state": 64,
+    "params": { "BARS": 64, "HEIGHT": 0.35, "DOT": 2, "COLOR": "accent", "HOT": "fg" }
+  }
+}

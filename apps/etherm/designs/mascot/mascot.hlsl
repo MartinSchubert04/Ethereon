@@ -24,6 +24,8 @@
 #ifndef SLEEP         // nobody has been there for SLEEP_AFTER seconds
 #define SLEEP IDLE
 #endif
+// DANCE, only if it is given: while the PC plays something, one frame per beat. The overlay needs
+// "audio": true, and Etherm 0.12.
 // Reactions, played once and only if they are given: POKE (a click on it), FAIL and DONE (how a
 // command ended).
 
@@ -48,6 +50,9 @@
 #ifndef BOB
 #define BOB 0         // how much it floats up and down, in pixels of the drawing
 #endif
+#ifndef HOP
+#define HOP 3         // how high it jumps on each beat, in pixels of the drawing
+#endif
 #ifndef LOOKS_LEFT
 #define LOOKS_LEFT 0  // 1 when the drawings look to the left
 #endif
@@ -71,6 +76,14 @@ float4 anim(float2 a) { return float4(a, 8, 1); }
 float4 anim(float3 a) { return float4(a, 1); }
 float4 anim(float4 a) { return a; }
 
+bool dancing() {
+#if defined(DANCE) && defined(ETHERM_AUDIO)
+    return Beat.w > 0;
+#else
+    return false;
+#endif
+}
+
 float zoom() { return max(1, round(DOT * Scale)); }
 float2 body() { return floor(ImageSize[0].xy / SHEET) * zoom(); }
 
@@ -86,6 +99,9 @@ float4 playing(float mode) {
 #endif
 #ifdef DONE
     if (mode == FINISHED) return anim(DONE);
+#endif
+#ifdef DANCE
+    if (dancing()) return anim(DANCE);
 #endif
     if (Shell.x > 0 && Shell.y > 0.4) return anim(BUSY);
     return KeyTime < 1 ? anim(TYPE) : anim(IDLE);
@@ -130,9 +146,9 @@ float4 playing(float mode) {
     } else if (a.w >= POKED) {
         if (b.z * now.z >= now.y * now.w) { a.w = RESTING; b.z = 0; }
     } else if (a.w == SLEEPING) {
-        if (idle < 1) { a.w = RESTING; b.z = 0; }
+        if (idle < 1 || dancing()) { a.w = RESTING; b.z = 0; }
     } else if (a.w == RESTING) {
-        if (idle > SLEEP_AFTER) {
+        if (idle > SLEEP_AFTER && !dancing()) {
             a.w = SLEEPING;
             b.z = 0;
         } else if (MOVE != 0 && b.z > b.w) {
@@ -142,7 +158,8 @@ float4 playing(float mode) {
             if (typing) to = Cursor.xy + half_ * float2(a.x < Cursor.x ? -1.4 : 1.4, 1.6);
             if (chase) to = Mouse.xy;
             to = clamp(to, lo, hi);
-            if (length(to - a.xy) > half_.x) {
+            // Con musica se queda bailando, salvo que lo llamen.
+            if (length(to - a.xy) > half_.x && (typing || chase || !dancing())) {
                 b.xy = to;
                 a.w = chase || (typing && r.z > 0.5) ? RUNNING : WALKING;
             }
@@ -165,11 +182,18 @@ float4 overlay(float2 px) {
     float2 size = body(), at = a.xy - size / 2;
     float z = zoom();
     at.y -= BOB * z * (0.5 + 0.5 * sin(Time * 2.2));
+#ifdef ETHERM_AUDIO
+    if (dancing() && a.w == RESTING) at.y -= round(HOP * Beat.x) * z;
+#endif
     float2 p = px - round(at);
     if (any(p < 0) || any(p >= size) || px.y >= Grid.w) return term(px);
 
     float4 play = playing(a.w);
     uint frame = uint(play.x) + uint(State[1].z * play.z) % max(1, uint(play.y));
+#ifdef ETHERM_AUDIO
+    // Un cuadro por golpe; sin golpes claros, a su velocidad.
+    if (dancing() && a.w == RESTING && Beat.y < 1.5) frame = uint(play.x) + uint(Beat.z) % max(1, uint(play.y));
+#endif
     bool flip = (a.z < 0) != (LOOKS_LEFT != 0);
     bool one_each = all(SHEET == 1);
     float4 col = sprite(one_each ? frame : 0, uint(SHEET.x), uint(SHEET.y), one_each ? 0 : frame, p, z, flip);

@@ -27,7 +27,14 @@ cbuffer Globals : register(b0) {
     float4 Shell;       // overlay: 1 con un comando corriendo, segundos desde que empezo o termino,
                         // codigo de salida del ultimo, cuantos terminaron
     float4 ImageSize[16]; // pixeles de cada imagen (xy)
+    // Overlay con "audio": true, lo que suena en la PC; sin eso, todo 0.
+    float4 Audio;         // volumen, graves, medios, agudos (0..1)
+    float4 Beat;          // 1 en el golpe y baja a 0, segundos desde el ultimo, cuantos hubo, 1 si suena algo
+    float4 Spectrum[16];  // 64 bandas, de grave a agudo: spectrum_at
+    float4 Wave[64];      // la onda, 256 puntos: wave_at
 };
+// Para un shader que tambien quiera andar en un Etherm de antes: #ifdef ETHERM_AUDIO.
+#define ETHERM_AUDIO 1
 
 // Imagenes sin premultiplicar. En una transicion: 0 la que se va, 1 la que llega.
 Texture2DArray<float4> Images : register(t0);
@@ -90,6 +97,19 @@ float4 sprite(uint i, uint cols, uint rows, uint frame, float2 px, float zoom, b
     if (any(p < 0) || any(p >= one)) return 0;
     if (flip) p.x = one.x - 1 - p.x;
     return image_at(i, p + one * float2(frame % cols, frame / cols));
+}
+
+// Cuanto suena (0..1) de lo grave (t = 0) a lo agudo (t = 1).
+float spectrum_at(float t) {
+    float x = saturate(t) * 63;
+    uint i = uint(x), j = min(i + 1, 63);
+    return lerp(Spectrum[i >> 2][i & 3], Spectrum[j >> 2][j & 3], x - i);
+}
+// La onda (-1..1), de t = 0 a 1.
+float wave_at(float t) {
+    float x = saturate(t) * 255;
+    uint i = uint(x), j = min(i + 1, 255);
+    return lerp(Wave[i >> 2][i & 3], Wave[j >> 2][j & 3], x - i);
 }
 
 // La terminal en ese pixel.

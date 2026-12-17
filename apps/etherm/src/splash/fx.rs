@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::athanor::{self, Now};
+use super::audio;
 use super::style::Img;
 use crate::config::Palette;
 
@@ -55,6 +56,10 @@ pub struct Globals {
     pub mouse: [f32; 4],
     pub shell: [f32; 4],
     pub image_size: [[f32; 4]; MAX_IMAGES],
+    pub audio: [f32; 4],
+    pub beat: [f32; 4],
+    pub spectrum: [f32; audio::BANDS],
+    pub wave: [f32; audio::WAVE],
 }
 
 pub fn rgba(c: u32) -> [f32; 4] {
@@ -81,6 +86,11 @@ impl Globals {
         let now = Now::current();
         let ms = (now.utc_ms + now.offset_min as i64 * 60_000).rem_euclid(86_400_000);
         self.clock = [(ms / 3_600_000) as f32, (ms / 60_000 % 60) as f32, (ms % 60_000) as f32 / 1000.0, athanor::sky(now).lit as f32];
+    }
+
+    /// Lo que suena (audio.rs).
+    pub fn hear(&mut self, h: &audio::Heard) {
+        (self.audio, self.beat, self.spectrum, self.wave) = (h.levels, h.beat, h.bands, h.wave);
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -118,6 +128,11 @@ impl Code {
                 l[..i].ends_with(char::is_whitespace) && !word.is_empty() && word != "return" && l[i + f.len()..].trim_start().starts_with('(')
             })
         })
+    }
+
+    /// Si nombra alguna de estas palabras (sin contar los comentarios de linea).
+    pub fn uses(&self, words: &[&str]) -> bool {
+        self.text.lines().map(|l| l.split("//").next().unwrap_or("")).any(|l| l.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| words.contains(&w)))
     }
 
     /// Compila `entry`. `tail`: lo que va despues del archivo (el `main` que Etherm le agrega).
@@ -244,8 +259,9 @@ mod tests {
     /// El cbuffer mide lo mismo en los dos lados: el ultimo campo cae donde dice HLSL.
     #[test]
     fn globals_match_the_shader() {
-        assert_eq!(std::mem::size_of::<Globals>(), 16 * (6 + 16 + 3 + 2 + 2 + 16));
+        assert_eq!(std::mem::size_of::<Globals>(), 16 * (6 + 16 + 3 + 2 + 2 + 16 + 2 + 16 + 64));
         assert_eq!(std::mem::offset_of!(Globals, image_size), 16 * 29);
+        assert_eq!(std::mem::offset_of!(Globals, audio), 16 * 45);
         assert_eq!(std::mem::offset_of!(Globals, cell) % 16, 0);
     }
 

@@ -17,6 +17,7 @@ use windows::core::{Error, Result};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::audio::{self, Ear, Tap};
 use super::design::{self, Design, OverlayLayer};
 use super::fx::{self, Globals};
 use super::media;
@@ -89,6 +90,7 @@ struct Pass {
     state: (ID3D11UnorderedAccessView, ID3D11ShaderResourceView),
     fps: u16,
     pause: bool,
+    audio: bool,
 }
 
 struct Target {
@@ -130,6 +132,9 @@ pub struct Overlay {
     busy_at: f64,
     code: i64,
     done: u32,
+    /// Lo que suena, si algun shader lo pide (None con el reloj a mano: suena una cancion inventada).
+    tap: Option<Arc<Tap>>,
+    ear: Ear,
     pub focused: bool,
     /// Windows dijo que la ventana no se ve (tapada entera, pantalla bloqueada).
     pub hidden: bool,
@@ -157,6 +162,8 @@ impl Default for Overlay {
             busy_at: 0.0,
             code: 0,
             done: 0,
+            tap: None,
+            ear: Ear::default(),
             focused: true,
             hidden: false,
         }
@@ -180,6 +187,7 @@ impl Overlay {
     pub fn sync(&mut self, dev: &ID3D11Device, dir: Option<PathBuf>, pal: &Palette) -> Option<std::result::Result<(), String>> {
         let Some(dir) = dir else {
             self.loading = None;
+            self.tap = None;
             let had = self.key.take().is_some();
             return (self.gpu.take().is_some() || had).then_some(Ok(()));
         };
@@ -187,6 +195,7 @@ impl Overlay {
         if self.key.as_ref() != Some(&key) {
             if self.key.as_ref().is_some_and(|k| k.dir != key.dir) {
                 self.gpu = None;
+                self.tap = None;
             }
             let slot = Slot::default();
             self.loading = Some(slot.clone());
@@ -208,6 +217,7 @@ impl Overlay {
     /// Pone estos shaders (ninguno: no hay overlay).
     pub fn install(&mut self, dev: &ID3D11Device, built: &[Built], pal: &Palette) -> Result<()> {
         self.gpu = None;
+        self.tap = None;
         if built.is_empty() {
             return Ok(());
         }
@@ -229,6 +239,7 @@ impl Overlay {
                     state: fx::state(dev, b.layer.state)?,
                     fps: b.layer.fps,
                     pause: b.layer.pause,
+                    audio: b.layer.audio,
                 });
             }
         }
@@ -237,6 +248,8 @@ impl Overlay {
         self.gpu = Some(Gpu { passes, consts: unsafe { fx::constants(dev)? }, globals, targets: Vec::new(), size: (0, 0), fresh: false });
         self.frame = 0;
         self.last = self.now();
+        let hears = built.iter().any(|b| b.layer.audio);
+        self.tap = (hears && self.clock.is_none()).then(audio::tap);
         Ok(())
     }
 
@@ -346,6 +359,11 @@ impl Overlay {
         u.mouse = [self.mouse[0], self.mouse[1], (now - self.mouse_at) as f32, self.mouse_down as u32 as f32];
         u.shell = [self.busy as u32 as f32, (now - self.busy_at) as f32, self.code as f32, self.done as f32];
         u.tell_time();
+        if let Some(t) = &self.tap {
+            u.hear(self.ear.listen(t, now));
+        } else if g.passes.iter().any(|p| p.audio) {
+            u.hear(self.ear.pretend(now));
+        }
         self.last = now;
         self.frame = self.frame.wrapping_add(1);
 

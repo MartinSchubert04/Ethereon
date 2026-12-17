@@ -109,6 +109,7 @@ Phase 6 (December 2026): designs, so a new look needs no release. How to write t
   transition drawn by a shader, and shaders over the whole terminal. Edits show in the open tabs.
 - First one: [`apps/etherm/designs/ethereon`](../apps/etherm/designs/ethereon), athanor's layout with
   engravings that turn to dust into the next one, and a cat that lives at the bottom of the terminal.
+- An overlay can hear what the PC plays (WASAPI loopback, only while one that asks for it is on screen).
 - `etherm --check-design` draws one to PNG files and lists its problems without opening a window.
 
 | Next | Notes |

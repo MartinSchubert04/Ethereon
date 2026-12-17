@@ -829,6 +829,8 @@ pub struct OverlayLayer {
     pub state: u32,
     /// Sin el foco se queda quieto.
     pub pause: bool,
+    /// Escucha lo que suena en la PC (audio.rs).
+    pub audio: bool,
 }
 
 /// Los shaders de `overlay`: un objeto o una lista (cada uno ve lo que dejo el anterior).
@@ -860,9 +862,16 @@ pub fn overlays(d: &Design) -> (Vec<OverlayLayer>, Vec<Issue>) {
         let (fps, state) = (o.int("fps", 30, 1, 60) as u16, o.int("state", 1, 1, 1 << 20) as u32);
         let pause = o.one_of("unfocused", &["run", "pause"]) == "pause";
         let on = o.flag("on", true);
+        let audio = o.flag("audio", false);
+        // El que pregunta por ETHERM_AUDIO ya sabe que puede no haber.
+        if let (Ok(c), false) = (&code, audio) {
+            if !c.text.contains("ETHERM_AUDIO") && c.uses(&["Audio", "Beat", "Spectrum", "Wave", "spectrum_at", "wave_at"]) {
+                o.issue("shader", "it uses sound, but without \"audio\": true it hears nothing", false);
+            }
+        }
         o.done();
         match code {
-            Ok(code) if on => out.push(OverlayLayer { code, files: found.into_iter().take(fx::MAX_IMAGES).collect(), fps, state, pause }),
+            Ok(code) if on => out.push(OverlayLayer { code, files: found.into_iter().take(fx::MAX_IMAGES).collect(), fps, state, pause, audio }),
             Ok(_) => {}
             Err(e) => o.issue("shader", e, true),
         }
