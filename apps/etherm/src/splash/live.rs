@@ -129,6 +129,8 @@ struct Inner {
     streaming: bool,
     /// Una sola vuelta (ver `Source::once`).
     once: bool,
+    /// Cambio el estilo (`refresh`): el cuadro que se ve sale apenas hay otro.
+    hurry: bool,
     bytes: usize,
     next_n: u64,
     /// Posicion de la animacion (ms), el cuadro que se muestra y cuando empezo.
@@ -143,8 +145,10 @@ pub struct Live {
     pub id: u32,
     pub cols: u16,
     pub rows: u16,
-    /// Velocidad (1 = la del video).
-    pub speed: f32,
+    /// Velocidad (1 = la del video), los bits de un f32.
+    speed: AtomicU32,
+    /// Cuantas veces se pidieron cuadros nuevos (`refresh`): los pedidos antes no sirven.
+    epoch: AtomicU32,
     inner: Mutex<Inner>,
     cv: Condvar,
     dead: AtomicBool,
@@ -167,6 +171,27 @@ pub struct Current {
 }
 
 impl Live {
+    pub fn set_speed(&self, v: f32) {
+        self.speed.store(v.to_bits(), Ordering::Relaxed);
+    }
+
+    /// La fuente cambio (otro estilo, o desde el principio): los cuadros que esperaban se tiran y el
+    /// que se ve queda hasta que llega el primero nuevo. Solo para fuentes que no se repiten.
+    pub fn refresh(&self) {
+        let mut g = self.inner.lock().unwrap();
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        g.frames.truncate(1);
+        g.hurry = true;
+        self.cv.notify_all();
+    }
+
+    /// Espera el primer cuadro. false: la fuente no dio ninguno (o tardo mas que `max`).
+    pub fn ready(&self, max: Duration) -> bool {
+        let g = self.inner.lock().unwrap();
+        let (g, _) = self.cv.wait_timeout_while(g, max, |g| g.frames.is_empty() && !g.complete).unwrap();
+        !g.frames.is_empty()
+    }
+
     /// El cuadro que toca ahora; avanza el reloj de la animacion (solo mientras se dibuja).
     pub fn current(&self, now: Instant) -> Option<Current> {
         let mut g = self.inner.lock().unwrap();
@@ -182,7 +207,16 @@ impl Live {
         }
         // Mas de 100 ms sin dibujar: se siguio de largo (la pestaña estaba atras); el reloj sigue de
         // donde estaba.
-        g.clock += dt.min(100.0) * self.speed as f64;
+        let speed = f32::from_bits(self.speed.load(Ordering::Relaxed));
+        g.clock += dt.min(100.0) * speed as f64;
+        if g.hurry && (g.frames.len() >= 2 || g.complete) {
+            g.hurry = false;
+            if g.frames.len() >= 2 {
+                g.frames.pop_front();
+            }
+            g.shown_at = g.clock;
+            self.cv.notify_all();
+        }
         loop {
             let dur = g.frames.get(g.idx).map(|s| s.dur).unwrap_or(0).max(1) as f64;
             if g.clock < g.shown_at + dur {
@@ -211,7 +245,7 @@ impl Live {
         let one_still = g.complete && (g.frames.len() == 1 || g.once && g.idx + 1 == g.frames.len());
         let s = &g.frames[g.idx.min(g.frames.len() - 1)];
         let dur = s.dur.max(1) as f64;
-        let left = ((g.shown_at + dur - g.clock) / self.speed.max(0.01) as f64).max(1.0);
+        let left = if g.hurry { 4.0 } else { ((g.shown_at + dur - g.clock) / speed.max(0.01) as f64).max(1.0) };
         Some(Current { n: s.n, frame: s.frame.clone(), next: (!one_still).then(|| Duration::from_micros((left * 1000.0) as u64)) })
     }
 }
@@ -243,6 +277,7 @@ fn work(live: Arc<Live>, mut src: Box<dyn Source>) {
                 continue;
             }
         }
+        let epoch = live.epoch.load(Ordering::Acquire);
         let item = match src.next() {
             Some(f) => Some(f),
             None => {
@@ -257,6 +292,7 @@ fn work(live: Arc<Live>, mut src: Box<dyn Source>) {
                     let mut g = live.inner.lock().unwrap();
                     g.complete = true;
                     g.streaming = false;
+                    live.cv.notify_all();
                     return;
                 }
                 src.next()
@@ -264,14 +300,20 @@ fn work(live: Arc<Live>, mut src: Box<dyn Source>) {
         };
         let Some((frame, dur)) = item else {
             live.inner.lock().unwrap().complete = true;
+            live.cv.notify_all();
             return;
         };
         let packed = Packed::pack(frame);
         let mut g = live.inner.lock().unwrap();
+        if live.epoch.load(Ordering::Acquire) != epoch {
+            // Se hizo con el estilo de antes.
+            continue;
+        }
         g.bytes += packed.bytes();
         let n = g.next_n;
         g.next_n += 1;
         g.frames.push_back(Slot { frame: Arc::new(packed), dur: dur.max(1), n });
+        live.cv.notify_all();
         if !g.streaming && g.bytes > CACHE_BUDGET {
             // No entra: se pasa a cola, desde el cuadro que se esta mostrando.
             let idx = g.idx;
@@ -308,7 +350,31 @@ pub fn obtain(key: &str, cols: u16, rows: u16, speed: f32, make: impl FnOnce() -
     if let Some(l) = r.by_key.get(key).and_then(|id| r.by_id.get(id)) {
         return Some(l.clone());
     }
-    let src = make()?;
+    let live = add(&mut r, cols, rows, speed, make()?)?;
+    r.by_key.insert(key.to_string(), live.id);
+    Some(live)
+}
+
+/// Una imagen viva que no se comparte ni se guarda para despues (la de la vista previa): quien la
+/// crea la suelta con `retire`.
+pub fn create(cols: u16, rows: u16, speed: f32, src: Box<dyn Source>) -> Option<Arc<Live>> {
+    add(&mut registry().lock().unwrap(), cols, rows, speed, src)
+}
+
+/// El registro la suelta: queda hasta que se vaya de las grillas que la tienen, sin hilo.
+pub fn retire(id: u32) {
+    let gone = {
+        let mut r = registry().lock().unwrap();
+        r.by_key.retain(|_, v| *v != id);
+        r.by_id.remove(&id)
+    };
+    if let Some(l) = gone {
+        l.dead.store(true, Ordering::Release);
+        l.cv.notify_all();
+    }
+}
+
+fn add(r: &mut Registry, cols: u16, rows: u16, speed: f32, src: Box<dyn Source>) -> Option<Arc<Live>> {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     if id >= 0xFF_FFFF {
         return None;
@@ -317,14 +383,14 @@ pub fn obtain(key: &str, cols: u16, rows: u16, speed: f32, make: impl FnOnce() -
         id,
         cols,
         rows,
-        speed,
-        inner: Mutex::new(Inner { frames: VecDeque::new(), complete: false, streaming: false, once: false, bytes: 0, next_n: 0, clock: 0.0, idx: 0, shown_at: 0.0, last: None, seen: None }),
+        speed: AtomicU32::new(speed.to_bits()),
+        epoch: AtomicU32::new(0),
+        inner: Mutex::new(Inner { frames: VecDeque::new(), complete: false, streaming: false, once: false, hurry: false, bytes: 0, next_n: 0, clock: 0.0, idx: 0, shown_at: 0.0, last: None, seen: None }),
         cv: Condvar::new(),
         dead: AtomicBool::new(false),
         created: Instant::now(),
     });
     r.by_id.insert(id, live.clone());
-    r.by_key.insert(key.to_string(), id);
     let l2 = live.clone();
     let _ = std::thread::Builder::new().name("live".into()).spawn(move || work(l2, src));
     Some(live)

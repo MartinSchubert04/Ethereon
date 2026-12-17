@@ -1,8 +1,8 @@
 //! Apariencia: preset y esquema, fuente, cursor, ventana, pestañas y barra de titulo
 //! (`[appearance]`, `[font]`, `[cursor]`, `[window]`, `[tabs]`, `[titlebar]`).
 //!
-//! Los valores por defecto son el aspecto de
-//! etherm-v0.3.0, pixel por pixel; todo lo nuevo viene apagado.
+//! De fabrica, una terminal comun (preset `modern`); el aspecto de athanor es otro preset. Todo lo
+//! que adorna viene apagado.
 //!
 //! Donde se lee cada cosa:
 //! - lo que cambia las fuentes (peso, cursiva, alto de linea, ancho de celda, caracteristicas)
@@ -31,7 +31,9 @@ choice! {
 choice! {
     /// Preset: valores de fuente, esquema y tamaño que toman las opciones en `auto` (§3.3).
     pub enum Preset {
-        Auto = "auto" "Automatic (athanor theme)",
+        Modern = "modern" "Modern",
+        // Hasta etherm-v0.9.1 se llamaba "auto" y era el de fabrica.
+        Athanor = "athanor" | "auto" "athanor (follows its theme)",
         Ethereon = "ethereon" "Ethereon",
         AthanorPxplus = "athanor-pxplus" "athanor (PxPlus)",
         DarkPlus = "dark-plus" "Dark+",
@@ -113,8 +115,8 @@ choice! {
 settings! {
     /// [appearance]
     pub struct Appearance in appearance, section Appearance {
-        preset: Preset = Preset::Auto, Kind::Choice(Preset::CHOICES), apply PALETTE | FONT | GRID,
-            "Preset", "Where the options left on auto take their values from. Automatic follows athanor's theme: Ethereon's look with the athanor theme, Dark+ otherwise.";
+        preset: Preset = Preset::Modern, Kind::Choice(Preset::CHOICES), apply PALETTE | FONT | GRID,
+            "Preset", "Where the options left on auto take their values from. Modern: a plain dark terminal. athanor: follows athanor's theme (Ethereon's look with the athanor theme, Dark+ otherwise) and brings its splash.";
         scheme: Auto<String> = Auto::Preset, Kind::Scheme, apply PALETTE,
             "Color scheme", "A built-in scheme, athanor:<palette> (read live from athanor's palettes.json) or a file in schemes/. auto: the preset's.";
         scheme_light: String = String::new(), Kind::Scheme, apply PALETTE,

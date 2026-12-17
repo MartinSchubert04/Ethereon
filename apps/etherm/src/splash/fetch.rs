@@ -28,6 +28,32 @@ use crate::config::{Config, Palette, Style as Look};
 pub enum Src {
     File(PathBuf),
     Gen(gen::Kind),
+    /// El grabado de athanor (su nombre con el color, y el `.six` ya con ese color), cuando
+    /// `[splash.media]` le cambia el estilo.
+    Engraving(String, Arc<Vec<u8>>),
+}
+
+impl Src {
+    /// Que imagen es, tal como esta ahora (si el archivo cambia, es otra).
+    pub fn key(&self) -> String {
+        match self {
+            Src::File(f) => {
+                let mtime = std::fs::metadata(f).and_then(|x| x.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+                format!("{}@{mtime}", f.display())
+            }
+            Src::Gen(k) => format!("gen:{k:?}"),
+            Src::Engraving(n, _) => format!("engraving:{n}"),
+        }
+    }
+
+    /// `max`: hasta cuantos pixeles, para un archivo; `size` y `fps`: los de una animacion.
+    pub fn open(&self, max: (u32, u32), size: (u32, u32), fps: u16) -> Box<dyn Raw> {
+        match self {
+            Src::File(f) => media::open(f, max),
+            Src::Gen(k) => Box::new(Gen::new(*k, size.0, size.1, fps as u32)),
+            Src::Engraving(_, six) => media::sixel(six),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -265,12 +291,12 @@ const MINIMAL: Preset = Preset {
 
 const MEDIA: Preset = Preset { layout: cs::Layout::Media, generator: cs::Generator::Matrix, width: 60, height: 12, render: cs::Render::Half, lines: &[], ..BASE };
 
-/// El preset de verdad: `auto` sigue al tema de athanor (`~/.config/athanor/theme`); sin athanor,
-/// fetch si el usuario configuro algo del splash y nada si no.
+/// El preset de verdad. `auto`: con la apariencia de athanor, el splash de su tema
+/// (`~/.config/athanor/theme`); si no, fetch si el usuario configuro algo del splash y nada si no.
 pub fn chosen(cfg: &Config) -> cs::Preset {
     match cfg.splash.preset {
         cs::Preset::Auto => {
-            let theme = super::athanor_dir().and_then(|d| if d.is_dir() { Some(super::first_line(&d.join("theme")).unwrap_or_else(|| "athanor".into())) } else { None });
+            let theme = super::athanor_dir().filter(|_| cfg.appearance.preset.follows_athanor()).and_then(|d| if d.is_dir() { Some(super::first_line(&d.join("theme")).unwrap_or_else(|| "athanor".into())) } else { None });
             match theme.as_deref() {
                 Some("athanor") => cs::Preset::Athanor,
                 Some("illusi0n") => cs::Preset::Illusion,
@@ -385,10 +411,13 @@ fn gen_kind(g: cs::Generator) -> Option<gen::Kind> {
 /// La imagen que dice `[splash.media]` sobre la del preset. None: sin imagen (no hay archivo y no
 /// hay animacion).
 fn media_plan(cfg: &Config, p: &Preset, pal: &Palette) -> Option<MediaPlan> {
+    Some(styled(cfg, p, pal, media_src(cfg, p)?))
+}
+
+fn media_src(cfg: &Config, p: &Preset) -> Option<Src> {
     let m = &cfg.splash_media;
-    let c = |r: ColorRef| resolve_color(&r, pal);
     // Una animacion puesta a mano gana; un archivo puesto a mano gana sobre la del preset.
-    let src = match (m.generator, m.source.get()) {
+    Some(match (m.generator, m.source.get()) {
         (Auto::Set(g), _) if g != cs::Generator::None => Src::Gen(gen_kind(g)?),
         (_, Some(s)) if !s.trim().is_empty() => Src::File(pick(&expand_path(s))?),
         _ => {
@@ -398,7 +427,13 @@ fn media_plan(cfg: &Config, p: &Preset, pal: &Palette) -> Option<MediaPlan> {
                 None => Src::Gen(gen_kind(p.generator)?),
             }
         }
-    };
+    })
+}
+
+/// `src` con el estilo de `[splash.media]` y `[[splash.effect]]` sobre el del preset.
+fn styled(cfg: &Config, p: &Preset, pal: &Palette, src: Src) -> MediaPlan {
+    let m = &cfg.splash_media;
+    let c = |r: ColorRef| resolve_color(&r, pal);
     let mode = match m.render.or(p.render) {
         cs::Render::Pixels => style::Mode::Pixels,
         cs::Render::Half => style::Mode::Half,
@@ -471,7 +506,13 @@ fn media_plan(cfg: &Config, p: &Preset, pal: &Palette) -> Option<MediaPlan> {
         ramp: if m.ramp.chars().count() >= 2 { m.ramp.clone() } else { " .:-=+*#%@".into() },
         effects,
     };
-    Some(MediaPlan { src, width: m.width.or(p.width).max(2), height: m.height.or(p.height).max(1), style, animate: m.animate.or(p.animate), speed: m.speed.clamp(0.1, 4.0), fps: m.fps.or(p.fps).clamp(1, 60) })
+    MediaPlan { src, width: m.width.or(p.width).max(2), height: m.height.or(p.height).max(1), style, animate: m.animate.or(p.animate), speed: m.speed.clamp(0.1, 4.0), fps: m.fps.or(p.fps).clamp(1, 60) }
+}
+
+/// Si el usuario cambio algo de como se ve la imagen (no cual es).
+fn restyled(cfg: &Config) -> bool {
+    let m = cs::SplashMedia { source: Auto::Preset, generator: Auto::Preset, ..cfg.splash_media.clone() };
+    m != Default::default() || has_items(&cfg.splash_effects.effect)
 }
 
 /// De una carpeta, uno de sus archivos (el mismo durante todo el proceso, asi el repuesto no cambia
@@ -495,15 +536,70 @@ fn pick(p: &Path) -> Option<PathBuf> {
     Some(f)
 }
 
-/// El preset con lo que puso el usuario encima.
-pub fn plan(cfg: &Config, preset: cs::Preset, pal: &Palette) -> Plan {
-    let p = match preset {
+fn table(preset: cs::Preset) -> &'static Preset {
+    match preset {
         cs::Preset::Illusion => &ILLUSION,
         cs::Preset::Dashboard => &DASHBOARD,
         cs::Preset::Minimal => &MINIMAL,
         cs::Preset::Media => &MEDIA,
         _ => &BASE,
-    };
+    }
+}
+
+/// Lo que vale ahora una opcion de `[splash]` que esta en `auto` (para mostrarlo en settings y para
+/// que un deslizador arranque de ahi). Sin splash, lo de `fetch`, que es lo que saldria al tocarla.
+pub fn auto_value(cfg: &Config, key: &str) -> Option<Value> {
+    use crate::config::schema::Field;
+    let preset = chosen(cfg);
+    let p = table(preset);
+    let athanor = preset == cs::Preset::Athanor;
+    if let Some(k) = key.strip_prefix("splash.media.") {
+        return Some(match k {
+            "width" if athanor => Value::Int(64),
+            "height" if athanor => Value::Int(super::IMG_ROWS as i64),
+            "width" => p.width.to_value(),
+            "height" => p.height.to_value(),
+            "fit" => p.fit.to_value(),
+            "render" => p.render.to_value(),
+            "fg_only" => p.fg_only.to_value(),
+            "threshold" => p.threshold.to_value(),
+            "colors" => p.colors.to_value(),
+            "color" => p.color.to_value(),
+            "color2" => p.color2.to_value(),
+            "dither" => p.dither.to_value(),
+            "animate" => p.animate.to_value(),
+            "fps" => p.fps.to_value(),
+            _ => return None,
+        });
+    }
+    // Lo demas es de los otros presets: el de athanor tiene su disposicion.
+    if athanor {
+        return None;
+    }
+    Some(match key.strip_prefix("splash.")? {
+        "layout" => p.layout.to_value(),
+        "valign" => p.valign.to_value(),
+        "gap" => p.gap.to_value(),
+        "padding_top" => p.pad_top.to_value(),
+        "padding_left" => p.pad_left.to_value(),
+        "info.separator" => Value::Str(p.sep.into()),
+        "info.key_width" => p.key_width.to_value(),
+        "info.key_color" => p.key_color.to_value(),
+        "info.value_color" => p.value_color.to_value(),
+        "info.title_color" => p.title_color.to_value(),
+        "info.box_style" => p.box_style.to_value(),
+        "info.box_sides" => p.box_sides.to_value(),
+        "info.box_width" => p.box_width.to_value(),
+        "info.box_color" => p.box_color.to_value(),
+        "info.title_align" => p.title_align.to_value(),
+        "info.tree" => p.tree.to_value(),
+        _ => return None,
+    })
+}
+
+/// El preset con lo que puso el usuario encima.
+pub fn plan(cfg: &Config, preset: cs::Preset, pal: &Palette) -> Plan {
+    let p = table(preset);
     let s = &cfg.splash;
     let i = &cfg.splash_info;
     let c = |r: ColorRef| resolve_color(&r, pal);
@@ -609,16 +705,35 @@ impl Source for Styled {
     }
 }
 
+/// A que tamaño se genera una animacion para `bw` x `bh` celdas: puntos casi cuadrados, sin pasarse
+/// de lo que mira el modo ni de 40 mil (se agranda al dibujar).
+pub fn gen_size(bw: u16, bh: u16, s: &Style) -> (u32, u32) {
+    let (pw, ph) = (bw as f32 * CW as f32, bh as f32 * CH as f32);
+    let mut gw = (bw as usize * s.mode.sub().0).min(320) as f32;
+    let mut gh = gw * ph / pw;
+    let area = gw * gh;
+    if area > 40_000.0 {
+        let k = (40_000.0 / area).sqrt();
+        gw *= k;
+        gh *= k;
+    }
+    (gw.round().max(8.0) as u32, gh.round().max(8.0) as u32)
+}
+
+/// Cuantas celdas ocupa una imagen de `img` pixeles en un lugar de `bw` x `bh`.
+pub fn fit_cells(fit: style::Fit, img: (u32, u32), bw: u16, bh: u16) -> (u16, u16) {
+    if fit != style::Fit::Contain {
+        return (bw, bh);
+    }
+    let (iw, ih) = (img.0.max(1) as f32, img.1.max(1) as f32);
+    let s = (bw as f32 * CW as f32 / iw).min(bh as f32 * CH as f32 / ih);
+    (((iw * s / CW as f32).round() as u16).clamp(1, bw), ((ih * s / CH as f32).round() as u16).clamp(1, bh))
+}
+
 /// La imagen viva del plan, y su tamaño en celdas. `max` acota filas y columnas (lo que entra).
 pub fn media_live(m: &MediaPlan, max_cols: u16, max_rows: u16) -> Option<Arc<Live>> {
     let (bw, bh) = (m.width.min(max_cols).max(1), m.height.min(max_rows).max(1));
-    let src_key = match &m.src {
-        Src::File(f) => {
-            let mtime = std::fs::metadata(f).and_then(|x| x.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-            format!("{}@{mtime}", f.display())
-        }
-        Src::Gen(k) => format!("gen:{k:?}"),
-    };
+    let src_key = m.src.key();
     let key = format!("{src_key}|{bw}x{bh}|{}|{:?}|{}|{}", m.style.key(), m.animate, m.speed, m.fps);
     if let Some(l) = live::find(&key) {
         return Some(l);
@@ -626,32 +741,12 @@ pub fn media_live(m: &MediaPlan, max_cols: u16, max_rows: u16) -> Option<Arc<Liv
     let (sw, sh) = m.style.mode.sub();
     let frame_ms = 1000 / m.fps.max(1) as u32;
     let (raw, mut ahead, cols, rows, endless): (Box<dyn Raw>, VecDeque<(Img, u32)>, u16, u16, bool) = match &m.src {
-        Src::Gen(k) => {
-            // Puntos casi cuadrados, sin pasarse de lo que mira el modo ni de 40 mil (se agranda al dibujar).
-            let (pw, ph) = (bw as f32 * CW as f32, bh as f32 * CH as f32);
-            let mut gw = (bw as usize * sw).min(320) as f32;
-            let mut gh = gw * ph / pw;
-            let area = gw * gh;
-            if area > 40_000.0 {
-                let k = (40_000.0 / area).sqrt();
-                gw *= k;
-                gh *= k;
-            }
-            let g = Gen::new(*k, gw.round().max(8.0) as u32, gh.round().max(8.0) as u32, m.fps as u32);
-            (Box::new(g), VecDeque::new(), bw, bh, true)
-        }
-        Src::File(f) => {
+        Src::Gen(_) => (m.src.open((0, 0), gen_size(bw, bh, &m.style), m.fps), VecDeque::new(), bw, bh, true),
+        _ => {
             let dec = (((bw as usize * sw * 3).min(bw as usize * CW)) as u32, ((bh as usize * sh * 3).min(bh as usize * CH)) as u32);
-            let mut raw = media::open(f, dec);
+            let mut raw = m.src.open(dec, (0, 0), m.fps);
             let first = raw.next()?;
-            let (iw, ih) = (first.0.w.max(1) as f32, first.0.h.max(1) as f32);
-            let (cols, rows) = match m.style.fit {
-                style::Fit::Contain => {
-                    let s = (bw as f32 * CW as f32 / iw).min(bh as f32 * CH as f32 / ih);
-                    (((iw * s / CW as f32).round() as u16).clamp(1, bw), ((ih * s / CH as f32).round() as u16).clamp(1, bh))
-                }
-                _ => (bw, bh),
-            };
+            let (cols, rows) = fit_cells(m.style.fit, (first.0.w, first.0.h), bw, bh);
             let mut ahead = VecDeque::from([first]);
             if let Some(second) = raw.next() {
                 ahead.push_back(second);
@@ -898,8 +993,11 @@ fn info_rows(plan: &Plan, ctx: &Ctx) -> Vec<Row> {
     out
 }
 
+/// De donde sale la imagen viva del plan: `media_live`, o la de la vista previa.
+pub type Art<'a> = dyn FnMut(&MediaPlan, u16, u16) -> Option<Arc<Live>> + 'a;
+
 /// El splash entero: texto con posiciones absolutas y la imagen viva. None si no hay nada.
-pub fn render(plan: &Plan, ctx: &Ctx, cols: u16, rows: u16) -> Option<Vec<u8>> {
+pub fn render(plan: &Plan, ctx: &Ctx, cols: u16, rows: u16, art: &mut Art) -> Option<Vec<u8>> {
     let (cols, rows) = (cols as usize, rows as usize);
     let pad_top = plan.pad_top as usize;
     let pad_left = plan.pad_left as usize;
@@ -926,7 +1024,7 @@ pub fn render(plan: &Plan, ctx: &Ctx, cols: u16, rows: u16) -> Option<Vec<u8>> {
         cs::Layout::Left | cs::Layout::Right => cols.saturating_sub(pad_left + gap + iw).max(4),
         _ => cols.saturating_sub(pad_left).max(4),
     };
-    let live = plan.media.as_ref().filter(|_| layout != cs::Layout::Info).and_then(|m| media_live(m, max_media_cols.min(255) as u16, max_media_rows.min(255) as u16));
+    let live = plan.media.as_ref().filter(|_| layout != cs::Layout::Info).and_then(|m| art(m, max_media_cols.min(255) as u16, max_media_rows.min(255) as u16));
     let (mc, mr) = live.as_ref().map(|l| (l.cols as usize, l.rows as usize)).unwrap_or((0, 0));
     if live.is_none() && info.is_empty() {
         return None;
@@ -983,6 +1081,67 @@ pub fn wants(cfg: &Config, shell: &crate::pty::Shell) -> bool {
     list.is_empty() || list.iter().any(|s| s.eq_ignore_ascii_case(&shell.name) || s.eq_ignore_ascii_case(&shell.profile))
 }
 
+/// Si el preset lleva imagen (para avisar que no se encontro).
+pub fn shows_media(cfg: &Config, preset: cs::Preset) -> bool {
+    let own = if preset == cs::Preset::Minimal { cs::Layout::Info } else { cs::Layout::Left };
+    preset != cs::Preset::Off && cfg.splash.layout.or(own) != cs::Layout::Info
+}
+
+/// Para que ventana se arma el splash.
+#[derive(Clone)]
+pub struct Want {
+    pub cfg: Config,
+    pub pal: Palette,
+    pub font: String,
+    pub font_pt: f32,
+    pub shell: crate::pty::Shell,
+    pub start: PathBuf,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Want {
+    pub fn new(cfg: &Config, look: &Look, shell: &crate::pty::Shell, cwd: Option<&Path>, cols: u16, rows: u16) -> Option<Self> {
+        let start = cwd.filter(|d| d.is_dir()).map(Path::to_path_buf).or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))?;
+        Some(Want { cfg: cfg.clone(), pal: look.palette.clone(), font: look.fonts.first().cloned().unwrap_or_default(), font_pt: look.size_pt, shell: shell.clone(), start, cols, rows })
+    }
+}
+
+/// Los bytes del splash de `preset`. `peek`: para la vista previa (ver `Peek`).
+pub fn compose(w: &Want, preset: cs::Preset, peek: Option<&mut super::Peek>, art: &mut Art) -> Option<Vec<u8>> {
+    let cfg = &w.cfg;
+    if preset == cs::Preset::Athanor {
+        // El de athanor; con una imagen puesta a mano, esa en lugar del grabado, y con otro estilo
+        // (dithering, caracteres, efectos), el grabado con ese estilo.
+        let mut inp = super::prepare(&w.shell.program, &w.shell.name, &w.start, w.cols as usize, w.rows as usize, cfg.splash.preset == cs::Preset::Athanor, peek)?;
+        let m = &cfg.splash_media;
+        let own = m.source.get().is_some_and(|s| !s.trim().is_empty()) || m.generator.get().is_some_and(|g| *g != cs::Generator::None);
+        if own || restyled(cfg) {
+            let mut p = BASE;
+            p.width = 64;
+            p.height = super::IMG_ROWS as u16;
+            let mp = if own {
+                media_plan(cfg, &p, &w.pal)
+            } else {
+                let plate = if inp.pal.light { &inp.pal.plate[0] } else { &inp.pal.plate[1] };
+                let src = Src::Engraving(format!("{}{plate}", inp.image), Arc::new(super::recolor(&inp.six, &inp.pal)));
+                Some(styled(cfg, &p, &w.pal, src))
+            };
+            if let Some(l) = mp.and_then(|mp| art(&mp, 64, super::IMG_ROWS as u16)) {
+                inp.art = Some(live::osc(l.id).into_bytes());
+            }
+        }
+        return super::render(&inp, w.cols as usize, w.rows as usize, super::Now::current());
+    }
+    let plan = plan(cfg, preset, &w.pal);
+    let mut ctx = Ctx::read(&w.shell.program, &w.shell.name, &w.start);
+    ctx.font = w.font.clone();
+    ctx.font_pt = w.font_pt;
+    ctx.bar_width = plan.bar_width as usize;
+    ctx.bar_chars = plan.bar_chars;
+    render(&plan, &ctx, w.cols, w.rows, art)
+}
+
 /// Arma el splash en otro hilo mientras se crea la ventana (o la pestaña).
 pub fn start(cfg: &Config, look: &Look, shell: &crate::pty::Shell, cwd: Option<&Path>, cols: u16, rows: u16) -> super::Pending {
     if cfg.startup.splash == crate::config::sections::window::Splash::Off || !wants(cfg, shell) {
@@ -992,46 +1151,40 @@ pub fn start(cfg: &Config, look: &Look, shell: &crate::pty::Shell, cwd: Option<&
     if preset == cs::Preset::Off {
         return super::Pending(None);
     }
-    let program = shell.program.clone();
-    let name = shell.name.clone();
-    let start = cwd.filter(|d| d.is_dir()).map(Path::to_path_buf).or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
-    let Some(start) = start else { return super::Pending(None) };
-    let (cfg, pal) = (cfg.clone(), look.palette.clone());
-    let (font, font_pt) = (look.fonts.first().cloned().unwrap_or_default(), look.size_pt);
-    let h = std::thread::Builder::new()
-        .name("splash".into())
-        .spawn(move || {
-            if preset == cs::Preset::Athanor {
-                // El de athanor; con una imagen puesta a mano, esa en lugar del grabado.
-                let mut inp = super::prepare(&program, &name, &start, cols as usize, rows as usize, cfg.splash.preset == cs::Preset::Athanor)?;
-                let m = &cfg.splash_media;
-                if m.source.get().is_some_and(|s| !s.trim().is_empty()) || m.generator.get().is_some_and(|g| *g != cs::Generator::None) {
-                    let mut p = BASE;
-                    p.width = 64;
-                    p.height = super::IMG_ROWS as u16;
-                    if let Some(mp) = media_plan(&cfg, &p, &pal) {
-                        if let Some(l) = media_live(&mp, 64, super::IMG_ROWS as u16) {
-                            inp.art = Some(live::osc(l.id).into_bytes());
-                        }
-                    }
-                }
-                return super::render(&inp, cols as usize, rows as usize, super::Now::current());
-            }
-            let plan = plan(&cfg, preset, &pal);
-            let mut ctx = Ctx::read(&program, &name, &start);
-            ctx.font = font;
-            ctx.font_pt = font_pt;
-            ctx.bar_width = plan.bar_width as usize;
-            ctx.bar_chars = plan.bar_chars;
-            render(&plan, &ctx, cols, rows)
-        })
-        .ok();
-    super::Pending(h)
+    let Some(w) = Want::new(cfg, look, shell, cwd, cols, rows) else { return super::Pending(None) };
+    super::Pending(std::thread::Builder::new().name("splash".into()).spawn(move || compose(&w, preset, None, &mut media_live)).ok())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cada opcion `auto` del splash dice cuanto vale (menos las que no tienen un valor: el archivo y
+    /// la animacion).
+    #[test]
+    fn autos_have_a_value() {
+        let mut cfg = Config::default();
+        cfg.splash.preset = cs::Preset::Illusion;
+        for s in crate::config::sections::all().filter(|s| s.key.starts_with("splash.") && (s.get)(&cfg) == Value::Str("auto".into())) {
+            if matches!(s.key, "splash.preset" | "splash.media.source" | "splash.media.generator") {
+                continue;
+            }
+            let v = auto_value(&cfg, s.key).unwrap_or_else(|| panic!("{}", s.key));
+            (s.set)(&mut cfg.clone(), &v).unwrap();
+        }
+        assert_eq!(auto_value(&cfg, "splash.media.width"), Some(Value::Int(55)));
+    }
+
+    /// De fabrica no hay splash, aunque este athanor instalado; con algo puesto a mano, fetch.
+    #[test]
+    fn no_splash_by_default() {
+        let mut cfg = Config::default();
+        assert_eq!(chosen(&cfg), cs::Preset::Off);
+        cfg.splash_media.generator = Auto::Set(cs::Generator::Plasma);
+        assert_eq!(chosen(&cfg), cs::Preset::Fetch);
+        cfg.splash.preset = cs::Preset::Off;
+        assert_eq!(chosen(&cfg), cs::Preset::Off);
+    }
 
     fn pal() -> Palette {
         Palette { ansi: std::array::from_fn(|i| 0x101010 * i as u32), fg: 0xcccccc, bg: 0x1e1e1e, cursor: 0xffffff, selection: 0x264f78, dim: 0x808080, accent: 0x3b8eea, light: false }
@@ -1063,7 +1216,7 @@ mod tests {
         assert!(text.iter().any(|t| t.contains("│ ├󰻠 ")), "{text:#?}");
         assert!(text.iter().any(|t| t.contains("└ └")), "{text:#?}");
         assert!(text.iter().any(|t| t.contains("●")));
-        let out = render(&plan, &ctx(), 160, 50).unwrap();
+        let out = render(&plan, &ctx(), 160, 50, &mut media_live).unwrap();
         let s = String::from_utf8_lossy(&out);
         assert!(s.contains("\x1b]9271;live;"), "lleva la imagen viva");
     }
@@ -1076,7 +1229,7 @@ mod tests {
             cfg.splash_media.generator = Auto::Set(cs::Generator::Plasma);
             let plan = plan(&cfg, p, &pal());
             for (c, r) in [(40u16, 12u16), (80, 24), (220, 60)] {
-                let out = render(&plan, &ctx(), c, r);
+                let out = render(&plan, &ctx(), c, r, &mut media_live);
                 let out = out.unwrap_or_default();
                 // Nada fuera de la ventana: ninguna posicion pasa de la ultima fila.
                 let re = regex::Regex::new(r"\x1b\[(\d+);(\d+)H").unwrap();

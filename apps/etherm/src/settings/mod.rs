@@ -30,6 +30,7 @@ use crate::keys::{self, Action, Chord};
 use crate::ui::Face;
 use crate::App;
 use crate::shell::{self, prompt};
+use crate::splash::preview;
 use rows::{Btn, Row, RowKind, SegField, Target};
 use textfield::{Edit, TextField};
 
@@ -103,8 +104,10 @@ pub enum Hit {
     Close,
     /// "Compare": mantenido, se ve como antes de abrir settings.
     Compare,
-    /// This tab / Sample.
+    /// This tab / Sample (o Preview, en Splash).
     Mode(bool),
+    /// Debajo de la vista previa del splash.
+    Replay,
     Search,
     SearchClear,
     Rail(Section),
@@ -160,6 +163,32 @@ pub enum Recording {
     Send,
 }
 
+/// Que grilla se dibuja en vez de la de la pestaña: desde donde (px), de cuantas celdas y cuanto
+/// achicada.
+pub struct Shown {
+    pub origin: [u32; 2],
+    pub grid: [u32; 2],
+    pub zoom: f32,
+}
+
+/// La vista previa del splash: el ultimo que llego y el pedido en curso. Se pide uno por vez y al
+/// llegar se pide otro si la config ya es otra, asi un deslizador se ve mientras se mueve.
+#[derive(Default)]
+pub struct SplashView {
+    /// Se esta viendo (lo pone `App::sample_view` en cada cuadro).
+    pub on: bool,
+    pub shot: preview::Shot,
+    /// Donde quedo en la ventana (px), para el marco.
+    pub frame: [f32; 4],
+    state: std::sync::Arc<std::sync::Mutex<preview::State>>,
+    rx: Option<std::sync::mpsc::Receiver<preview::Shot>>,
+    sent: Option<(Config, config::Style, Option<String>, String, usize, usize)>,
+    replay: bool,
+    emu: Option<(crate::emu::Emu, crate::view::ViewState)>,
+    /// Con que prompt se armo `emu`.
+    prompt: Option<prompt::Rendered>,
+}
+
 pub struct Drawer {
     /// Mostrando lo de antes ("hold to compare").
     pub comparing: bool,
@@ -213,6 +242,10 @@ pub struct Drawer {
     pub prompt_key: u64,
     /// Los colores que pone el perfil con athanor (para la muestra de PSReadLine), leidos una vez.
     pub prof: Option<Option<shell::sample::ProfileColors>>,
+    /// La vista previa del splash (seccion Splash).
+    pub splash: Option<SplashView>,
+    /// En Splash, ver la pestaña en vez de la vista previa.
+    splash_tab: bool,
     /// La muestra armada es la de la shell (paginas Prompt y PSReadLine) o la general.
     pub sample_shell: bool,
 }
@@ -255,7 +288,44 @@ impl Drawer {
             prompt_key: 0,
             prof: None,
             sample_shell: false,
+            splash: None,
+            splash_tab: false,
         }
+    }
+
+    /// Se esta en las opciones del splash (la seccion, o una fila suya al buscar).
+    pub fn on_splash(&self) -> bool {
+        if self.search.text.trim().is_empty() {
+            return self.section == Section::Splash;
+        }
+        self.zone == Zone::Rows
+            && self.row().is_some_and(|r| match &r.kind {
+                RowKind::Edit { target, .. } | RowKind::Item { target, .. } | RowKind::Add(target) => target.setting().section == Section::Splash,
+                RowKind::Button(b) => matches!(b, Btn::Replay | Btn::PickMedia | Btn::PickMediaFolder),
+                _ => false,
+            })
+    }
+
+    /// Lo que dice el control del encabezado: false, la pestaña; true, la muestra o la vista previa.
+    pub fn mode(&self) -> bool {
+        if self.on_splash() { !self.splash_tab } else { self.sample }
+    }
+
+    pub fn set_mode(&mut self, on: bool) {
+        if self.on_splash() {
+            self.splash_tab = !on;
+        } else {
+            self.sample = on;
+            self.sample_emu = None;
+        }
+    }
+
+    /// La grilla que reemplaza a la pestaña (despues de `App::sample_view`).
+    pub fn grid_shown(&mut self) -> Option<(&mut crate::emu::Emu, &mut crate::view::ViewState)> {
+        if let Some(v) = self.splash.as_mut().filter(|v| v.on) {
+            return v.emu.as_mut().map(|(e, v)| (e, v));
+        }
+        self.sample_emu.as_mut().map(|(e, v, _, _)| (e, v))
     }
 
     pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
@@ -282,8 +352,9 @@ impl Drawer {
 
 /// El valor que muestra un control con `auto` (el que eligio el preset), para las opciones que
 /// lleva el estilo.
-pub fn effective(key: &str, style: &config::Style) -> Option<Value> {
+pub fn effective(key: &str, style: &config::Style, cfg: &Config) -> Option<Value> {
     Some(match key {
+        k if k.starts_with("splash.") => return crate::splash::fetch::auto_value(cfg, k),
         "font.size" => Value::Float(style.size_pt as f64),
         "font.family" => Value::Str(style.fonts.first()?.clone()),
         "font.fallback" => Value::List(style.fonts.iter().skip(1).map(|f| Value::Str(f.clone())).collect()),
@@ -1149,7 +1220,7 @@ impl App {
         let cur = match self.row_value(target) {
             Some(Value::Int(n)) => n as f64,
             Some(Value::Float(f)) => f,
-            _ => effective(&target.window_key(), &self.base).and_then(|v| match v {
+            _ => effective(&target.window_key(), &self.base, &self.cfg).and_then(|v| match v {
                 Value::Int(n) => Some(n as f64),
                 Value::Float(f) => Some(f),
                 _ => None,
@@ -1225,6 +1296,9 @@ impl App {
             Btn::ImportScheme => self.import_dialog(),
             Btn::ImportWt => self.import_wt(),
             Btn::PickPrompt => self.pick_prompt(),
+            Btn::Replay => self.splash_replay(),
+            Btn::PickMedia => self.pick_media(false),
+            Btn::PickMediaFolder => self.pick_media(true),
             Btn::JsonEdit => self.json_edit(),
             Btn::JsonCopy => self.json_copy(),
             Btn::JsonPaste => self.json_paste(),
@@ -1352,7 +1426,7 @@ impl App {
         let (text, before) = match &r.kind {
             RowKind::Edit { target, .. } => {
                 let v = self.row_value(target);
-                let shown = v.clone().or_else(|| effective(&target.window_key(), &self.base));
+                let shown = v.clone().or_else(|| effective(&target.window_key(), &self.base, &self.cfg));
                 (shown.map(|v| if v == Value::Str("auto".into()) { String::new() } else { edit_text(&v) }).unwrap_or_default(), v)
             }
             RowKind::Send(c) => {
@@ -1647,8 +1721,10 @@ impl App {
         let cur = self.row_value(&target);
         let sel = items.iter().position(|it| it.value == cur || (it.value.is_none() && cur.is_none())).unwrap_or(0);
         let before = self.cfg.clone();
+        // Las del splash se ven en su vista previa.
+        let preview = matches!(kind, Kind::Scheme | Kind::Font) || matches!(kind, Kind::Choice(_)) && target.setting().section == Section::Splash;
         let d = self.drawer.as_mut().unwrap();
-        d.popup = Some(Popup::List { row, sel, scroll: sel.saturating_sub(4), items, filter: TextField::default(), preview: matches!(kind, Kind::Scheme | Kind::Font), before });
+        d.popup = Some(Popup::List { row, sel, scroll: sel.saturating_sub(4), items, filter: TextField::default(), preview, before });
         self.render();
     }
 
@@ -1928,7 +2004,7 @@ impl App {
     /// Esta adentro del cajon (o de lo que abrio).
     pub(crate) fn drawer_contains(&self, x: i32, y: i32) -> bool {
         let Some(d) = self.drawer.as_ref() else { return false };
-        (x as f32 >= d.x0 && y as f32 >= self.geom().bar_height() as f32) || (d.popup.is_some() && d.hit(x, y).is_some())
+        (x as f32 >= d.x0 && y as f32 >= self.geom().bar_height() as f32) || d.hit(x, y).is_some_and(|h| d.popup.is_some() || h == Hit::Replay)
     }
 
     pub(crate) fn drawer_button(&mut self, down: bool, x: i32, y: i32) -> bool {
@@ -2030,6 +2106,13 @@ impl App {
         let hit = if inside { d.hit(x, y) } else { None };
         if hit != d.hover {
             d.hover = hit;
+            // En las listas del splash alcanza con pasar por encima para verla.
+            if let (Some(Hit::Pop(k)), true) = (hit, d.on_splash()) {
+                if let Some(Popup::List { sel, preview: true, .. }) = d.popup.as_mut() {
+                    *sel = k;
+                    self.preview_list();
+                }
+            }
             self.render();
         }
         inside
@@ -2077,9 +2160,9 @@ impl App {
         match h {
             Hit::Close => self.settings_close(),
             Hit::Mode(s) => {
-                d.sample = s;
-                d.sample_emu = None;
+                d.set_mode(s);
             }
+            Hit::Replay => self.splash_replay(),
             Hit::Search => d.zone = Zone::Search,
             Hit::SearchClear => {
                 d.search.clear();
@@ -2280,6 +2363,54 @@ impl App {
         self.render();
     }
 
+    /// "Choose an image or video" / "Choose a folder", para el splash.
+    fn pick_media(&mut self, folder: bool) {
+        if crate::test_mode() {
+            self.drawer_message(Some("Splash image: file dialogs are off in test mode.".into()));
+            return;
+        }
+        let path = if folder { crate::os_open_folder(self.hwnd) } else { crate::os_open_file(self.hwnd, crate::FILTER_MEDIA) };
+        if let Some(path) = path {
+            self.use_media(&path);
+        }
+    }
+
+    /// El archivo (o la carpeta) pasa a ser la imagen del splash y se ve en la vista previa. Lo que
+    /// la taparia (una animacion, el splash apagado, una disposicion sin imagen) deja de estar.
+    fn use_media(&mut self, path: &std::path::Path) {
+        use crate::config::sections::{splash as cs, window};
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+        if path.is_dir() && crate::splash::media::folder(path).is_empty() {
+            self.drawer_message(Some(format!("{name}: no images or videos in this folder.")));
+            self.render();
+            return;
+        }
+        let p = path.to_string_lossy().into_owned();
+        self.commit("", move |c| {
+            c.splash_media.source = Auto::Set(p);
+            c.splash_media.generator = Auto::Preset;
+            if c.splash.preset == cs::Preset::Off {
+                c.splash.preset = cs::Preset::Auto;
+            }
+            if c.splash.layout == Auto::Set(cs::Layout::Info) {
+                c.splash.layout = Auto::Preset;
+            }
+            if c.splash.preset == cs::Preset::Minimal && c.splash.layout == Auto::Preset {
+                c.splash.layout = Auto::Set(cs::Layout::Left);
+            }
+            c.startup.splash = window::Splash::Auto;
+            Ok(())
+        });
+        if self.drawer.as_ref().is_some_and(|d| !d.on_splash()) {
+            self.set_section(Section::Splash);
+        }
+        if let Some(d) = self.drawer.as_mut() {
+            d.splash_tab = false;
+        }
+        self.drawer_message(Some(format!("The splash image is now {name}.")));
+        self.render();
+    }
+
     /// Importa archivos de esquemas (el dialogo o soltarlos en la ventana): los guarda en
     /// `schemes/` y elige el primero.
     pub(crate) fn import_files(&mut self, paths: &[std::path::PathBuf]) {
@@ -2290,6 +2421,11 @@ impl App {
                 self.use_prompt_file(p);
                 return;
             }
+        }
+        // Una imagen, un video o una carpeta: la imagen del splash.
+        if let Some(p) = paths.iter().find(|p| p.is_dir() || crate::splash::media::supported(p)) {
+            self.use_media(p);
+            return;
         }
         let Some(dir) = config::config_dir() else { return };
         let mut ids = Vec::new();
@@ -2370,14 +2506,27 @@ impl App {
     /// PSReadLine es la de la shell (`shell::sample::lines`: prompts y las vistas de PSReadLine);
     /// en las demas, la general. El prompt es el que dibuja oh-my-posh con la config de ahora
     /// (`prompt_preview`, 150 ms despues del ultimo cambio); mientras no llega, uno parecido.
-    pub(crate) fn sample_view(&mut self) -> bool {
+    ///
+    /// En Splash es la vista previa del splash. None: se ve la pestaña.
+    pub(crate) fn sample_view(&mut self) -> Option<Shown> {
+        let splash = self.drawer.as_ref().is_some_and(|d| d.on_splash());
+        if splash {
+            let shown = if self.drawer.as_ref().is_some_and(|d| d.mode()) { self.splash_view() } else { None };
+            if let Some(v) = self.drawer.as_mut().and_then(|d| d.splash.as_mut()) {
+                v.on = shown.is_some();
+            }
+            return shown;
+        }
+        if let Some(d) = self.drawer.as_mut() {
+            d.splash = None;
+        }
         let (cols, rows) = (self.cols, self.rows);
         let shell = self.tab().shell.name.clone();
         let cwd = self.tab().cwd();
         let cfg = self.cfg.clone();
         let pal = self.style.palette.clone();
         let (grid_x, cell_w) = (self.grid[0] as f32, self.metrics().cell_w as f32);
-        let Some(d) = self.drawer.as_mut().filter(|d| d.sample) else { return false };
+        let Some(d) = self.drawer.as_mut().filter(|d| d.sample) else { return None };
         let shell_page = matches!(d.section, Section::Prompt | Section::PsReadLine) && d.search.text.trim().is_empty();
         if d.sample_emu.as_ref().is_none_or(|s| s.2 != cols || s.3 != rows) || d.sample_shell != shell_page {
             d.sample_shell = shell_page;
@@ -2403,7 +2552,101 @@ impl App {
             let v = crate::view::ViewState { focused: false, cursor_on: true, link: None, search: None, highlighter: Some(crate::highlight::for_shell(&shell, &cfg)), hud: None, message: None, notice: None, hints: None };
             d.sample_emu = Some((emu, v, cols, rows));
         }
-        true
+        Some(Shown { origin: [self.grid[0], self.grid[1]], grid: [cols as u32, rows as u32], zoom: 1.0 })
+    }
+
+    /// La vista previa del splash: una ventana nueva entera (del tamaño de esta), achicada a lo que
+    /// queda a la izquierda del cajon. Pide el splash si cambio algo desde el ultimo.
+    fn splash_view(&mut self) -> Option<Shown> {
+        let (cols, rows, grid) = (self.cols, self.rows, self.grid);
+        let (g, m) = (self.geom(), self.metrics());
+        let (shell, cwd) = (self.tab().shell.clone(), self.tab().cwd());
+        let cfg = self.tab_cfg(&shell.profile).into_owned();
+        let (style, hwnd) = (self.style.clone(), self.hwnd.0 as isize);
+        let pal = style.palette.clone();
+        let d = self.drawer.as_mut()?;
+        let v = d.splash.get_or_insert_with(SplashView::default);
+
+        let key = (cfg, style, cwd, shell.profile.clone(), cols, rows);
+        if v.rx.is_none() && (v.replay || v.sent.as_ref() != Some(&key)) {
+            let dir = key.2.as_ref().map(std::path::PathBuf::from);
+            if let Some(want) = crate::splash::fetch::Want::new(&key.0, &key.1, &shell, dir.as_deref(), cols as u16, rows as u16) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (state, replay) = (v.state.clone(), std::mem::take(&mut v.replay));
+                let h = std::thread::Builder::new().name("splash-preview".into()).spawn(move || {
+                    let shot = state.lock().unwrap_or_else(|e| e.into_inner()).shoot(&want, replay);
+                    let _ = tx.send(shot);
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(windows::Win32::Foundation::HWND(hwnd as *mut _)), crate::WM_SETTINGS_WAKE, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+                    }
+                });
+                v.rx = h.is_ok().then_some(rx);
+            }
+            let changed = v.sent.as_ref() != Some(&key);
+            v.sent = Some(key.clone());
+            // El prompt de abajo, como en "Sample" (leer y armar su config no es para cada cuadro).
+            let was = d.prompt_key;
+            if changed {
+                prompt_job(d, &key.0, &pal, key.2.clone(), cols);
+            }
+            if d.prompt_key != was && d.prompt_job.is_some() {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), crate::TIMER_PREVIEW, PREVIEW_DELAY.as_millis() as u32, None);
+                }
+            }
+        }
+        let v = d.splash.as_mut()?;
+
+        // Donde entra: entre el borde de la grilla y el cajon, con lugar abajo para lo que se avisa.
+        let (pc, pr) = if v.shot.cols > 0 { (v.shot.cols as usize, v.shot.rows as usize) } else { (cols, rows) };
+        let pad = (12.0 * g.s).round();
+        let (x, y) = (grid[0] as f32 + pad, grid[1] as f32 + pad);
+        let room_w = g.w as f32 - draw::WIDTH * g.s - pad - x;
+        let room_h = grid[3] as f32 - draw::splash_caption(v.shot.note.is_some()) * g.s - y;
+        if room_w < 160.0 * g.s || room_h < 80.0 * g.s {
+            return None;
+        }
+        let (w, h) = ((pc as u32 * m.cell_w) as f32, (pr as u32 * m.cell_h) as f32);
+        let zoom = (w / room_w).max(h / room_h).max(1.0);
+        v.frame = [x, y, x + (w / zoom).round(), y + (h / zoom).round()];
+
+        let now = d.prompt.clone();
+        let v = d.splash.as_mut()?;
+        if v.emu.is_none() || v.prompt != now {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let shared = std::sync::Arc::new(crate::emu::Shared::new(pal));
+            let mut emu = crate::emu::Emu::new(pc, pr, crate::emu::Listener { tx, shared });
+            // Hasta que llega el primero, la ventana vacia.
+            if v.shot.cols > 0 {
+                emu.feed(&v.shot.bytes);
+                emu.feed(&sample::prompt_only(now.as_ref().map(|p| p.primary.as_slice()), key.2.as_deref()));
+            }
+            v.prompt = now;
+            v.emu = Some((emu, crate::view::ViewState { focused: false, cursor_on: true, link: None, search: None, highlighter: None, hud: None, message: None, notice: None, hints: None }));
+        }
+        Some(Shown { origin: [x as u32, y as u32], grid: [pc as u32, pr as u32], zoom })
+    }
+
+    /// Llego un splash para la vista previa.
+    pub(crate) fn splash_arrived(&mut self) {
+        let Some(v) = self.drawer.as_mut().and_then(|d| d.splash.as_mut()) else { return };
+        match v.rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(shot)) => {
+                v.rx = None;
+                v.shot = shot;
+                v.emu = None;
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => v.rx = None,
+            _ => {}
+        }
+    }
+
+    /// "Replay": la vista previa desde el principio.
+    fn splash_replay(&mut self) {
+        if let Some(d) = self.drawer.as_mut() {
+            d.splash_tab = false;
+            d.splash.get_or_insert_with(SplashView::default).replay = true;
+        }
     }
 }
 

@@ -556,6 +556,8 @@ impl Raw for Gen {
         Some((self.frame(), 1000 / self.fps))
     }
     fn rewind(&mut self) -> bool {
+        self.t = 0;
+        self.reset();
         true
     }
 }

@@ -29,7 +29,7 @@ fn prompt_lines(cmd: &str, prompt: Option<&[u8]>) -> String {
         return s;
     }
     let (amber, dim, text) = (rgb(0xFB, 0xB8, 0x29), rgb(0x91, 0x81, 0x75), rgb(0xFC, 0xE8, 0xC3));
-    let _ = write!(s, "{amber}@ {text}martin{dim} in {amber}~\\Desktop\\etherm{dim} on {E}[38;2;81;159;80m\u{e0a0} main{dim} \u{f00c} 0.4s{E}[0m\r\n");
+    let _ = write!(s, "{amber}@ {text}you{dim} in {amber}~\\Desktop\\etherm{dim} on {E}[38;2;81;159;80m\u{e0a0} main{dim} \u{f00c} 0.4s{E}[0m\r\n");
     let _ = write!(s, "{amber}\u{276f}{E}[0m {cmd}");
     s
 }
@@ -52,6 +52,15 @@ fn psreadline_line() -> String {
         c(90, "-gt "),
         c(97, "1MB }")
     ) + &format!("{E}[38;5;242m  # big logs{E}[0m")
+}
+
+/// Solo el prompt, para abajo de la vista previa del splash: el de oh-my-posh o, sin el, el de
+/// PowerShell.
+pub fn prompt_only(prompt: Option<&[u8]>, cwd: Option<&str>) -> Vec<u8> {
+    match prompt.filter(|p| !p.is_empty()) {
+        Some(p) => prompt_lines("", Some(p)).into_bytes(),
+        None => format!("PS {}> ", cwd.unwrap_or("C:\\")).into_bytes(),
+    }
 }
 
 /// Los bytes de la muestra para una grilla de `cols` columnas, con el prompt de oh-my-posh si ya esta.
@@ -84,7 +93,7 @@ pub fn bytes(cols: usize, prompt: Option<&[u8]>) -> Vec<u8> {
     s += "2026-12-11 10:42:07 ERROR  connection refused (os error 10061)\r\n";
     s += "2026-12-11 10:42:08 WARN   retrying in 5s\r\n";
     s += "2026-12-11 10:42:13 INFO   connected, all good\r\n";
-    s += "eth0: inet 10.0.0.12/24  ether 3c:22:fb:9a:01:7e  https://github.com/MartinSchubert04  C:\\Users\\martin\\.config\\etherm\\etherm.toml\r\n";
+    s += "eth0: inet 10.0.0.12/24  ether 3c:22:fb:9a:01:7e  https://example.com/docs  C:\\Users\\you\\.config\\etherm\\etherm.toml\r\n";
     s += &format!("{E}[1;32m\u{25cf}{E}[0m nginx.service - A high performance web server\r\n");
     s += &format!("     Active: {E}[1;32mactive (running){E}[0m since Thu 2026-12-11 09:12:44 UTC; 1h 29min ago\r\n");
     s += "\r\n";

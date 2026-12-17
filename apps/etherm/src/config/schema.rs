@@ -325,7 +325,8 @@ impl<T: Field> Field for Auto<T> {
 /// }
 /// ```
 macro_rules! choice {
-    ($(#[$m:meta])* pub enum $E:ident { $($V:ident = $s:literal $label:literal),+ $(,)? }) => {
+    // `| "otro"`: un valor viejo que se sigue leyendo (no se ofrece ni se escribe).
+    ($(#[$m:meta])* pub enum $E:ident { $($V:ident = $s:literal $(| $old:literal)* $label:literal),+ $(,)? }) => {
         $(#[$m])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum $E { $($V),+ }
@@ -347,7 +348,7 @@ macro_rules! choice {
             }
             fn from_value(v: &$crate::config::schema::Value) -> Result<Self, String> {
                 match v.as_str() {
-                    $(Some($s) => Ok($E::$V),)+
+                    $(Some($s $(| $old)*) => Ok($E::$V),)+
                     _ => Err(format!("expected one of {}", [$(concat!("\"", $s, "\"")),+].join(", "))),
                 }
             }

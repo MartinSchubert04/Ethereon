@@ -382,9 +382,9 @@ impl App {
             e.stale = false;
         }
         let pal = self.style.palette.clone();
-        // "Sample" de settings: la grilla muestra la muestra en vez de la pestaña.
-        let (history, offset) = if self.sample_view() {
-            let (emu, v, _, _) = self.drawer.as_mut().and_then(|d| d.sample_emu.as_mut()).unwrap();
+        // "Sample" o la vista previa del splash de settings en vez de la pestaña.
+        let shown = self.sample_view();
+        let (history, offset) = if let (Some(_), Some((emu, v))) = (&shown, self.drawer.as_mut().and_then(|d| d.grid_shown())) {
             view::build(emu, &mut self.renderer, v, &pal, &mut self.cells);
             if self.renderer.atlas_full {
                 self.renderer.clear_glyphs();
@@ -416,8 +416,9 @@ impl App {
         };
         let consts = Consts {
             cell: [m.cell_w, m.cell_h],
-            origin: [self.grid[0], self.grid[1]],
-            grid: [self.cols as u32, self.rows as u32],
+            origin: shown.as_ref().map(|s| s.origin).unwrap_or([self.grid[0], self.grid[1]]),
+            grid: shown.as_ref().map(|s| s.grid).unwrap_or([self.cols as u32, self.rows as u32]),
+            zoom: shown.as_ref().map(|s| s.zoom).unwrap_or(1.0),
             atlas_cols: self.renderer.atlas_cols(),
             bg: pal.bg,
             img_cell: [emu::IMAGE_CELL.0, emu::IMAGE_CELL.1],
@@ -866,7 +867,7 @@ impl App {
         // `[splash] tabs = "all"`: tambien en las pestañas nuevas.
         let tab_cfg = self.tab_cfg(&shell.profile).into_owned();
         let pre: Option<pty::Pre> = (tab_cfg.splash.tabs == config::sections::splash::Tabs::All).then(|| {
-            let sp = splash::start(&tab_cfg, &look, &shell, cwd.as_deref().or(splash::start_dir(&shell, None).as_deref()), self.cols as u16, self.rows as u16);
+            let sp = splash::start(&tab_cfg, &look, &shell, cwd.as_deref().or(start_dir(&tab_cfg, &shell, None).as_deref()), self.cols as u16, self.rows as u16);
             Box::new(move || sp.wait()) as pty::Pre
         });
         let pal = look.palette;
@@ -1709,7 +1710,7 @@ impl App {
         // PSReadLine vuelve a dibujar el prompt con esta tecla (Ctrl+Alt+Shift+F12, ver el
         // bloque etherm-perf del perfil); sin ese bloque la tecla no hace nada.
         t.pty.write(b"\x1b[24;8~");
-        let (emu, id, shell, cwd) = (t.emu.clone(), t.id, t.shell.clone(), splash::start_dir(&t.shell, None));
+        let (emu, id, shell, cwd) = (t.emu.clone(), t.id, t.shell.clone(), start_dir(&self.cfg, &t.shell, None));
         let (cols, rows) = (self.style.cols, self.style.rows);
         let hwnd = self.hwnd.0 as isize;
         let cfg = self.tab_cfg(&shell.profile).into_owned();
@@ -1876,12 +1877,17 @@ impl App {
             }
             5 => {
                 if let Some(d) = self.drawer.as_mut() {
-                    d.sample = !d.sample;
-                    d.sample_emu = None;
+                    d.set_mode(!d.mode());
                 }
                 self.render();
             }
             6 => self.compare(arg != 0),
+            // Como soltar ese archivo en la ventana.
+            7 => {
+                if let Some(p) = std::env::var_os("ETHERM_TEST_DROP") {
+                    self.import_files(&[PathBuf::from(p)]);
+                }
+            }
             _ => {}
         }
     }
@@ -2006,6 +2012,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             a.palette_fonts();
             a.settings_fonts();
             a.prompt_arrived();
+            a.splash_arrived();
             a.render();
         }),
         WM_TEST if test_mode() => with_app_for(hwnd, |a| a.on_test(wp.0, lp.0)),
@@ -2691,13 +2698,13 @@ fn startup_shell(args: &[String], cfg: &Config) -> Result<pty::Shell, String> {
 }
 
 /// Donde arranca la primera pestaña (`[startup] start_dir`): `--cwd` o la carpeta del perfil si
-/// hay; si no, desktop-if-home (PowerShell en el escritorio en vez de la carpeta del usuario, lo de
-/// siempre), home, inherit (la carpeta desde la que se abrio Etherm) o una carpeta.
+/// hay; si no, home, desktop-if-home (PowerShell en el escritorio en vez de la carpeta del usuario),
+/// inherit (la carpeta desde la que se abrio Etherm) o una carpeta.
 fn start_dir(cfg: &Config, shell: &pty::Shell, cwd: Option<PathBuf>) -> Option<PathBuf> {
     let cwd = cwd.or_else(|| shell.cwd.clone());
     match cfg.startup.start_dir.as_str() {
-        "desktop-if-home" | "" => splash::start_dir(shell, cwd),
-        "home" => cwd.or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from)),
+        "desktop-if-home" => splash::start_dir(shell, cwd),
+        "home" | "" => cwd.or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from)),
         "inherit" => cwd.or_else(|| std::env::current_dir().ok()),
         p => cwd.or_else(|| Some(pty::expand(p))),
     }
@@ -2721,6 +2728,24 @@ unsafe fn dropped(h: windows::Win32::UI::Shell::HDROP) -> Vec<PathBuf> {
 /// Los filtros del dialogo de abrir archivo: un esquema para importar, una config de oh-my-posh.
 const FILTER_SCHEMES: &str = "Color schemes\0*.json;*.itermcolors;*.yaml;*.yml;*.toml;*.conf;*\0All files\0*.*\0\0";
 const FILTER_OMP: &str = "oh-my-posh config (*.omp.json, *.json)\0*.omp.json;*.json\0All files\0*.*\0\0";
+
+const FILTER_MEDIA: &str = "Images and videos\0*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.tif;*.tiff;*.ico;*.heic;*.avif;*.jxr;*.six;*.sixel;*.mp4;*.m4v;*.mov;*.mkv;*.webm;*.avi;*.wmv;*.mpg;*.mpeg\0All files\0*.*\0\0";
+
+/// El dialogo de Windows para elegir una carpeta.
+fn os_open_folder(hwnd: HWND) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        d.Show(Some(hwnd)).ok()?;
+        let name = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(name.0 as *const _));
+        path
+    }
+}
 
 /// El dialogo de abrir archivo de Windows (`filter`: uno de los `FILTER_*`).
 fn os_open_file(hwnd: HWND, filter: &str) -> Option<PathBuf> {

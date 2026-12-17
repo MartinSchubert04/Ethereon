@@ -10,7 +10,7 @@ use crate::config::schemes::ColorRef;
 
 choice! {
     pub enum Preset {
-        Auto = "auto" "Auto (athanor's theme)",
+        Auto = "auto" "Auto",
         Athanor = "athanor" "athanor",
         Illusion = "illusi0n" "illusi0n (black hole + fetch)",
         Fetch = "fetch" "System info with an image",
@@ -221,7 +221,7 @@ settings! {
     /// [splash]
     pub struct Splash in splash, section Splash {
         preset: Preset = Preset::Auto, Kind::Choice(Preset::CHOICES), apply NEW_TABS,
-            "Preset", "Starting point; everything set below wins over it. Auto: athanor or illusi0n, following athanor's theme (none without it).", since "0.9.0";
+            "Preset", "Starting point; everything set below wins over it. Auto: no splash, unless the look is the athanor preset (then athanor's or illusi0n's, following its theme) or you set something below.", since "0.9.0";
         layout: Auto<Layout> = Auto::Preset, Kind::Choice(Layout::CHOICES), apply NEW_TABS,
             "Layout", "Where the image goes next to the info.", since "0.9.0";
         valign: Auto<VAlign> = Auto::Preset, Kind::Choice(VAlign::CHOICES), apply NEW_TABS,

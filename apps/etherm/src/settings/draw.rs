@@ -296,7 +296,7 @@ fn shown(kind: Kind, target: &Target, cfg: &Config, base: &Style) -> (String, bo
         );
     }
     let inherited = matches!(target, Target::Path(..));
-    let eff = super::effective(&target.window_key(), base);
+    let eff = super::effective(&target.window_key(), base, cfg);
     let text = match (inherited, eff) {
         (true, _) => "Same as the window".to_string(),
         (false, Some(e)) => format!("Auto · {}", super::show_value(kind, &e)),
@@ -371,6 +371,44 @@ pub struct Ctx<'a> {
     pub pal: &'a Palette,
 }
 
+/// El marco de la vista previa del splash (a la izquierda del cajon) y lo que va abajo: Replay, el
+/// tamaño de la ventana que muestra y por que no se ve o no saldria, si pasa.
+fn splash_frame(d: &Drawer, r: &mut Renderer, p: &mut Pen, hits: &mut Vec<(Hit, [f32; 4])>, th: &Theme) {
+    let Some(v) = d.splash.as_ref().filter(|v| v.on) else { return };
+    let s = p.s;
+    let f = v.frame.map(|x| x / s);
+    let hair = p.hair() / s;
+    p.framed(f[0] - hair, f[1] - hair, f[2] - f[0] + 2.0 * hair, f[3] - f[1] + 2.0 * hair, 0, OPAQUE | th.c.line_strong, 0.0);
+    let cy = f[3] + 8.0 + 12.0;
+    let mut x = f[0];
+    if !v.shot.bytes.is_empty() {
+        let w = measure(r, "Replay", FS_SM, &Face::Regular, s) + 34.0;
+        let on = d.hover == Some(Hit::Replay);
+        let rr = p.framed(x, cy - 12.0, w, 24.0, if on { th.c.hover } else { 0 }, OPAQUE | th.c.line_strong, RADIUS_SM);
+        hits.push((Hit::Replay, rr));
+        p.icon(r, Icon::Reset, 12.0, x + 14.0, cy, OPAQUE | if on { th.c.text } else { th.c.text2 });
+        p.text(r, "Replay", FS_SM, &Face::Regular, x + 25.0, cy, OPAQUE | if on { th.c.text } else { th.c.text2 });
+        x += w + 12.0;
+    }
+    if v.shot.cols > 0 {
+        p.text_max(r, &format!("New window, {}×{}", v.shot.cols, v.shot.rows), FS_SM, &Face::Regular, x, cy, f[2] - x, OPAQUE | th.c.text3);
+    }
+    if let Some(n) = &v.shot.note {
+        let cw = char_w(r, FS_SM, s);
+        let mut y = cy + 12.0 + 8.0 + LINE / 2.0;
+        for l in wrap(n, ((f[2] - f[0]) / cw).floor().max(8.0) as usize).iter().take(SPLASH_NOTE) {
+            p.text(r, l, FS_SM, &Face::Regular, f[0], y, OPAQUE | th.c.text2);
+            y += LINE;
+        }
+    }
+}
+
+/// Lo que se reserva abajo del marco de la vista previa (px CSS), segun si hay algo que avisar.
+pub fn splash_caption(note: bool) -> f32 {
+    8.0 + 24.0 + if note { 8.0 + SPLASH_NOTE as f32 * LINE } else { 0.0 } + 8.0
+}
+const SPLASH_NOTE: usize = 4;
+
 /// Arma el cajon en `q`. `g`: la ventana; `t`: cuanto aparecio (0..1).
 pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &Ctx, t: f32) {
     let s = g.s;
@@ -391,7 +429,9 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
     let hair = p.hair() / s;
     p.rect(x0, top, hair, win_h - top, OPAQUE | th.c.line, 0.0);
 
-    // Encabezado: titulo, This tab / Sample y cerrar.
+    splash_frame(d, r, &mut p, &mut hits, &th);
+
+    // Encabezado: titulo, This tab / Sample (o Preview) y cerrar.
     let hy = top + HEAD / 2.0;
     p.icon(r, Icon::Settings, 15.0, x0 + PAD + 7.5, hy, OPAQUE | th.c.text2);
     p.text(r, "Settings", FS_TITLE, &Face::Bold, x0 + PAD + 22.0, hy, OPAQUE | th.c.text);
@@ -401,7 +441,7 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
     hits.push((Hit::Close, rr));
     p.icon(r, Icon::X, 14.0, close_x + 13.0, hy, OPAQUE | if on { th.c.text } else { th.c.text2 });
     {
-        let labels = ["This tab", "Sample"];
+        let labels = ["This tab", if d.on_splash() { "Preview" } else { "Sample" }];
         let ws: Vec<f32> = labels.iter().map(|l| measure(r, l, FS_SM, &Face::Regular, s) + 16.0).collect();
         let total: f32 = ws.iter().sum::<f32>() + 4.0;
         let mut x = close_x - 8.0 - total;
@@ -417,7 +457,7 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
         p.framed(x, hy - 12.0, total, 24.0, OPAQUE | th.c.bar, OPAQUE | th.c.line, RADIUS_SM);
         x += 2.0;
         for (k, l) in labels.iter().enumerate() {
-            let sel = d.sample == (k == 1);
+            let sel = d.mode() == (k == 1);
             let hov = d.hover == Some(Hit::Mode(k == 1));
             let rr = p.rect(x, hy - 10.0, ws[k], 20.0, if sel { OPAQUE | th.c.panel2 } else if hov { th.c.hover } else { 0 }, 3.0);
             hits.push((Hit::Mode(k == 1), rr));
@@ -668,7 +708,7 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
                         let tw = 100.0;
                         let x = ctl_r - vw - 10.0 - tw;
                         cl = x;
-                        let cur = target.get(cx.cfg).and_then(|v| num(&v)).or_else(|| super::effective(&target.window_key(), cx.base).and_then(|v| num(&v))).unwrap_or(lo);
+                        let cur = target.get(cx.cfg).and_then(|v| num(&v)).or_else(|| super::effective(&target.window_key(), cx.base, cx.cfg).and_then(|v| num(&v))).unwrap_or(lo);
                         let f = ((cur - lo) / (hi - lo).max(1e-9)).clamp(0.0, 1.0) as f32;
                         let rr = p.rect(x, cy - 9.0, tw, 18.0, 0, 0.0);
                         p.rect(x, cy - 2.0, tw, 4.0, OPAQUE | th.c.line_strong, 2.0);
@@ -773,7 +813,9 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
             }
             RowKind::Button(b) => {
                 let icon = match b {
-                    Btn::ImportScheme | Btn::ImportWt | Btn::Profile | Btn::PickPrompt | Btn::JsonEdit | Btn::JsonCopy | Btn::JsonPaste => Icon::File,
+                    Btn::ImportScheme | Btn::ImportWt | Btn::Profile | Btn::PickPrompt | Btn::PickMedia | Btn::JsonEdit | Btn::JsonCopy | Btn::JsonPaste => Icon::File,
+                    Btn::Replay => Icon::Reset,
+                    Btn::PickMediaFolder => Icon::Folder,
                     Btn::AddProfile | Btn::AddSend | Btn::AddSegment(_) => Icon::Plus,
                 };
                 p.icon(r, icon, 13.0, lx + 6.0, cy, OPAQUE | th.c.text3);

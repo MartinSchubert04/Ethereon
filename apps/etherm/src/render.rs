@@ -90,7 +90,9 @@ pub struct Consts {
     /// el renderer con `Renderer::fx`.
     pub opacity: f32,
     pub dim: f32,
-    pub _pad2: [u32; 2],
+    /// Cuantos pixeles de la grilla entran en uno de la pantalla (hasta 1: sin achicar).
+    pub zoom: f32,
+    pub _pad2: u32,
 }
 
 /// Lo que view.rs decide para el cuadro ademas de las celdas (paquete B): color del cursor de

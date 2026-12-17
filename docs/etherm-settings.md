@@ -139,12 +139,13 @@ Rules:
 
 ### 3.1 Schema with defaults
 
-Every key is optional; the values shown are the defaults that reproduce `etherm-v0.3.0`. `auto`
+Every key is optional; the values shown are the defaults (up to 0.9 they reproduced
+`etherm-v0.3.0`; since 0.10 the default look is a plain modern shell). `auto`
 means "the preset decides" (§3.3).
 
 ```toml
 [appearance]
-preset = "auto"            # auto | ethereon | athanor-pxplus | dark-plus | none
+preset = "modern"          # modern | athanor ("auto" before 0.10) | ethereon | athanor-pxplus | dark-plus | none
 scheme = "auto"            # scheme id: built-in, "athanor:<palette>", or schemes/<id>.toml
 scheme_light = ""          # if set: used while Windows apps are in light mode (Ghostty light:/dark:)
 minimum_contrast = 1.0     # 1 = off; 4.5 = WCAG AA
@@ -154,7 +155,7 @@ faint_mix = 0.34           # SGR 2 text mixed toward the background (view.rs tod
 [font]
 family = "auto"            # preset: "JetBrains Mono" (embedded)
 fallback = "auto"          # preset: ["Symbols Nerd Font Mono", "Consolas"]
-size = "auto"              # points; preset: 10.5 (= 14 CSS px). Ctrl +/-/0 zoom on top of it
+size = "auto"              # points; preset: 11. Ctrl +/-/0 zoom on top of it
 weight = 400
 bold_weight = 700
 italic = "font"            # font | synthetic | none
@@ -173,8 +174,8 @@ text_color = "background"
 unfocused = "hollow"       # hollow | same | hidden
 
 [window]
-cols = "auto"              # preset: 185
-rows = "auto"              # preset: 44
+cols = "auto"              # preset: 120
+rows = "auto"              # preset: 30
 margin = 12                # CSS px around the terminal panel (.pane padding)
 padding = [10, 4, 4, 12]   # CSS px inside the panel: top right bottom left (.term padding)
 border = true              # the panel's 1 px border
@@ -268,8 +269,8 @@ toggle_height = 0.45       # fraction of the monitor, toggle mode
 autostart = false          # mirrors HKCU Run "Etherm"; the UI writes the registry, not just this key
 
 [startup]
-splash = "auto"            # auto (athanor splash for PowerShell, as today) | off
-start_dir = "desktop-if-home"   # desktop-if-home (today) | home | inherit | a path
+splash = "auto"            # auto (what [splash] says: nothing by default) | off
+start_dir = "home"         # home | desktop-if-home | inherit | a path
 gpu = "auto"               # auto (WARP first frames, then GPU) | gpu | warp
 
 [profiles]
@@ -321,22 +322,23 @@ components), base16/base24 YAML (line scan of `baseXX: "hex"`), Ghostty theme (`
 `background =`), Alacritty TOML `[colors.*]`. The UI offers "Import scheme…" (file dialog) and
 drag-and-drop of a file onto the window while settings are open.
 
-### 3.3 Presets: how `auto` keeps today's look
+### 3.3 Presets
 
-`preset = "auto"` reproduces `config::load()` exactly: athanor theme → `ethereon`; athanor with
+`preset = "modern"` (default since 0.10) is a plain shell that reads nothing from athanor and has no
+splash. `preset = "athanor"` (called `auto` before 0.10, and still read) is the user's own look: athanor theme → `ethereon`; athanor with
 `ETHERM_STYLE=athanor` → `athanor-pxplus`; illusi0n or no athanor files → `dark-plus`.
 
-| Key | ethereon | athanor-pxplus | dark-plus |
-|---|---|---|---|
-| scheme | `ethereon-neovim` | `athanor:<palette>` | `dark-plus` |
-| font.family / fallback | JetBrains Mono / Symbols Nerd Font Mono, Consolas | PxPlus IBM VGA 8x16 / Hack Nerd Font Mono | Hack Nerd Font Mono / Cascadia Mono, Consolas |
-| font.size | 10.5 | 12 | 12 |
-| font.render / antialias | xterm / grayscale | native / aliased | native / grayscale |
-| window.cols × rows | 185 × 44 | 164 × 46 | 130 × 39 |
+| Key | modern | ethereon | athanor-pxplus | dark-plus |
+|---|---|---|---|---|
+| scheme | `etherm-modern` | `ethereon-neovim` | `athanor:<palette>` | `dark-plus` |
+| font.family / fallback | JetBrains Mono / Symbols Nerd Font Mono, Consolas | JetBrains Mono / Symbols Nerd Font Mono, Consolas | PxPlus IBM VGA 8x16 / Hack Nerd Font Mono | Hack Nerd Font Mono / Cascadia Mono, Consolas |
+| font.size | 11 | 10.5 | 12 | 12 |
+| font.render / antialias | xterm / grayscale | xterm / grayscale | native / aliased | native / grayscale |
+| window.cols × rows | 120 × 30 | 185 × 44 | 164 × 46 | 130 × 39 |
 
 Any explicit key wins over the preset. `preset = "none"` means "no preset": unset keys take the
 ethereon values. The athanor `stamp()` files stay watched only while something depends on them
-(`auto` preset or an `athanor:*` scheme).
+(`athanor` preset or an `athanor:*` scheme).
 
 ## 4. Settings UI
 

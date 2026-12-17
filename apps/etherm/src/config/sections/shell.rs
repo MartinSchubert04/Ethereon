@@ -11,7 +11,7 @@ use crate::config::schemes::ColorRef;
 choice! {
     /// De donde sale el prompt.
     pub enum Engine {
-        Theme = "athanor" "Your oh-my-posh theme (athanor)",
+        Theme = "athanor" "The one your profile sets",
         Custom = "custom" "Etherm's copy (shell\\prompt.omp.json)",
         File = "file" "An oh-my-posh config file (Prompt file)",
         Off = "off" "Off: PowerShell's own prompt, without oh-my-posh",

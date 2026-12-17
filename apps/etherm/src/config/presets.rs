@@ -1,7 +1,11 @@
 //! Presets: de donde salen las opciones que quedan en `auto` (docs/etherm-settings.md §3.3).
 //!
-//! `preset = "auto"` es exactamente el `config::load()` de etherm-v0.3.0, que depende del tema de
-//! athanor del usuario (`~/.config/athanor/theme`, el que `theme` aplica a Windows Terminal y WezTerm):
+//! De fabrica, `modern`: una terminal comun (esquema `etherm-modern`, JetBrains Mono de 11 pt con
+//! Symbols Nerd Font Mono, las dos adentro del exe, 120x30), sin splash y sin mirar nada de athanor.
+//!
+//! `preset = "athanor"` (antes `auto`, que se sigue leyendo) depende del tema de athanor del usuario
+//! (`~/.config/athanor/theme`, el que `theme` aplica a Windows Terminal y WezTerm) y trae tambien su
+//! splash (`splash::fetch::chosen`):
 //!
 //! - athanor: `ethereon`, la terminal de Ethereon con su tema neovim (`[data-theme="neovim"]` en
 //!   `apps/desktop/src/styles/themes.css` y las opciones de xterm de `TermPane.svelte`): sus colores
@@ -34,6 +38,10 @@ struct Look {
     aliased: bool,
     cols: u16,
     rows: u16,
+}
+
+fn modern() -> Look {
+    Look { palette: schemes::ETHERM_MODERN.palette(), family: "JetBrains Mono", fallback: &["Symbols Nerd Font Mono", "Consolas"], size_pt: 11.0, xterm: true, aliased: false, cols: 120, rows: 30 }
 }
 
 fn ethereon() -> Look {
@@ -88,15 +96,15 @@ impl Env {
 /// que no existe).
 pub struct Resolved {
     pub style: Style,
-    /// Depende de los archivos de athanor (preset `auto` o `athanor-pxplus`, o un esquema `athanor:`).
+    /// Depende de los archivos de athanor (preset `athanor` o `athanor-pxplus`, o un esquema `athanor:`).
     pub athanor: bool,
     /// El archivo del esquema del usuario, si se usa uno.
     pub scheme_file: Option<PathBuf>,
     pub problems: Vec<String>,
 }
 
-/// La regla de siempre para `auto`. Devuelve el preset y, si es el de athanor, su paleta.
-fn auto(dir: Option<&Path>, style_athanor: bool) -> (Preset, Option<Palette>) {
+/// La regla de siempre del preset `athanor`. Devuelve el preset y, si es el de athanor, su paleta.
+fn athanor(dir: Option<&Path>, style_athanor: bool) -> (Preset, Option<Palette>) {
     let Some(dir) = dir else { return (Preset::DarkPlus, None) };
     let theme = read_first_line(&dir.join("theme")).unwrap_or_else(|| "athanor".into());
     if theme != "athanor" {
@@ -111,13 +119,21 @@ fn auto(dir: Option<&Path>, style_athanor: bool) -> (Preset, Option<Palette>) {
     }
 }
 
+impl Preset {
+    /// Los que salen de los archivos de athanor (y con `[splash] preset = "auto"`, su splash).
+    pub fn follows_athanor(self) -> bool {
+        matches!(self, Preset::Athanor | Preset::AthanorPxplus)
+    }
+}
+
 /// El estilo de `cfg`: preset y despues cada opcion que no este en `auto`.
 pub fn resolve(cfg: &Config, env: &Env) -> Resolved {
     let a = &cfg.appearance;
     let mut problems = Vec::new();
-    let mut uses_athanor = matches!(a.preset, Preset::Auto | Preset::AthanorPxplus);
+    let mut uses_athanor = a.preset.follows_athanor();
     let look = match a.preset {
-        Preset::Auto => match auto(env.athanor.as_deref(), env.style_athanor) {
+        Preset::Modern => modern(),
+        Preset::Athanor => match athanor(env.athanor.as_deref(), env.style_athanor) {
             (Preset::AthanorPxplus, Some(p)) => athanor_pxplus(p),
             (Preset::Ethereon, _) => ethereon(),
             _ => dark_plus(),
@@ -227,10 +243,34 @@ mod tests {
         resolve(cfg, env).style
     }
 
+    /// De fabrica: una terminal comun, aunque esten los archivos de athanor (que ni se miran).
+    #[test]
+    fn default_is_modern() {
+        let d = athanor_dir("mod", Some("athanor"), Some(PALETTES));
+        for env in [Env::default(), Env { athanor: Some(d.clone()), style_athanor: true, ..Default::default() }] {
+            let r = resolve(&Config::default(), &env);
+            assert!(!r.athanor && r.problems.is_empty());
+            let s = r.style;
+            assert!(s.palette == schemes::ETHERM_MODERN.palette());
+            assert_eq!(s.fonts, ["JetBrains Mono", "Symbols Nerd Font Mono", "Consolas"]);
+            assert_eq!((s.size_pt, s.xterm, s.aliased, s.cols, s.rows), (11.0, true, false, 120, 30));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// El valor viejo (`auto`) se lee como el preset athanor.
+    #[test]
+    fn old_auto_is_athanor() {
+        use crate::config::schema::{Field, Value};
+        assert_eq!(Preset::from_value(&Value::Str("auto".into())), Ok(Preset::Athanor));
+        assert!(Preset::CHOICES.iter().all(|c| c.0 != "auto"));
+    }
+
     /// Los tres estilos de etherm-v0.3.0, campo por campo.
     #[test]
-    fn auto_reproduces_v030() {
-        let cfg = Config::default();
+    fn athanor_reproduces_v030() {
+        let mut cfg = Config::default();
+        cfg.appearance.preset = Preset::Athanor;
         // Sin USERPROFILE: Dark+.
         let s = style(&cfg, &Env::default());
         assert_eq!((s.palette.bg, s.size_pt, s.xterm, s.aliased, s.cols, s.rows), (0x1E1E1E, 12.0, false, false, 130, 39));

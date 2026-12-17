@@ -9,7 +9,7 @@ cbuffer Consts : register(b0) {
     uint cursorColor; uint scrollColor; float flash; uint textMode;
     float4 scroll;
     uint imgSmooth; float2 imgOffset; uint pad1;
-    float opacity; float dimAmount; uint2 pad2;
+    float opacity; float dimAmount; float zoom; uint pad2;
 };
 
 float3 rgb(uint c) { return float3((c >> 16) & 255, (c >> 8) & 255, c & 255) / 255.0; }
@@ -39,8 +39,8 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 
-float4 ps(float4 pos : SV_Position) : SV_Target {
-    int2 p = int2(pos.xy) - int2(origin);
+float4 shade(float2 pos) {
+    int2 p = int2(floor(pos)) - int2(origin);
     float3 col = rgb(bgColor);
     // Con el fondo transparente (`opacity` < 1): si el fondo del pixel es el de la terminal (se
     // vuelve transparente) y cuanto lo tapa lo de encima (letra, imagen, subrayado, cursor).
@@ -126,4 +126,17 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
         return float4(col - rgb(bgColor) * k, 1 - k);
     }
     return float4(col, 1);
+}
+
+float4 ps(float4 pos : SV_Position) : SV_Target {
+    if (zoom <= 1) return shade(pos.xy);
+    // La grilla achicada (la vista previa del splash en settings): cada pixel es el promedio de los
+    // que cubre, desde el origen.
+    uint n = min((uint)ceil(zoom), 4);
+    float2 o = (float2)origin + (floor(pos.xy) - (float2)origin) * zoom;
+    float4 sum = 0;
+    for (uint y = 0; y < n; y++)
+        for (uint x = 0; x < n; x++)
+            sum += shade(o + (float2(x, y) + 0.5) * zoom / n);
+    return sum / (n * n);
 }

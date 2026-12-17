@@ -65,7 +65,7 @@ pub fn open(path: &Path, max: (u32, u32)) -> Box<dyn Raw> {
     }
 }
 
-fn com() {
+pub(super) fn com() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -98,12 +98,7 @@ impl Raw for Still {
         self.done = true;
         if self.img.is_none() {
             self.img = if self.sixel {
-                let bytes = std::fs::read(&self.path).ok()?;
-                // El archivo trae la secuencia entera (ESC P ... q ... ESC \): el decodificador quiere
-                // lo de despues de la `q`.
-                let start = bytes.iter().position(|&b| b == b'q').map(|i| i + 1).unwrap_or(0);
-                let end = bytes.iter().rposition(|&b| b == 0x1b).filter(|&e| e > start).unwrap_or(bytes.len());
-                crate::sixel::decode(&bytes[start..end]).map(|i| Img { w: i.w, h: i.h, px: i.px })
+                decode_sixel(&std::fs::read(&self.path).ok()?)
             } else {
                 com();
                 wic_still(&self.path, self.max).ok()
@@ -115,6 +110,19 @@ impl Raw for Still {
         self.done = false;
         true
     }
+}
+
+/// Una imagen Sixel que ya esta en memoria (un grabado de athanor con el color de la paleta).
+pub fn sixel(bytes: &[u8]) -> Box<dyn Raw> {
+    Box::new(Still { path: PathBuf::new(), max: (0, 0), img: decode_sixel(bytes), done: false, sixel: true })
+}
+
+/// El archivo trae la secuencia entera (ESC P ... q ... ESC \): el decodificador quiere lo de
+/// despues de la `q`.
+fn decode_sixel(bytes: &[u8]) -> Option<Img> {
+    let start = bytes.iter().position(|&b| b == b'q').map(|i| i + 1).unwrap_or(0);
+    let end = bytes.iter().rposition(|&b| b == 0x1b).filter(|&e| e > start).unwrap_or(bytes.len());
+    crate::sixel::decode(&bytes[start..end]).map(|i| Img { w: i.w, h: i.h, px: i.px })
 }
 
 fn factory() -> windows::core::Result<IWICImagingFactory> {

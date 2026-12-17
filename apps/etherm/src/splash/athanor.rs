@@ -31,8 +31,8 @@ const IMG_COLS: usize = 64;
 /// Filas de la imagen (640x800 px a 10x20 px por celda); el cursor queda en `IMG_ROWS + 2`.
 pub const IMG_ROWS: usize = 40;
 const PANEL_COL: usize = 71;
-const MIN_COLS: usize = 120;
-const MIN_ROWS: usize = 43;
+pub const MIN_COLS: usize = 120;
+pub const MIN_ROWS: usize = 43;
 const SIDE_COL: usize = 123;
 const SIDE_WIDTH: usize = 40;
 const LAT: f64 = -34.60;
@@ -356,6 +356,8 @@ pub struct Inputs {
     pub pal: Palette,
     /// Nombre de la carpeta de la sala ("Desktop").
     pub room: String,
+    /// Como se llama el grabado elegido (sin extension).
+    pub image: String,
     /// El `.six` elegido (o `.ink.six` en paletas claras), sin recolorear.
     pub six: Vec<u8>,
     /// En lugar del grabado (`[splash.media]` con el preset athanor): una imagen viva.
@@ -364,7 +366,7 @@ pub struct Inputs {
 
 /// Le pone al grabado el color de la paleta: cada `.six` pinta un solo color (`#1;2;r;g;b`, en
 /// porcentajes) y deja el resto transparente.
-fn recolor(six: &[u8], pal: &Palette) -> Vec<u8> {
+pub(super) fn recolor(six: &[u8], pal: &Palette) -> Vec<u8> {
     use std::sync::OnceLock;
     static RE: OnceLock<regex::bytes::Regex> = OnceLock::new();
     let re = RE.get_or_init(|| regex::bytes::Regex::new(r"#1;2;[0-9]+;[0-9]+;[0-9]+").unwrap());
@@ -568,6 +570,14 @@ pub fn pick(images: &[String], seen: &[String], r: u64) -> (String, Vec<String>)
     (chosen, seen)
 }
 
+/// Que grabado muestra la vista previa de settings: el que eligio el proceso y, con `next`, los
+/// siguientes, sin anotar nada.
+#[derive(Default)]
+pub struct Peek {
+    pub next: bool,
+    seen: Vec<String>,
+}
+
 /// El grabado que ya eligio este proceso.
 static CHOSEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -601,8 +611,9 @@ fn athanor_theme(dir: &Path) -> bool {
 
 /// Junta los datos del splash. `start` es la carpeta donde arranca la shell. Elige la imagen y
 /// actualiza `splash-seen.txt` (como el script, aunque despues falte el `.six`; ver `choose`).
-/// Con `any`, aunque el tema de athanor sea otro (el preset athanor elegido a mano).
-pub fn prepare(program: &Path, shell_name: &str, start: &Path, cols: usize, rows: usize, any: bool) -> Option<Inputs> {
+/// Con `any`, aunque el tema de athanor sea otro (el preset athanor elegido a mano). Con `peek`
+/// (la vista previa) no cambia ni la lista ni el grabado del proceso.
+pub fn prepare(program: &Path, shell_name: &str, start: &Path, cols: usize, rows: usize, any: bool, peek: Option<&mut Peek>) -> Option<Inputs> {
     if cols < MIN_COLS || rows < MIN_ROWS {
         return None;
     }
@@ -633,9 +644,22 @@ pub fn prepare(program: &Path, shell_name: &str, start: &Path, cols: usize, rows
 
     // ATHANOR_IMAGE fija una imagen (pruebas) y no toca la lista.
     let fixed = std::env::var("ATHANOR_IMAGE").ok().and_then(|b| images.iter().find(|i| i.len() == b.len() + 4 && i[..b.len()].eq_ignore_ascii_case(&b)).cloned());
-    let chosen = match fixed {
-        Some(f) => f,
-        None => {
+    let chosen = match (fixed, peek) {
+        (Some(f), _) => f,
+        (None, Some(p)) => {
+            if p.seen.is_empty() {
+                p.seen.extend(CHOSEN.lock().unwrap().clone().filter(|c| images.contains(c)));
+            }
+            match p.seen.last().filter(|c| !p.next && images.contains(c)) {
+                Some(c) => c.clone(),
+                None => {
+                    let (c, seen) = pick(&images, &p.seen, random());
+                    p.seen = seen;
+                    c
+                }
+            }
+        }
+        (None, None) => {
             let mut earlier = CHOSEN.lock().unwrap();
             let chosen = choose(&dir.join("splash-seen.txt"), &images, earlier.as_ref(), !crate::test_mode(), random());
             *earlier = Some(chosen.clone());
@@ -644,7 +668,7 @@ pub fn prepare(program: &Path, shell_name: &str, start: &Path, cols: usize, rows
     };
     let stem = &chosen[..chosen.len() - 4];
     let six = std::fs::read(splash.join(format!("{stem}{}", if pal.light { ".ink.six" } else { ".six" }))).ok()?;
-    Some(Inputs { sys, pal, room: room_name, six, art: None })
+    Some(Inputs { sys, pal, room: room_name, image: stem.to_string(), six, art: None })
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -842,6 +866,7 @@ mod tests {
                 light: false,
             },
             room: "Desktop".into(),
+            image: "dore-angel".into(),
             six: b"\x1bP0;1;0q\"1;1;640;800#1;2;73;65;50#1!23?-\x1b\\".to_vec(),
             art: None,
         }
@@ -905,7 +930,7 @@ mod tests {
             let t0 = std::time::Instant::now();
             let sys = sysinfo::read(&pwsh, "pwsh", &home.join("Desktop"));
             let t1 = t0.elapsed();
-            let inp = prepare(&pwsh, "pwsh", &home, 164, 46, false).unwrap();
+            let inp = prepare(&pwsh, "pwsh", &home, 164, 46, false, None).unwrap();
             let t2 = t0.elapsed();
             let out = render(&inp, 164, 46, Now::current()).unwrap();
             let t3 = t0.elapsed();

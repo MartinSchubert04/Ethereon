@@ -136,6 +136,8 @@ Phase 5 (December 2026): Etherm inside Ethereon. Design, protocol and gaps in
 | Etherm: first frames with WARP, then the GPU device | Waiting for the hardware device | Creating the NVIDIA device takes ~190 ms; WARP ~44 ms, with no blank frame at the switch |
 | Etherm: prompt marks from oh-my-posh's `shell_integration` | Emitting OSC 133 from the profile | The theme already knows where the prompt starts and ends; the profile stays as it was |
 | Exit with `TerminateProcess` | Normal process exit | A DLL sometimes hung on unload and left unkillable processes that locked `etherm.exe` |
+| Etherm: the default is a plain modern shell with no splash; the athanor look is a preset | Following athanor's files when they exist | That look is the user's own; a default has to make sense on any PC |
+| Etherm: the splash preview is the real grid of a new window, shrunk in the pixel shader | Drawing the splash straight into the open tab, or a smaller grid | The tab has the user's work in it, and with fewer columns the layout would not be the one that opens |
 | Etherm: `alacritty_terminal` for the emulation | Writing a VT parser and grid | The renderer is the part worth owning; a complete, tested xterm emulation is months of work |
 | Etherm: Direct3D 11 + DirectWrite, one full-screen pixel shader over a cell buffer (refterm) | wgpu, or Direct2D drawing text runs | No per-glyph geometry, no breaks per color: the frame cost does not depend on the content (0.3 ms) |
 | Etherm: Sixel stored as private-use cells (plane 16) carrying the image id in the foreground color | A separate image list anchored to lines | The image scrolls, goes to history and is erased with the text without tracking anything. Plane 15 is taken by Nerd Font's Material icons |

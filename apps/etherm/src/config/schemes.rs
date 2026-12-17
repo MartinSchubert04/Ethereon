@@ -2,8 +2,8 @@
 //! athanor (leidas en vivo de `~/.config/athanor/palettes.json`, como siempre) y los del usuario
 //! (`schemes/<id>.toml` en la carpeta de la config, solo si se piden).
 //!
-//! Ids: `ethereon-neovim` (la terminal de Ethereon con su tema neovim, lo de siempre),
-//! `dark-plus`, los 51 de Ethereon (`schemes_gen.rs`, generado por `scripts/gen-schemes.py` desde
+//! Ids: `etherm-modern` (el de fabrica), `ethereon-neovim` (la terminal de Ethereon con su tema
+//! neovim), `dark-plus`, los 51 de Ethereon (`schemes_gen.rs`, generado por `scripts/gen-schemes.py` desde
 //! `apps/desktop/scripts/termschemes.json`), `athanor:<paleta>` y el nombre de un archivo de
 //! `schemes/`.
 //!
@@ -37,6 +37,23 @@ impl Builtin {
         Palette { bg: self.bg, fg: self.fg, cursor: self.cursor, selection: self.selection, dim: self.dim, accent: self.accent, ansi: self.ansi, light: self.light }
     }
 }
+
+/// El de fabrica (preset `modern`): gris casi negro apenas frio, texto claro y los 16 ANSI en tonos
+/// parejos. Todo lo que se lee (tambien el gris del ANSI 8, el de las predicciones de PSReadLine)
+/// pasa 4.5:1 contra el fondo.
+pub static ETHERM_MODERN: Builtin = Builtin {
+    id: "etherm-modern",
+    name: "Etherm Modern",
+    light: false,
+    bg: 0x101114,
+    fg: 0xE4E4E7,
+    cursor: 0xE4E4E7,
+    // Mezclado al 55 % (view.rs) da #2c3038.
+    selection: 0x434955,
+    dim: 0x7D818A,
+    accent: 0x6FB1F0,
+    ansi: [0x24262C, 0xF2757E, 0x7FD198, 0xE8C070, 0x6FB1F0, 0xC79BF2, 0x62C9CF, 0xC9CCD3, 0x7D818A, 0xFF9198, 0x9BE3B0, 0xF5D58C, 0x93C8FA, 0xDAB6FA, 0x86DEE2, 0xF7F7F8],
+};
 
 /// La terminal de Ethereon con el tema neovim (la captura de referencia).
 pub static ETHEREON_NEOVIM: Builtin = Builtin {
@@ -72,7 +89,7 @@ pub static DARK_PLUS: Builtin = Builtin {
 /// Los que vienen adentro, sin las paletas de athanor: los de Etherm y los de Ethereon.
 #[allow(dead_code)]
 pub fn builtins() -> impl Iterator<Item = &'static Builtin> {
-    [&ETHEREON_NEOVIM, &DARK_PLUS].into_iter().chain(TERMSCHEMES.iter())
+    [&ETHERM_MODERN, &ETHEREON_NEOVIM, &DARK_PLUS].into_iter().chain(TERMSCHEMES.iter())
 }
 
 /// Todos los esquemas que se pueden elegir: id, nombre y colores. Los de adentro, las paletas de
@@ -325,6 +342,23 @@ impl Field for ColorRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// El esquema de fabrica se lee: 4.5:1 (WCAG AA) en el texto y en cada ANSI menos el negro.
+    #[test]
+    fn modern_is_readable() {
+        let lum = |c: u32| {
+            let f = |v: u32| {
+                let v = (v & 255) as f64 / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * f(c >> 16) + 0.7152 * f(c >> 8) + 0.0722 * f(c)
+        };
+        let p = ETHERM_MODERN.palette();
+        for c in p.ansi[1..].iter().chain([&p.fg, &p.cursor, &p.dim, &p.accent]) {
+            let k = (lum(*c) + 0.05) / (lum(p.bg) + 0.05);
+            assert!(k >= 4.5, "{c:06X}: {k:.2}");
+        }
+    }
 
     #[test]
     fn ids_are_unique_and_found() {
