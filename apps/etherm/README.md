@@ -467,12 +467,32 @@ fastfetch, with an image that keeps moving. Settings → Splash, or `[splash]` i
 | `dashboard` | Boxes with usage bars and the day (moon, planetary hour, card) next to a plasma |
 | `minimal` | Four lines, no image |
 | `media` | Only the image |
+| `design` | The design named in `[splash] design`: a folder of files that draws whatever it wants. See [Designs](#designs) |
 | `off` | Nothing |
 
 `[startup] splash = "off"` still turns it all off. `[splash] shells` says which shells get it
 (PowerShell by default; empty: all), `tabs = "all"` puts it in new tabs too, and `layout`, `valign`,
 `gap` and the paddings place the image and the info. When the window is too narrow, the image goes
 above the info; when it is too short, the image shrinks.
+
+### Designs
+
+A design is a folder in `~/.config/etherm/designs/<name>/` with a `design.json` (texts, data, images, colors and
+where each goes) and, if it wants, shaders: to draw an image, to go from one image to the next, or to paint over
+the whole terminal (the **overlay**: a pet, rain, a CRT). Nothing is compiled into Etherm, and saving a file
+shows the change in the open tabs (the overlay) and in the next ones (the splash).
+
+```toml
+[splash]
+preset = "design"
+design = "ethereon"
+overlay = "auto"      # auto: the design's own; a design's name: that one's, with any splash; off
+```
+
+`etherm --check-design <name or folder>` says what is wrong with one and draws it to PNG files without opening a
+window. How to write them, with every key and what a shader receives:
+[docs/etherm-designs.md](../../docs/etherm-designs.md). [`designs/ethereon`](designs/ethereon) is an example: copy
+it to the folder above to use it.
 
 ### Preview
 
@@ -701,7 +721,7 @@ waits for the graphics card's device); `reparent` → `ready` 7–9 ms, also for
 | `input.rs` | Keys and mouse -> VT sequences |
 | `config/` | `etherm.toml`: the registry of settings (`schema.rs`, one file per area in `sections/`), reading and surgical writing (`file.rs`), the same settings as JSON (`json.rs`: `etherm.json`, its schema, copy and paste), presets (`presets.rs`: modern, athanor's, Ethereon's Neovim terminal, the old athanor look, Dark+) and color schemes (`schemes.rs`, `schemes_gen.rs` from `scripts/gen-schemes.py`) |
 | `shell/` | What Etherm hands PowerShell: `etherm.ps1` from `[psreadline]` (`psreadline.rs`, `recipes.rs`), the oh-my-posh copy and its preview (`prompt.rs`), the profile block (`hook.rs`), the settings sample (`sample.rs`) and the reapply chord (`mod.rs`); the PowerShell parts are in `apps/etherm/shell/` |
-| `splash/` | The splash (see [Splash](#splash)): athanor's, native (`athanor.rs`, a port of `~/.config/athanor/splash.ps1` that produces the same VT bytes); the configurable one (`fetch.rs`: presets, layout, boxes and trees) with its info lines (`info.rs`); live images (`live.rs`); image styles (`style.rs`); files and video (`media.rs`: WIC and Media Foundation); generated animations (`gen.rs`); the settings' preview, which restyles the image without restarting it (`preview.rs`) |
+| `splash/` | The splash (see [Splash](#splash)): athanor's, native (`athanor.rs`, a port of `~/.config/athanor/splash.ps1` that produces the same VT bytes); the configurable one (`fetch.rs`: presets, layout, boxes and trees) with its info lines (`info.rs`); live images (`live.rs`); image styles (`style.rs`); files and video (`media.rs`: WIC and Media Foundation); generated animations (`gen.rs`); designs (`design.rs`: the JSON; `anim.rs`: their image shaders; `overlay.rs`: the shaders over the terminal; `fx.rs`: what both share; `check.rs`: `--check-design`); the settings' preview, which restyles the image without restarting it (`preview.rs`) |
 | `sysinfo.rs` | The splash's system data with direct Win32 calls (registry, memory, disk, uptime, the shell's file version) |
 
 With PowerShell and a splash, Etherm builds the splash on a thread while the window is created

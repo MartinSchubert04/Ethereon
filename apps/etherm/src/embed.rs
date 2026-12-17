@@ -624,6 +624,9 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         next_spare: false,
         frame_pending: false,
         live_armed: false,
+        over_only: false,
+        live_at: None,
+        over_notice: false,
         last_consts: None,
         last_frame: Instant::now(),
         interval: crate::refresh_interval(hwnd),
@@ -1066,11 +1069,7 @@ fn message_loop() {
         let r = unsafe { MsgWaitForMultipleObjectsEx(if handles.is_empty() { None } else { Some(&handles) }, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
         let i = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
         if i < timers.len() {
-            crate::with_app_for(HWND(timers[i].1 as *mut _), |a| {
-                if a.frame_pending {
-                    a.render();
-                }
-            });
+            crate::with_app_for(HWND(timers[i].1 as *mut _), |a| a.on_frame());
         }
         unsafe {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {

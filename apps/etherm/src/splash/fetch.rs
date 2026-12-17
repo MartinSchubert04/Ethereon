@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use super::anim;
 use super::gen::{self, Gen};
 use super::info::{self, Ctx};
 use super::live::{self, Frame, Live, Source};
@@ -31,6 +32,8 @@ pub enum Src {
     /// El grabado de athanor (su nombre con el color, y el `.six` ya con ese color), cuando
     /// `[splash.media]` le cambia el estilo.
     Engraving(String, Arc<Vec<u8>>),
+    /// Una imagen de un diseño (design.rs): varias con transicion, o un shader.
+    Design(Arc<anim::Spec>),
 }
 
 impl Src {
@@ -43,6 +46,7 @@ impl Src {
             }
             Src::Gen(k) => format!("gen:{k:?}"),
             Src::Engraving(n, _) => format!("engraving:{n}"),
+            Src::Design(d) => d.key.clone(),
         }
     }
 
@@ -52,6 +56,21 @@ impl Src {
             Src::File(f) => media::open(f, max),
             Src::Gen(k) => Box::new(Gen::new(*k, size.0, size.1, fps as u32)),
             Src::Engraving(_, six) => media::sixel(six),
+            Src::Design(d) => Box::new(anim::Player::new(d.clone())),
+        }
+    }
+
+    /// Ocupa su lugar entero, sin mirar la forma de la imagen (las animaciones y los diseños).
+    pub fn fills(&self) -> bool {
+        matches!(self, Src::Gen(_) | Src::Design(_))
+    }
+
+    /// No termina nunca (y por eso no se guarda la vuelta).
+    fn endless(&self) -> bool {
+        match self {
+            Src::Gen(_) => true,
+            Src::Design(d) => d.moves(),
+            _ => false,
         }
     }
 }
@@ -103,7 +122,7 @@ pub struct Plan {
 }
 
 /// Lo que pone cada preset en las opciones que quedan en `auto`.
-struct Preset {
+pub(super) struct Preset {
     layout: cs::Layout,
     valign: cs::VAlign,
     gap: u16,
@@ -111,16 +130,16 @@ struct Preset {
     pad_left: u16,
     source: &'static str,
     generator: cs::Generator,
-    width: u16,
-    height: u16,
+    pub(super) width: u16,
+    pub(super) height: u16,
     fit: cs::Fit,
-    render: cs::Render,
+    pub(super) render: cs::Render,
     fg_only: bool,
     threshold: f32,
     colors: cs::Colors,
     color: ColorRef,
     color2: ColorRef,
-    dither: cs::Dither,
+    pub(super) dither: cs::Dither,
     animate: cs::Animate,
     fps: u16,
     effects: &'static [(&'static str, f32)],
@@ -139,7 +158,7 @@ struct Preset {
     lines: &'static [(&'static str, &'static str, &'static str, &'static str)],
 }
 
-const BASE: Preset = Preset {
+pub(super) const BASE: Preset = Preset {
     layout: cs::Layout::Left,
     valign: cs::VAlign::Top,
     gap: 3,
@@ -295,6 +314,7 @@ const MEDIA: Preset = Preset { layout: cs::Layout::Media, generator: cs::Generat
 /// (`~/.config/athanor/theme`); si no, fetch si el usuario configuro algo del splash y nada si no.
 pub fn chosen(cfg: &Config) -> cs::Preset {
     match cfg.splash.preset {
+        cs::Preset::Auto if !cfg.splash.design.trim().is_empty() => cs::Preset::Design,
         cs::Preset::Auto => {
             let theme = super::athanor_dir().filter(|_| cfg.appearance.preset.follows_athanor()).and_then(|d| if d.is_dir() { Some(super::first_line(&d.join("theme")).unwrap_or_else(|| "athanor".into())) } else { None });
             match theme.as_deref() {
@@ -316,7 +336,7 @@ fn has_items(v: &Value) -> bool {
     matches!(v, Value::List(l) if !l.is_empty())
 }
 
-fn color_name(s: &str) -> Option<ColorRef> {
+pub(super) fn color_name(s: &str) -> Option<ColorRef> {
     let s = s.trim().to_ascii_lowercase();
     const NAMES: [&str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
     if let Some(n) = NAMES.iter().position(|n| *n == s) {
@@ -431,7 +451,7 @@ fn media_src(cfg: &Config, p: &Preset) -> Option<Src> {
 }
 
 /// `src` con el estilo de `[splash.media]` y `[[splash.effect]]` sobre el del preset.
-fn styled(cfg: &Config, p: &Preset, pal: &Palette, src: Src) -> MediaPlan {
+pub(super) fn styled(cfg: &Config, p: &Preset, pal: &Palette, src: Src) -> MediaPlan {
     let m = &cfg.splash_media;
     let c = |r: ColorRef| resolve_color(&r, pal);
     let mode = match m.render.or(p.render) {
@@ -573,7 +593,7 @@ pub fn auto_value(cfg: &Config, key: &str) -> Option<Value> {
         });
     }
     // Lo demas es de los otros presets: el de athanor tiene su disposicion.
-    if athanor {
+    if athanor || preset == cs::Preset::Design {
         return None;
     }
     Some(match key.strip_prefix("splash.")? {
@@ -741,7 +761,7 @@ pub fn media_live(m: &MediaPlan, max_cols: u16, max_rows: u16) -> Option<Arc<Liv
     let (sw, sh) = m.style.mode.sub();
     let frame_ms = 1000 / m.fps.max(1) as u32;
     let (raw, mut ahead, cols, rows, endless): (Box<dyn Raw>, VecDeque<(Img, u32)>, u16, u16, bool) = match &m.src {
-        Src::Gen(_) => (m.src.open((0, 0), gen_size(bw, bh, &m.style), m.fps), VecDeque::new(), bw, bh, true),
+        s if s.fills() => (s.open((0, 0), gen_size(bw, bh, &m.style), m.fps), VecDeque::new(), bw, bh, s.endless()),
         _ => {
             let dec = (((bw as usize * sw * 3).min(bw as usize * CW)) as u32, ((bh as usize * sh * 3).min(bh as usize * CH)) as u32);
             let mut raw = m.src.open(dec, (0, 0), m.fps);
@@ -763,18 +783,27 @@ pub fn media_live(m: &MediaPlan, max_cols: u16, max_rows: u16) -> Option<Arc<Liv
     live::obtain(&key, cols, rows, m.speed, move || Some(Box::new(src)))
 }
 
-// --- El texto ---
-
-struct Boxes {
-    tl: char,
-    tr: char,
-    bl: char,
-    br: char,
-    h: char,
-    v: char,
+/// Los cuadros de una imagen de un diseño con su estilo, sin imagen viva ni reloj (`--check-design`).
+pub(super) fn frames(m: &MediaPlan) -> Box<dyn Source> {
+    let raw: Box<dyn Raw> = match &m.src {
+        Src::Design(d) => Box::new(anim::Player::eager(d.clone())),
+        s => s.open((m.width as u32 * CW as u32, m.height as u32 * CH as u32), gen_size(m.width, m.height, &m.style), m.fps),
+    };
+    Box::new(Styled { raw, ahead: VecDeque::new(), still: None, style: m.style.clone(), q: Quantizer::new(&m.style), cols: m.width as usize, rows: m.height as usize, t: 0, animate: m.animate, endless: true, frame_ms: 1000 / m.fps.max(1) as u32 })
 }
 
-fn boxes(s: cs::BoxStyle) -> Option<Boxes> {
+// --- El texto ---
+
+pub(super) struct Boxes {
+    pub(super) tl: char,
+    pub(super) tr: char,
+    pub(super) bl: char,
+    pub(super) br: char,
+    pub(super) h: char,
+    pub(super) v: char,
+}
+
+pub(super) fn boxes(s: cs::BoxStyle) -> Option<Boxes> {
     let b = |tl, tr, bl, br, h, v| Some(Boxes { tl, tr, bl, br, h, v });
     match s {
         cs::BoxStyle::None => None,
@@ -787,12 +816,12 @@ fn boxes(s: cs::BoxStyle) -> Option<Boxes> {
     }
 }
 
-fn sgr(rgb: u32) -> String {
+pub(super) fn sgr(rgb: u32) -> String {
     format!("\x1b[38;2;{};{};{}m", rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255)
 }
 
 /// Corta un texto con colores a `w` celdas.
-fn clip(s: &str, w: usize) -> String {
+pub(super) fn clip(s: &str, w: usize) -> String {
     if info::width(s) <= w {
         return s.to_string();
     }
@@ -821,13 +850,13 @@ fn clip(s: &str, w: usize) -> String {
 }
 
 /// Una fila de texto ya armada.
-struct Row {
-    text: String,
-    width: usize,
+pub(super) struct Row {
+    pub(super) text: String,
+    pub(super) width: usize,
 }
 
 /// Las lineas de informacion, con cajas y arbol.
-fn info_rows(plan: &Plan, ctx: &Ctx) -> Vec<Row> {
+pub(super) fn info_rows(plan: &Plan, ctx: &Ctx) -> Vec<Row> {
     let color = |c: &str| color_name(c).map(|r| sgr(match r {
         ColorRef::Ansi(n) => plan.ansi[n as usize & 15],
         ColorRef::Rgb(c) | ColorRef::Rgba(c, _) => c,
@@ -1084,7 +1113,7 @@ pub fn wants(cfg: &Config, shell: &crate::pty::Shell) -> bool {
 /// Si el preset lleva imagen (para avisar que no se encontro).
 pub fn shows_media(cfg: &Config, preset: cs::Preset) -> bool {
     let own = if preset == cs::Preset::Minimal { cs::Layout::Info } else { cs::Layout::Left };
-    preset != cs::Preset::Off && cfg.splash.layout.or(own) != cs::Layout::Info
+    !matches!(preset, cs::Preset::Off | cs::Preset::Design) && cfg.splash.layout.or(own) != cs::Layout::Info
 }
 
 /// Para que ventana se arma el splash.
@@ -1104,6 +1133,14 @@ impl Want {
     pub fn new(cfg: &Config, look: &Look, shell: &crate::pty::Shell, cwd: Option<&Path>, cols: u16, rows: u16) -> Option<Self> {
         let start = cwd.filter(|d| d.is_dir()).map(Path::to_path_buf).or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))?;
         Some(Want { cfg: cfg.clone(), pal: look.palette.clone(), font: look.fonts.first().cloned().unwrap_or_default(), font_pt: look.size_pt, shell: shell.clone(), start, cols, rows })
+    }
+
+    /// Los datos para las lineas de informacion.
+    pub(super) fn ctx(&self) -> Ctx {
+        let mut c = Ctx::read(&self.shell.program, &self.shell.name, &self.start);
+        c.font = self.font.clone();
+        c.font_pt = self.font_pt;
+        c
     }
 }
 
@@ -1133,10 +1170,11 @@ pub fn compose(w: &Want, preset: cs::Preset, peek: Option<&mut super::Peek>, art
         }
         return super::render(&inp, w.cols as usize, w.rows as usize, super::Now::current());
     }
+    if preset == cs::Preset::Design {
+        return super::design::compose(w, art);
+    }
     let plan = plan(cfg, preset, &w.pal);
-    let mut ctx = Ctx::read(&w.shell.program, &w.shell.name, &w.start);
-    ctx.font = w.font.clone();
-    ctx.font_pt = w.font_pt;
+    let mut ctx = w.ctx();
     ctx.bar_width = plan.bar_width as usize;
     ctx.bar_chars = plan.bar_chars;
     render(&plan, &ctx, w.cols, w.rows, art)
@@ -1166,7 +1204,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.splash.preset = cs::Preset::Illusion;
         for s in crate::config::sections::all().filter(|s| s.key.starts_with("splash.") && (s.get)(&cfg) == Value::Str("auto".into())) {
-            if matches!(s.key, "splash.preset" | "splash.media.source" | "splash.media.generator") {
+            if matches!(s.key, "splash.preset" | "splash.overlay" | "splash.media.source" | "splash.media.generator") {
                 continue;
             }
             let v = auto_value(&cfg, s.key).unwrap_or_else(|| panic!("{}", s.key));

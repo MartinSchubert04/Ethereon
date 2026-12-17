@@ -12,6 +12,7 @@ handing it a credential. Tauri 2 + Svelte 5, with the broker in a separate Rust 
 | How the interface should look | `DESIGN.md` |
 | What each broker module does | header comment of each file in `crates/ethereon-core/src/` |
 | How to debug the interface (debug mode, test copy) | `docs/DEBUG.md` |
+| How to make an Etherm design (splash, animations, shaders over the terminal) without a release | `docs/etherm-designs.md` |
 
 ## Commands
 

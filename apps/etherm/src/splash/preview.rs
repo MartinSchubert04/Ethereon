@@ -180,7 +180,7 @@ impl State {
         let dec = (up(bw, style::CW), up(bh, style::CH));
         let gen = fetch::gen_size(bw, bh, &m.style);
         let play_key = match &m.src {
-            Src::Gen(_) => format!("{}|{gen:?}|{}", m.src.key(), m.fps),
+            s if s.fills() => format!("{}|{gen:?}|{}", s.key(), m.fps),
             s => format!("{}|{dec:?}", s.key()),
         };
         let old = self.shown.as_ref().filter(|s| s.play_key == play_key);
@@ -190,7 +190,7 @@ impl State {
         };
         // El tamaño sale de la forma de la imagen.
         let (cols, rows) = match (&m.src, lock(&play).cur.as_ref()) {
-            (Src::Gen(_), _) => (bw, bh),
+            (s, _) if s.fills() => (bw, bh),
             (_, Some((img, _))) => fetch::fit_cells(m.style.fit, (img.w, img.h), bw, bh),
             // Recien reiniciada, sin cuadro todavia: el que tenia.
             (_, None) => old.map(|s| (s.live.cols, s.live.rows)).unwrap_or((bw, bh)),
@@ -234,6 +234,10 @@ impl State {
             shot.cols = w.cols.max(super::MIN_COLS as u16);
             shot.rows = w.rows.max(super::MIN_ROWS as u16);
         }
+        let design = (preset == cs::Preset::Design).then(|| super::design::glance(&w.cfg, &w.pal));
+        if let Some((min, _)) = design {
+            (shot.cols, shot.rows) = (w.cols.max(min.0), w.rows.max(min.1));
+        }
         let want = Want { cols: shot.cols, rows: shot.rows, ..w.clone() };
         let mut peek = std::mem::take(&mut self.peek);
         peek.next = replay;
@@ -241,23 +245,32 @@ impl State {
         let mut asked: Option<(Src, bool)> = None;
         let bytes = fetch::compose(&want, preset, Some(&mut peek), &mut |m, c, r| {
             let mut m = m.clone();
+            if design.is_some() {
+                // Puede tener varias imagenes: las mismas que una pestaña, sin estilos que ir probando.
+                let l = fetch::media_live(&m, c, r).filter(|l| l.ready(Duration::from_secs(5)));
+                asked = Some((m.src, l.is_some()));
+                return l;
+            }
             self.from_folder(&want, &mut m, replay);
             let l = self.image(&m, c, r, replay);
             asked = Some((m.src, l.is_some()));
             l
         });
         self.peek = peek;
-        if asked.is_none() {
+        if asked.is_none() || design.is_some() {
             self.shown = None;
         }
         let file = w.cfg.splash_media.source.get().map(|s| s.trim()).filter(|s| !s.is_empty());
+        let shader = design.is_some().then(super::anim::problem).flatten();
         shot.note = match (&asked, file) {
+            _ if shader.is_some() => shader.map(|s| s.lines().next().unwrap_or("").to_string()),
+            _ if design.is_some_and(|(_, splash)| !splash) => Some("This design has no splash of its own (only an overlay).".into()),
             _ if athanor && bytes.is_none() => Some("athanor's files were not found (~\\.config\\athanor).".into()),
             (Some((Src::File(f), false)), _) => Some(format!("Could not read {}.", f.display())),
             (None, Some(s)) if fetch::shows_media(&w.cfg, preset) => Some(format!("No image at {s}.")),
             _ if w.cfg.startup.splash == crate::config::sections::window::Splash::Off => Some("Splash is off in Startup & hotkey: new windows will not show it.".into()),
             _ if !fetch::wants(&w.cfg, &w.shell) => Some(format!("{} tabs do not show it: they are not in Shells.", w.shell.name)),
-            _ if (shot.cols, shot.rows) != (w.cols, w.rows) => Some(format!("athanor's splash needs a window of {}×{} or more; this one is {}×{}, so it will not show.", super::MIN_COLS, super::MIN_ROWS, w.cols, w.rows)),
+            _ if (shot.cols, shot.rows) != (w.cols, w.rows) => Some(format!("{} needs a window of {}×{} or more; this one is {}×{}, so it will not show.", if athanor { "athanor's splash" } else { "This design" }, shot.cols, shot.rows, w.cols, w.rows)),
             _ => None,
         };
         shot.bytes = bytes.unwrap_or_default();

@@ -315,6 +315,12 @@ pub struct Renderer {
     pub atlas_full: bool,
     /// La barra de titulo y el panel (ver ui.rs).
     pub(crate) ui: Ui,
+    /// Los shaders de un diseño sobre la terminal (splash/overlay.rs), y la celda del cursor del
+    /// ultimo cuadro (columna, fila, de dos celdas) que ellos miran.
+    pub over: crate::splash::overlay::Overlay,
+    pub cursor_cell: Option<(usize, usize, bool)>,
+    /// Sin ventana (`offscreen`): donde queda lo dibujado.
+    canvas: Option<ID3D11Texture2D>,
 }
 
 /// Con que dispositivo dibujar.
@@ -356,12 +362,23 @@ impl Prepared {
             let (swap, comp) = swap_chain(&self.device, &self.factory, hwnd, 0, 0)?;
             let _ = self.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             crate::trace::mark("swapchain");
+            self.own(Some(swap), comp)
+        }
+    }
+
+    /// Sin ventana: se dibuja en una textura (`canvas`, `read_back`). Para `--check-design`.
+    pub fn offscreen(self) -> Result<Renderer> {
+        self.own(None, None)
+    }
+
+    fn own(self, swap: Option<IDXGISwapChain1>, comp: Option<Comp>) -> Result<Renderer> {
+        {
             let Some(glyphs) = self.glyphs else { return Err(windows::core::Error::empty()) };
             let r = Renderer {
                 warp: self.warp,
                 device: self.device,
                 ctx: self.ctx,
-                swap: Some(swap),
+                swap,
                 comp,
                 fx: Fx::default(),
                 rtv: None,
@@ -384,6 +401,9 @@ impl Prepared {
                 height: 0,
                 atlas_full: false,
                 ui: self.ui,
+                over: Default::default(),
+                cursor_cell: None,
+                canvas: None,
             };
             r.apply_aa();
             Ok(r)
@@ -446,6 +466,9 @@ impl Prepared {
             height: 0,
             atlas_full: false,
             ui,
+            over: Default::default(),
+            cursor_cell: None,
+            canvas: None,
         }
     }
 }
@@ -960,7 +983,9 @@ impl Renderer {
 
             let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: self.width as f32, Height: self.height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
             self.ctx.RSSetViewports(Some(&[vp]));
-            self.ctx.OMSetRenderTargets(Some(&[self.rtv.clone()]), None);
+            // Con un overlay, la terminal va a su textura y los shaders la llevan a la pantalla.
+            let over = self.over.target(&self.device, self.width, self.height);
+            self.ctx.OMSetRenderTargets(Some(&[over.clone().or_else(|| self.rtv.clone())]), None);
             self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.ctx.IASetInputLayout(None);
             self.ctx.VSSetShader(&self.vs, None);
@@ -972,15 +997,99 @@ impl Renderer {
             self.ctx.Draw(3, 0);
             // Los recursos atados no pueden ser destino de Direct2D en el proximo cuadro.
             self.ctx.PSSetShaderResources(0, Some(&[None, None, None]));
-            self.ui_draw(quads)?;
-            if let Some(swap) = &self.swap {
-                // Los paneles de embed comparten el dispositivo, que deja un solo cuadro en cola:
-                // esperando el refresco, cada panel que se dibuja en la misma vuelta esperaria al
-                // anterior. Sin esperar, DWM igual compone una vez por refresco (sin cortes).
-                swap.Present(if self.share { 0 } else { 1 }, DXGI_PRESENT(0)).ok()?;
+            if let (Some(_), Some(back)) = (over, &self.rtv) {
+                self.over.run(&self.ctx, &self.vs, back);
             }
+            self.ui_draw(quads)?;
+            self.present()
+        }
+    }
+
+    unsafe fn present(&mut self) -> Result<()> {
+        if let Some(swap) = &self.swap {
+            // Los paneles de embed comparten el dispositivo, que deja un solo cuadro en cola:
+            // esperando el refresco, cada panel que se dibuja en la misma vuelta esperaria al
+            // anterior. Sin esperar, DWM igual compone una vez por refresco (sin cortes).
+            let r = swap.Present(if self.share { 0 } else { 1 }, DXGI_PRESENT(0));
+            r.ok()?;
+            self.over.hidden = r == windows::Win32::Foundation::DXGI_STATUS_OCCLUDED;
         }
         Ok(())
+    }
+
+    /// Solo un cuadro nuevo del overlay, sobre la terminal del ultimo `draw`. false: no se puede (no
+    /// hay overlay, cambio el tamaño): hay que dibujar todo.
+    pub fn draw_over(&mut self, quads: &[Quad]) -> Result<bool> {
+        let Some(back) = self.rtv.clone().filter(|_| self.over.ready(self.width, self.height)) else { return Ok(false) };
+        unsafe {
+            let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: self.width as f32, Height: self.height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+            self.ctx.RSSetViewports(Some(&[vp]));
+            self.over.run(&self.ctx, &self.vs, &back);
+            self.ui_draw(quads)?;
+            self.present()?;
+        }
+        Ok(true)
+    }
+
+    /// Le dice al overlay donde quedaron la grilla y el cursor del ultimo `view::build`.
+    pub fn place_over(&mut self, c: &Consts, scale: f32) {
+        // La vista previa de settings va achicada.
+        let z = if c.zoom > 0.0 { c.zoom } else { 1.0 };
+        let cell = [c.cell[0] as f32 * z, c.cell[1] as f32 * z];
+        let (x, y) = (c.origin[0] as f32, c.origin[1] as f32);
+        let cursor = self.cursor_cell.map(|(col, row, wide)| [x + col as f32 * cell[0], y + row as f32 * cell[1], cell[0] * if wide { 2.0 } else { 1.0 }, cell[1]]);
+        self.over.place([x, y, x + c.grid[0] as f32 * cell[0], y + c.grid[1] as f32 * cell[1]], cell, scale, cursor);
+    }
+
+    /// Sin ventana: el tamaño de lo que se dibuja.
+    pub fn canvas(&mut self, w: u32, h: u32) -> Result<()> {
+        let d = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let (mut t, mut rtv) = (None, None);
+            self.device.CreateTexture2D(&d, None, Some(&mut t))?;
+            let t: ID3D11Texture2D = t.ok_or_else(windows::core::Error::empty)?;
+            self.device.CreateRenderTargetView(&t, None, Some(&mut rtv))?;
+            (self.canvas, self.rtv, self.width, self.height) = (Some(t), rtv, w, h);
+        }
+        Ok(())
+    }
+
+    /// Lo dibujado en `canvas`, opaco. Espera a la placa de video.
+    pub fn read_back(&self) -> Result<crate::splash::style::Img> {
+        let Some(src) = &self.canvas else { return Err(windows::core::Error::empty()) };
+        unsafe {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            src.GetDesc(&mut d);
+            (d.Usage, d.BindFlags, d.CPUAccessFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
+            let mut t = None;
+            self.device.CreateTexture2D(&d, None, Some(&mut t))?;
+            let t: ID3D11Texture2D = t.ok_or_else(windows::core::Error::empty)?;
+            self.ctx.CopyResource(&t, src);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&t, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let mut px = Vec::with_capacity((d.Width * d.Height) as usize);
+            for y in 0..d.Height as usize {
+                let row = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize) as *const u32, d.Width as usize);
+                px.extend(row.iter().map(|p| p | 0xFF00_0000));
+            }
+            self.ctx.Unmap(&t, 0);
+            Ok(crate::splash::style::Img { w: d.Width, h: d.Height, px })
+        }
+    }
+
+    /// Espera a que la placa de video termine lo que tiene pendiente.
+    pub fn finish(&self) {
+        let _ = self.read_back();
     }
 
     pub fn atlas_cols(&self) -> u32 {
@@ -1213,11 +1322,13 @@ fn describe_feature(tag: &str) -> Option<String> {
 /// px CSS a la izquierda de la ventana y 46 + 12 + 1 + 10 desde arriba (ver chrome.rs), que a
 /// 125 % no son pixeles enteros. En vertical eso da justo lo medido en la captura (0,75 px); en
 /// horizontal la captura dice 0,3 px y no -0,25: se suma la diferencia cuando la escala deja
-/// fracciones.
+/// fracciones. Vale para la grilla de una ventana con su barra: en otro lado (un panel de embed, la
+/// vista previa, `--check-design`) no hay con que compararse y la imagen va justo en sus celdas.
 fn image_offset(origin: [u32; 2], s: f32) -> [f32; 2] {
     let (x, y) = (25.0 * s, 69.0 * s);
     let fudge = if x.fract() != 0.0 { 0.55 } else { 0.0 };
-    [origin[0] as f32 - x + fudge, origin[1] as f32 - y]
+    let o = [origin[0] as f32 - x + fudge, origin[1] as f32 - y];
+    if o.iter().all(|v| v.abs() < 2.0) { o } else { [0.0; 2] }
 }
 
 pub(crate) unsafe fn buffer(device: &ID3D11Device, size: u32, bind: D3D11_BIND_FLAG, misc: u32, stride: u32) -> Result<ID3D11Buffer> {
@@ -1252,7 +1363,7 @@ unsafe fn compile(entry: &str, target: &str) -> Result<Vec<u8>> {
     compile_src(SHADER, entry, target)
 }
 
-unsafe fn compile_src(src: &str, entry: &str, target: &str) -> Result<Vec<u8>> {
+pub(crate) unsafe fn compile_src(src: &str, entry: &str, target: &str) -> Result<Vec<u8>> {
     let mut code = None;
     let mut errors = None;
     let entry = std::ffi::CString::new(entry).unwrap();

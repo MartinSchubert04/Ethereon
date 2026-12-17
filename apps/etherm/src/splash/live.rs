@@ -137,6 +137,8 @@ struct Inner {
     clock: f64,
     idx: usize,
     shown_at: f64,
+    /// Cuanto faltaba (ms) para el proximo cuadro la ultima vez que se miro.
+    due: f64,
     last: Option<Instant>,
     seen: Option<Instant>,
 }
@@ -205,10 +207,10 @@ impl Live {
         if g.frames.is_empty() {
             return None;
         }
-        // Mas de 100 ms sin dibujar: se siguio de largo (la pestaña estaba atras); el reloj sigue de
-        // donde estaba.
+        // Mas de 100 ms sin dibujar y sin que le tocara cambiar (un cuadro puede durar segundos): la
+        // pestaña estaba atras. El reloj nunca pasa del proximo cuadro.
         let speed = f32::from_bits(self.speed.load(Ordering::Relaxed));
-        g.clock += dt.min(100.0) * speed as f64;
+        g.clock += dt.min(g.due.max(100.0)) * speed as f64;
         if g.hurry && (g.frames.len() >= 2 || g.complete) {
             g.hurry = false;
             if g.frames.len() >= 2 {
@@ -246,7 +248,9 @@ impl Live {
         let s = &g.frames[g.idx.min(g.frames.len() - 1)];
         let dur = s.dur.max(1) as f64;
         let left = if g.hurry { 4.0 } else { ((g.shown_at + dur - g.clock) / speed.max(0.01) as f64).max(1.0) };
-        Some(Current { n: s.n, frame: s.frame.clone(), next: (!one_still).then(|| Duration::from_micros((left * 1000.0) as u64)) })
+        let (n, frame) = (s.n, s.frame.clone());
+        g.due = if one_still { 0.0 } else { left };
+        Some(Current { n, frame, next: (!one_still).then(|| Duration::from_micros((left * 1000.0) as u64)) })
     }
 }
 
@@ -385,7 +389,7 @@ fn add(r: &mut Registry, cols: u16, rows: u16, speed: f32, src: Box<dyn Source>)
         rows,
         speed: AtomicU32::new(speed.to_bits()),
         epoch: AtomicU32::new(0),
-        inner: Mutex::new(Inner { frames: VecDeque::new(), complete: false, streaming: false, once: false, hurry: false, bytes: 0, next_n: 0, clock: 0.0, idx: 0, shown_at: 0.0, last: None, seen: None }),
+        inner: Mutex::new(Inner { frames: VecDeque::new(), complete: false, streaming: false, once: false, hurry: false, bytes: 0, next_n: 0, clock: 0.0, idx: 0, shown_at: 0.0, due: 0.0, last: None, seen: None }),
         cv: Condvar::new(),
         dead: AtomicBool::new(false),
         created: Instant::now(),
@@ -526,6 +530,37 @@ mod tests {
         assert_eq!(a.id, b.id);
         assert_eq!(get(a.id).unwrap().id, a.id);
         assert_eq!(parse_osc(&osc(a.id).as_bytes()[2..osc(a.id).len() - 1]), Some(a.id));
+    }
+
+    /// Un cuadro largo (una imagen que espera su turno) dura lo suyo aunque no se dibuje en el medio,
+    /// y con la pestaña atras el reloj no pasa del proximo.
+    #[test]
+    fn a_long_frame_ends_on_time() {
+        struct Turns(u32);
+        impl Source for Turns {
+            fn next(&mut self) -> Option<(Frame, u32)> {
+                self.0 += 1;
+                let mut f = Frame::new(10, 20);
+                f.px.fill(0xFF00_0000 | self.0);
+                Some((f, 14_000))
+            }
+            fn rewind(&mut self) -> bool {
+                true
+            }
+            fn repeats(&self) -> bool {
+                false
+            }
+        }
+        let l = create(1, 1, 1.0, Box::new(Turns(0))).unwrap();
+        wait_for(&l, |g| g.frames.len() >= 3);
+        let t = Instant::now();
+        assert_eq!(px(&l.current(t).unwrap()) & 0xFF, 1);
+        assert_eq!(px(&l.current(t + Duration::from_secs(13)).unwrap()) & 0xFF, 1);
+        let c = l.current(t + Duration::from_millis(14_010)).unwrap();
+        assert_eq!(px(&c) & 0xFF, 2);
+        assert!(c.next.unwrap() > Duration::from_secs(13));
+        assert_eq!(px(&l.current(t + Duration::from_secs(900)).unwrap()) & 0xFF, 3);
+        retire(l.id);
     }
 
     #[test]

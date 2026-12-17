@@ -450,10 +450,12 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
     // Cursor.
     let cur = content.cursor;
     let crow = cur.point.line.0 + offset;
+    r.cursor_cell = None;
     if crow >= 0 && (crow as usize) < rows && cur.shape != CursorShape::Hidden && v.search.is_none() {
         let i = crow as usize * cols + cur.point.column.0.min(cols - 1);
         let wide = term.grid()[cur.point].flags.contains(Flags::WIDE_CHAR) && cur.point.column.0 + 1 < cols;
         let targets: &[usize] = if wide { &[i, i + 1] } else { &[i] };
+        r.cursor_cell = Some((i % cols, crow as usize, wide));
         let text = resolve_color(&look.cursor.text_color, pal);
         // Sin foco: hueco (lo de siempre), igual que con foco (sin parpadear) o nada.
         let (shape, on) = match (v.focused, look.cursor.unfocused) {

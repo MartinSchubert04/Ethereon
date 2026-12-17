@@ -38,7 +38,7 @@ fn to_j(v: &Value) -> J {
     }
 }
 
-fn from_j(v: &J) -> Result<Value, String> {
+pub(crate) fn from_j(v: &J) -> Result<Value, String> {
     Ok(match v {
         J::Null => return Err("null is not a value here (leave the key out for the default)".into()),
         J::Bool(b) => Value::Bool(*b),

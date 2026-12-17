@@ -275,6 +275,11 @@ impl Style {
         self.effects.iter().any(|f| f.effect.animated() && f.strength > 0.0)
     }
 
+    /// Deja la imagen como esta.
+    fn plain(&self) -> bool {
+        self.mode == Mode::Pixels && self.colors == Colors::Full && self.effects.is_empty() && self.brightness == 0.0 && self.contrast == 1.0 && self.saturation == 1.0 && self.gamma == 1.0 && self.hue == 0.0 && !self.invert
+    }
+
     fn has(&self, e: Effect) -> Option<f32> {
         self.effects.iter().find(|f| f.effect == e && f.strength > 0.0).map(|f| f.strength)
     }
@@ -772,6 +777,11 @@ fn over(top: u32, under: u32) -> u32 {
 pub fn render(img: &Img, cols: usize, rows: usize, s: &Style, q: &Quantizer, t: u32) -> Frame {
     let mut out = Frame::new((cols * CW) as u32, (rows * CH) as u32);
     if cols == 0 || rows == 0 {
+        return out;
+    }
+    // Nada que cambiarle y ya del tamaño justo (los diseños): tal cual, sin pasar por el mapa.
+    if (img.w, img.h) == (out.w, out.h) && s.plain() {
+        out.px.copy_from_slice(&img.px);
         return out;
     }
     let (sw, sh) = s.mode.sub();

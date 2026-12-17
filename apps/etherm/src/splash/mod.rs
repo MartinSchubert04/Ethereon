@@ -4,10 +4,18 @@
 //! - `live.rs`: imagenes vivas (video, GIF, animaciones) que siguen moviendose en la grilla.
 //! - `style.rs`: de una imagen a un cuadro con estilo (pixeles, braille, ASCII, dithering, efectos).
 //! - `media.rs`: imagenes, GIF y video (WIC y Media Foundation); `gen.rs`: animaciones generadas.
+//! - `design.rs`: un splash hecho con archivos (`designs/<nombre>/design.json` y sus shaders);
+//!   `anim.rs`: sus imagenes (pasadas con transicion y shaders); `overlay.rs`: sus shaders sobre toda
+//!   la terminal; `fx.rs`: lo que los shaders tienen a mano; `check.rs`: `--check-design`.
 //! - `preview.rs`: la vista previa de settings, con la imagen que sigue andando al cambiar el estilo.
 //! - `info.rs`: los datos de las lineas tipo fastfetch; `fetch.rs`: presets, armado y `start`.
 
+mod anim;
 mod athanor;
+pub mod check;
+pub mod design;
+pub mod fx;
+pub mod overlay;
 pub mod fetch;
 pub mod live;
 pub mod media;

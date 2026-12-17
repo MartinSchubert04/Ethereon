@@ -231,6 +231,12 @@ struct App {
     frame_pending: bool,
     /// El timer de cuadros espera el proximo cuadro de una imagen viva (la salida nueva lo adelanta).
     live_armed: bool,
+    /// El proximo cuadro es solo del overlay (splash/overlay.rs): la terminal no se arma de nuevo.
+    over_only: bool,
+    /// Cuando le toca cambiar a la imagen viva que se vio en el ultimo cuadro.
+    live_at: Option<Instant>,
+    /// El aviso que se muestra es de un overlay que no anda.
+    over_notice: bool,
     /// Las constantes del ultimo cuadro: con `cells` y `quads` alcanzan para volver a presentarlo
     /// sin armarlo (el repuesto al mostrarse, ver `show_frame`).
     last_consts: Option<Consts>,
@@ -332,6 +338,7 @@ impl App {
             self.render();
         } else if !self.frame_pending || self.live_armed {
             self.live_armed = false;
+            self.over_only = false;
             self.frame_pending = true;
             let wait = match open {
                 Some(d) if since >= self.interval => PAINT_WAIT - d,
@@ -345,10 +352,14 @@ impl App {
         }
     }
 
-    /// Una imagen viva (splash/live.rs) se vio en este cuadro: el proximo cuadro cuando le toque
-    /// cambiar. Solo con la ventana visible (el repuesto oculto no anima).
+    /// Una imagen viva (splash/live.rs) se vio en este cuadro, o hay un overlay: el proximo cuadro
+    /// cuando le toque cambiar al primero. Solo con la ventana visible (el repuesto oculto no anima).
     fn arm_live(&mut self) {
-        let Some(due) = self.renderer.live_due else { return };
+        self.renderer.over.focused = self.focused;
+        let live = self.live_at.map(|t| t.saturating_duration_since(Instant::now()));
+        let over = self.renderer.over.due();
+        let Some(due) = [live, over].into_iter().flatten().min() else { return };
+        self.over_only = live.is_none_or(|l| l > due);
         if self.frame_pending || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
             return;
         }
@@ -359,6 +370,62 @@ impl App {
         unsafe {
             let _ = SetWaitableTimer(self.frame_timer, &due, 0, None, None, false);
         }
+    }
+
+    /// El timer de cuadros.
+    pub(crate) fn on_frame(&mut self) {
+        if !self.frame_pending {
+            return;
+        }
+        if self.live_armed && self.over_only {
+            if let Some(e) = self.embed.as_mut().filter(|e| e.orphan || !e.visible) {
+                // Sigue cuando se vea.
+                e.stale = true;
+                self.frame_pending = false;
+                return;
+            }
+            if unsafe { IsIconic(self.hwnd) }.as_bool() {
+                self.frame_pending = false;
+                return;
+            }
+            // Sin tocar `last_frame`: el eco de una tecla no espera por esto.
+            if self.renderer.draw_over(&self.quads).is_ok_and(|done| done) {
+                self.frame_pending = false;
+                self.live_armed = false;
+                self.arm_live();
+                return;
+            }
+        }
+        self.render();
+    }
+
+    /// Que el overlay sea el que pide la config, con los archivos como estan ahora.
+    fn sync_overlay(&mut self) {
+        // Por software (WARP, los primeros cuadros o una PC sin placa) no: cada cuadro es caro.
+        if self.renderer.warp || self.embed.as_ref().is_some_and(|e| e.orphan || !e.visible) {
+            return;
+        }
+        let dev = self.renderer.device.clone();
+        let r = match splash::overlay::chosen(&self.cfg) {
+            Ok(dir) => self.renderer.over.sync(&dev, dir, &self.style.palette),
+            Err(e) => {
+                let off = self.renderer.over.sync(&dev, None, &self.style.palette);
+                (off.is_some() || !self.over_notice).then_some(Err(e))
+            }
+        };
+        match r {
+            None => return,
+            Some(Err(e)) => {
+                self.set_notice(Some(e.lines().next().unwrap_or("Overlay").to_string()));
+                self.over_notice = true;
+            }
+            Some(Ok(())) if self.over_notice => {
+                self.set_notice(None);
+                self.over_notice = false;
+            }
+            Some(Ok(())) => {}
+        }
+        self.render();
     }
 
     fn render(&mut self) {
@@ -403,10 +470,11 @@ impl App {
                 self.renderer.clear_glyphs();
                 view::build(&mut emu, &mut self.renderer, &mut t.v, &pal, &mut self.cells);
             }
+            self.renderer.over.prompt(emu.at_prompt);
             (emu.term.grid().history_size(), emu.term.grid().display_offset())
         };
         self.after_output();
-        self.arm_live();
+        self.live_at = self.renderer.live_due.map(|d| Instant::now() + d);
 
         let m = self.metrics();
         let now = Instant::now();
@@ -472,6 +540,7 @@ impl App {
         }
 
         self.last_consts = Some(consts);
+        self.renderer.place_over(&consts, self.dpi as f32 / 96.0);
         let drawn = self.renderer.draw(&self.cells, &consts, &self.quads);
         if drawn.is_ok() {
             trace::frame_presented();
@@ -492,6 +561,7 @@ impl App {
                 eprintln!("render: {e}");
             }
         }
+        self.arm_live();
         self.hud.frames += 1;
         self.hud.frame_time += t0.elapsed();
     }
@@ -1022,6 +1092,7 @@ impl App {
     /// busqueda este abierta), despues la busqueda, despues el resto de los atajos (keys.rs) y lo
     /// que queda va a la shell.
     fn on_key(&mut self, vk: u16) -> bool {
+        self.renderer.over.typed();
         if !self.focused {
             self.sync_focus();
         }
@@ -1201,6 +1272,7 @@ impl App {
     }
 
     fn on_button(&mut self, button: u8, down: bool, x: i32, y: i32) {
+        self.renderer.over.mouse(x, y, (button == 0).then_some(down));
         // Se solto una pestaña que se estaba arrastrando (tabdrag.rs), donde sea.
         if button == 0 && !down && self.tab_drag_end() {
             self.render();
@@ -1270,6 +1342,7 @@ impl App {
 
     fn on_move(&mut self, x: i32, y: i32) {
         self.mouse.pos = (x, y);
+        self.renderer.over.mouse(x, y, None);
         if self.tab_drag_move(x) {
             return;
         }
@@ -1405,6 +1478,7 @@ impl App {
                 if dirty {
                     self.render();
                 }
+                self.sync_overlay();
                 // etherm.toml y lo que nombra (athanor, un esquema): ~15 µs por archivo.
                 let st = self.watch.stamp();
                 if st != self.stamp {
@@ -2400,6 +2474,14 @@ fn run() -> Result<(), String> {
         config::json::refresh(&dir, &cfg);
         return Ok(());
     }
+    // --check-design <nombre|carpeta>: prueba un diseño de splash y overlay (splash/check.rs). El
+    // resultado es el codigo de salida: sin cuadros de dialogo.
+    if let Some(i) = args.iter().position(|a| a == "--check-design") {
+        let l = loaded(&mut loading);
+        let (text, ok) = splash::check::run(&args[i + 1..], &l.cfg, &l.style);
+        os::print(&text);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     // Paquete D: --connect-profile / --disconnect-profile [--yes], --shell-sample <archivo> (shell::cli).
     if let Some(r) = shell::cli(&args) {
         return r;
@@ -2590,6 +2672,9 @@ fn run() -> Result<(), String> {
         next_spare,
         frame_pending: false,
         live_armed: false,
+        over_only: false,
+        live_at: None,
+        over_notice: false,
         last_consts: None,
         last_frame: Instant::now(),
         interval: refresh_interval(hwnd),
@@ -2660,11 +2745,7 @@ fn run() -> Result<(), String> {
         loop {
             let r = MsgWaitForMultipleObjectsEx(Some(&[frame_timer]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if r == WAIT_OBJECT_0 {
-                with_app_for(hwnd, |a| {
-                    if a.frame_pending {
-                        a.render();
-                    }
-                });
+                with_app_for(hwnd, |a| a.on_frame());
             }
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {

@@ -1,0 +1,74 @@
+{
+  "name": "Ethereon",
+  "about": "Old engravings that turn to dust and settle into the next one, next to the clock, the sky and the machine. A cat lives at the bottom of the terminal.",
+  "colors": {
+    "ink":    ["athanor:barfg",  "#BAA67F"],
+    "amber":  ["athanor:active", "#FBB829"],
+    "cream":  ["athanor:fg",     "#FCE8C3"],
+    "soft":   ["athanor:dim",    "#918175"],
+    "rule":   ["athanor:border", "#3C3A36"],
+    "green":  ["athanor:terra",  "#8F9A5A"],
+    "verdigris": ["athanor:aqua", "#7AA08C"]
+  },
+  "splash": {
+    "min": [120, 43],
+    "cursor": 42,
+    "layers": [
+      {
+        "type": "image", "at": [1, 1], "size": [64, 40],
+        "images": ["~/.config/athanor/splash/*.six", "images"],
+        "tint": "ink",
+        "hold": 14, "move": 3, "order": "shuffle",
+        "transition": "dust",
+        "params": { "HOT": "amber", "REACH": 1.0 }
+      },
+      { "type": "line", "at": [68, 1], "length": 40, "color": "rule" },
+
+      { "type": "sigil", "at": [71, 4], "color": "amber" },
+      { "at": [87, 5], "color": "soft", "text": ["{title.host}", "host sigil, from", "SHA256:{athanor.sigil}"] },
+      { "type": "big", "at": [71, 14], "color": "cream", "text": "{time.h}:{time.minute}" },
+      { "at": [71, 25], "color": "cream", "bold": true, "text": "{date.weekday}, the {date.day-ordinal} of {date.month-name}" },
+      { "at": [71, 26], "color": "amber", "text": "Day of {planet.day}, hour of {planet.hour}" },
+      { "at": [71, 27], "color": "soft", "text": "{athanor.moon}" },
+      { "type": "image", "at": [71, 32], "size": [40, 5], "image": "wordmark.png", "tint": "ink" },
+      { "at": [71, 38], "color": "soft", "text": "every host, one vault" },
+
+      { "type": "line", "at": [120, 1], "length": 40, "color": "rule", "from": [162, 0] },
+      {
+        "at": [123, 4], "from": [162, 0], "width": 40, "wrap": true, "lines": 6, "color": "cream",
+        "text": ["{#amber}~ {athanor.folder} ~", "{athanor.room} A terminal hums here.", "{#soft}Obvious exits: {athanor.exits}"]
+      },
+      {
+        "at": [123, 10], "from": [162, 0], "width": 40, "color": "cream",
+        "text": [
+          "{#amber}Race    {#cream}{os.name}",
+          "{#amber}Kernel  {#cream}{kernel.version}",
+          "{#amber}Class   {#cream}{shell.name} {shell.version}",
+          "{#amber}Vessel  {#cream}{cpu.name}",
+          "{#amber}Str     {#cream}{cpu.threads} threads",
+          "{#amber}Sight   {#cream}{gpu.name}",
+          "{#amber}Mind    {#cream}{athanor.memory}",
+          "{#amber}Pack    {#cream}{packages.count} items",
+          "{#amber}Awake   {#cream}{athanor.awake}"
+        ]
+      },
+      { "at": [123, 22], "from": [162, 0], "color": "amber", "text": ["{athanor.sun}", "Luna", "Terra", "Aqua"] },
+      { "type": "bar", "at": [131, 22], "from": [162, 0], "value": "sun", "color": "amber", "rest": "rule" },
+      { "type": "bar", "at": [131, 23], "from": [162, 0], "value": "moon", "color": "cream", "rest": "rule" },
+      { "type": "bar", "at": [131, 24], "from": [162, 0], "value": "disk", "color": "green", "rest": "rule" },
+      { "type": "bar", "at": [131, 25], "from": [162, 0], "value": "memory", "color": "verdigris", "rest": "rule" },
+      { "at": [148, 22], "from": [162, 0], "color": "soft", "text": ["{athanor.light} {athanor.course}", "lit {moon.lit}", "disk {athanor.disk}", "mem {athanor.load}"] },
+      {
+        "at": [123, 28], "from": [162, 0], "color": "soft", "width": 40,
+        "text": ["The card of the day", "{#bold}{#cream}{card.number}  {card.name}", "{#amber}{card.attribution}{#soft} - {card.meaning}"]
+      }
+    ]
+  },
+  "overlay": {
+    "shader": "cat.hlsl",
+    "images": "cat.png",
+    "fps": 30,
+    "state": 4,
+    "params": { "INK": "ink", "EYE": "amber", "DOT": 2, "SPEED": 24 }
+  }
+}

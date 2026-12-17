@@ -171,6 +171,23 @@ pub struct Shown {
     pub zoom: f32,
 }
 
+/// Las opciones de texto que se eligen de una lista que cambia (perfiles, diseños).
+pub fn picks(key: &str) -> bool {
+    matches!(key, "profiles.default" | "splash.design" | "splash.overlay")
+}
+
+/// Elegir un diseño es usarlo: el preset pasa a ser ese (y sacarlo lo deja en `auto`).
+fn follow_design(key: &str, c: &mut Config) {
+    use config::sections::splash::Preset;
+    if key == "splash.design" {
+        if !c.splash.design.is_empty() {
+            c.splash.preset = Preset::Design;
+        } else if c.splash.preset == Preset::Design {
+            c.splash.preset = Preset::Auto;
+        }
+    }
+}
+
 /// La vista previa del splash: el ultimo que llego y el pedido en curso. Se pide uno por vez y al
 /// llegar se pide otro si la config ya es otra, asi un deslizador se ve mientras se mueve.
 #[derive(Default)]
@@ -183,6 +200,9 @@ pub struct SplashView {
     state: std::sync::Arc<std::sync::Mutex<preview::State>>,
     rx: Option<std::sync::mpsc::Receiver<preview::Shot>>,
     sent: Option<(Config, config::Style, Option<String>, String, usize, usize)>,
+    /// Los archivos del diseño que se ve (`design::stamp`): al guardarlos se arma de nuevo.
+    stamp: u64,
+    looked: Option<Instant>,
     replay: bool,
     emu: Option<(crate::emu::Emu, crate::view::ViewState)>,
     /// Con que prompt se armo `emu`.
@@ -713,7 +733,11 @@ impl App {
     fn set_row(&mut self, tag: &str, target: &Target, v: Option<Value>) {
         let t = target.clone();
         let key = t.setting().key;
-        self.commit(tag, move |c| t.set(c, v).map_err(|e| format!("{key}: {e}")));
+        self.commit(tag, move |c| {
+            t.set(c, v).map_err(|e| format!("{key}: {e}"))?;
+            follow_design(key, c);
+            Ok(())
+        });
         // El atajo global elegido aca gana sobre el archivo viejo `hotkey` (se renombra).
         if key == "hotkey.combo" {
             if let Some(dir) = config::config_dir() {
@@ -925,7 +949,7 @@ impl App {
                     }
                     Kind::Choice(_) | Kind::Scheme | Kind::Font if left || right => self.step_choice(i, target, *kind, if left { -1 } else { 1 }),
                     Kind::Choice(_) | Kind::Scheme | Kind::Font if enter || space => self.open_list(i),
-                    Kind::Text if target.setting().key == "profiles.default" && (enter || space) => self.open_list(i),
+                    Kind::Text if picks(target.setting().key) && (enter || space) => self.open_list(i),
                     Kind::Int { .. } | Kind::Float { .. } if left || right => {
                         let k = if m.shift { 10.0 } else { 1.0 } * if left { -1.0 } else { 1.0 };
                         self.step_number(target, *kind, k);
@@ -1691,6 +1715,12 @@ impl App {
                 let cfg = self.base_cfg();
                 crate::pty::profiles(&cfg).into_iter().map(|p| item(Value::Str(p.id.clone()), p.name, p.id)).collect()
             }
+            // Los diseños que hay en su carpeta.
+            Kind::Text if picks(target.setting().key) => {
+                let first: &[(&str, &str, &str)] = if target.setting().key == "splash.overlay" { &[("auto", "Auto", "the design's"), ("off", "Off", "")] } else { &[("", "None", "")] };
+                let fixed = first.iter().map(|(v, l, h)| item(Value::Str(v.to_string()), l.to_string(), h.to_string()));
+                fixed.chain(crate::splash::design::list().into_iter().map(|n| item(Value::Str(n.clone()), n, String::new()))).collect()
+            }
             _ => choices(Some(target.setting()), kind).into_iter().map(|(v, l)| {
                 let hint = v.as_str().unwrap_or("").to_string();
                 item(v, l, hint)
@@ -1722,7 +1752,7 @@ impl App {
         let sel = items.iter().position(|it| it.value == cur || (it.value.is_none() && cur.is_none())).unwrap_or(0);
         let before = self.cfg.clone();
         // Las del splash se ven en su vista previa.
-        let preview = matches!(kind, Kind::Scheme | Kind::Font) || matches!(kind, Kind::Choice(_)) && target.setting().section == Section::Splash;
+        let preview = matches!(kind, Kind::Scheme | Kind::Font) || (matches!(kind, Kind::Choice(_)) || picks(target.setting().key)) && target.setting().section == Section::Splash;
         let d = self.drawer.as_mut().unwrap();
         d.popup = Some(Popup::List { row, sel, scroll: sel.saturating_sub(4), items, filter: TextField::default(), preview, before });
         self.render();
@@ -1762,6 +1792,7 @@ impl App {
         let Some(RowKind::Edit { target, .. }) = d.rows.get(*row).map(|r| r.kind.clone()) else { return };
         let mut cfg = self.edits.as_ref().map(|e| e.committed.clone()).unwrap_or_else(|| before.clone());
         if target.set(&mut cfg, items.get(*sel).and_then(|i| i.value.clone())).is_ok() {
+            follow_design(target.setting().key, &mut cfg);
             self.show_cfg(cfg);
         }
     }
@@ -2193,7 +2224,8 @@ impl App {
                         self.row_action_key(input::VK_SPACE, Mods::default());
                     }
                     Some(RowKind::Edit { kind: Kind::Features, .. }) => self.open_list(i),
-                    Some(RowKind::Edit { kind: Kind::Text | Kind::Path | Kind::Regex | Kind::FontList | Kind::Int { .. } | Kind::Float { .. }, ref target }) if target.setting().key != "profiles.default" => self.start_edit(i),
+                    Some(RowKind::Edit { kind: Kind::Text, ref target }) if picks(target.setting().key) => self.open_list(i),
+                    Some(RowKind::Edit { kind: Kind::Text | Kind::Path | Kind::Regex | Kind::FontList | Kind::Int { .. } | Kind::Float { .. }, ref target }) if !picks(target.setting().key) => self.start_edit(i),
                     Some(RowKind::Send(_)) => self.start_edit(i),
                     Some(RowKind::SegField { field: SegField::Template | SegField::Foreground | SegField::Background, .. }) => self.start_edit(i),
                     Some(RowKind::Binding(_)) => {
@@ -2568,6 +2600,14 @@ impl App {
         let v = d.splash.get_or_insert_with(SplashView::default);
 
         let key = (cfg, style, cwd, shell.profile.clone(), cols, rows);
+        // Solo lo mira un cuadro cada tanto: con algo moviendose son 60 por segundo.
+        if v.looked.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) && crate::splash::fetch::chosen(&key.0) == config::sections::splash::Preset::Design {
+            v.looked = Some(Instant::now());
+            let stamp = crate::splash::design::find(&key.0.splash.design).map(|d| crate::splash::design::stamp(&d)).unwrap_or(0);
+            if std::mem::replace(&mut v.stamp, stamp) != stamp {
+                v.sent = None;
+            }
+        }
         if v.rx.is_none() && (v.replay || v.sent.as_ref() != Some(&key)) {
             let dir = key.2.as_ref().map(std::path::PathBuf::from);
             if let Some(want) = crate::splash::fetch::Want::new(&key.0, &key.1, &shell, dir.as_deref(), cols as u16, rows as u16) {

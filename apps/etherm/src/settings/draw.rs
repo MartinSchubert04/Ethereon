@@ -689,7 +689,7 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
                         p.text_max(r, &text, FS, &face, tx, cy, x + ww - 24.0 - tx, OPAQUE | if auto { th.c.text3 } else { th.c.text });
                         p.icon(r, Icon::ChevronDown, 13.0, x + ww - 12.0, cy, OPAQUE | th.c.text3);
                     }
-                    Kind::Text if target.setting().key == "profiles.default" => {
+                    Kind::Text if super::picks(target.setting().key) => {
                         let ww = 196.0;
                         let x = ctl_r - ww;
                         cl = x;
@@ -698,7 +698,13 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
                             hits.push((Hit::Ctl(i), v));
                         }
                         let id = target.get(cx.cfg).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-                        let name = crate::pty::profiles(cx.cfg).into_iter().find(|p| p.id == id).map(|p| p.name).unwrap_or(id);
+                        let name = match (target.setting().key, id.as_str()) {
+                            ("profiles.default", _) => crate::pty::profiles(cx.cfg).into_iter().find(|p| p.id == id).map(|p| p.name).unwrap_or(id),
+                            (_, "") => "None".into(),
+                            (_, "auto") => "Auto".into(),
+                            (_, "off") => "Off".into(),
+                            _ => id,
+                        };
                         p.text_max(r, &name, FS, &Face::Regular, x + 8.0, cy, ww - 32.0, OPAQUE | th.c.text);
                         p.icon(r, Icon::ChevronDown, 13.0, x + ww - 12.0, cy, OPAQUE | th.c.text3);
                     }

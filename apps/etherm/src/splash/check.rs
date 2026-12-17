@@ -1,0 +1,300 @@
+//! `etherm --check-design <nombre|carpeta> [--size 164x46] [--at 0,14.5,15.5] [--out carpeta]`: prueba
+//! un diseño (design.rs) sin abrir ninguna ventana. Dice todos los problemas del JSON y de los shaders
+//! (con su linea), cuanto tarda cada cuadro y, con `--out`, deja una foto de la terminal en cada
+//! segundo de `--at`, dibujada con el renderer de verdad: el splash, un prompt y el overlay.
+//!
+//! Es como se arma un diseño sin verlo en vivo (Claude), y conviene pasarlo antes de usar uno: un
+//! shader que se cuelga se lleva puesto a este proceso y no a las pestañas.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use windows::core::{Interface, Result, HSTRING};
+use windows::Win32::Foundation::GENERIC_WRITE;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::{CoCreateInstance, IStream, CLSCTX_INPROC_SERVER};
+
+use super::design::{self, Design};
+use super::fetch::{MediaPlan, Src};
+use super::live::{self, Frame, Live, Source};
+use super::style::Img;
+use super::{fetch, info, media, overlay};
+use crate::config::{Config, Style};
+use crate::render::{Consts, GpuCell, Kind, Renderer};
+
+/// Guarda una imagen (BGRA premultiplicado) como PNG.
+pub fn save_png(path: &Path, img: &Img) -> Result<()> {
+    media::com();
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let s = f.CreateStream()?;
+        s.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)?;
+        let e = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        e.Initialize(&s.cast::<IStream>()?, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        e.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.ok_or_else(windows::core::Error::empty)?;
+        frame.Initialize(None)?;
+        frame.SetSize(img.w, img.h)?;
+        let bytes = std::slice::from_raw_parts(img.px.as_ptr() as *const u8, img.px.len() * 4);
+        let bmp = f.CreateBitmapFromMemory(img.w, img.h, &GUID_WICPixelFormat32bppPBGRA, img.w * 4, bytes)?;
+        frame.WriteSource(&bmp, std::ptr::null())?;
+        frame.Commit()?;
+        e.Commit()
+    }
+}
+
+/// Una imagen del splash con el reloj a mano.
+struct Reel {
+    src: Box<dyn Source>,
+    now: Option<Frame>,
+    /// Hasta cuando dura el cuadro de ahora (ms).
+    until: u64,
+    frames: u32,
+    cost: Duration,
+}
+
+impl Reel {
+    fn seek(&mut self, ms: u64) {
+        while self.now.is_none() || self.until <= ms {
+            let t = Instant::now();
+            let Some((f, d)) = self.src.next() else { break };
+            self.cost += t.elapsed();
+            self.frames += 1;
+            self.until += d.max(1) as u64;
+            self.now = Some(f);
+        }
+    }
+}
+
+/// Un cuadro quieto.
+struct Still(Option<Frame>);
+
+impl Source for Still {
+    fn next(&mut self) -> Option<(Frame, u32)> {
+        self.0.take().map(|f| (f, 1000))
+    }
+    fn rewind(&mut self) -> bool {
+        false
+    }
+}
+
+struct Args {
+    design: String,
+    cols: u16,
+    rows: u16,
+    at: Vec<f64>,
+    out: Option<PathBuf>,
+}
+
+fn parse(args: &[String]) -> std::result::Result<Args, String> {
+    const USE: &str = "etherm --check-design <name or folder> [--size 164x46] [--at 0,14.5,15.5] [--out folder]";
+    let mut a = Args { design: String::new(), cols: 164, rows: 46, at: vec![0.0], out: None };
+    let mut it = args.iter();
+    while let Some(x) = it.next() {
+        let mut val = || it.next().ok_or_else(|| format!("{x} needs a value.\n{USE}"));
+        match x.as_str() {
+            "--size" => {
+                let v = val()?;
+                let (c, r) = v.split_once('x').and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?))).ok_or_else(|| format!("--size {v}: columns x rows, like 164x46"))?;
+                (a.cols, a.rows) = (c, r);
+            }
+            "--at" => {
+                let v = val()?;
+                a.at = v.split(',').map(|s| s.trim().parse::<f64>().ok().filter(|n| (0.0..=3600.0).contains(n))).collect::<Option<_>>().ok_or_else(|| format!("--at {v}: seconds, like 0,14.5"))?;
+                a.at.sort_by(f64::total_cmp);
+            }
+            "--out" => a.out = Some(PathBuf::from(val()?)),
+            s if !s.starts_with("--") && a.design.is_empty() => a.design = s.to_string(),
+            s => return Err(format!("Unknown option {s}.\n{USE}")),
+        }
+    }
+    if a.design.is_empty() {
+        return Err(format!("{USE}\nDesigns: {}", design::list().join(", ")));
+    }
+    if !(10..=400).contains(&a.cols) || !(4..=200).contains(&a.rows) {
+        return Err("--size: from 10x4 to 400x200".into());
+    }
+    Ok(a)
+}
+
+/// Lo que dice el chequeo y si esta bien.
+pub fn run(args: &[String], cfg: &Config, look: &Style) -> (String, bool) {
+    let a = match parse(args) {
+        Ok(a) => a,
+        Err(e) => return (format!("{e}\n"), false),
+    };
+    let mut log = String::new();
+    let ok = check(&a, cfg, look, &mut log).unwrap_or_else(|e| {
+        let _ = writeln!(log, "error   {e}");
+        false
+    });
+    let _ = writeln!(log, "{}", if ok { "OK" } else { "Not OK: the splash or the overlay will not show." });
+    (log, ok)
+}
+
+fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result::Result<bool, String> {
+    let dir = design::find(&a.design).ok_or_else(|| format!("no design {:?} (a name in {}, or a folder with a {})", a.design, design::home().unwrap_or_default().display(), design::FILE))?;
+    let _ = writeln!(log, "design  {}", dir.display());
+    let pal = &look.palette;
+    let (d, mut issues) = Design::load(&dir, pal).map_err(|e| e.to_string())?;
+    let shell = crate::pty::for_profile(cfg, &cfg.profiles.default).or_else(|_| crate::pty::resolve(&[]))?;
+    let mut ctx = info::Ctx::read(&shell.program, &shell.name, &std::env::current_dir().unwrap_or_default());
+    (ctx.font, ctx.font_pt) = (look.fonts.first().cloned().unwrap_or_default(), look.size_pt);
+
+    // Todas las imagenes, en el orden en que se piden.
+    let mut plans: Vec<MediaPlan> = Vec::new();
+    let first = design::build(&d, &ctx, a.cols, a.rows, &mut |m, _, _| {
+        plans.push(m.clone());
+        None
+    });
+    issues.extend(first.issues.into_iter().filter(|i| i.text != "could not be read"));
+    let (_, over) = design::overlays(&d);
+    issues.extend(over);
+    for i in &issues {
+        let _ = writeln!(log, "{} {i}", if i.error { "error  " } else { "warning" });
+    }
+    let mut ok = !issues.iter().any(|i| i.error);
+    for p in &plans {
+        if let Src::Design(s) = &p.src {
+            if s.code.is_some() {
+                if let Err(e) = s.compile() {
+                    ok = false;
+                    let _ = writeln!(log, "error   {e}");
+                }
+            }
+        }
+    }
+    let built = match overlay::build(&d) {
+        Ok(b) => b,
+        Err(e) => {
+            if !issues.iter().any(|i| i.to_string() == e) {
+                let _ = writeln!(log, "error   {e}");
+            }
+            return Ok(false);
+        }
+    };
+    if !ok {
+        return Ok(false);
+    }
+    if d.root.contains_key("splash") && (a.cols < first.min.0 || a.rows < first.min.1) {
+        let _ = writeln!(log, "warning the splash needs a window of {}x{}: nothing at {}x{}", first.min.0, first.min.1, a.cols, a.rows);
+    }
+
+    // El renderer de verdad, sobre una textura.
+    let gpu = |e: windows::core::Error| format!("Direct3D: {}", e.message());
+    crate::view::set_look(cfg);
+    let mut r = Renderer::prepare(look, 96, Kind::Gpu).and_then(|p| p.offscreen()).map_err(gpu)?;
+    let m = r.metrics();
+    let pad = 8u32;
+    let (w, h) = (a.cols as u32 * m.cell_w + pad * 2, a.rows as u32 * m.cell_h + pad * 2);
+    r.canvas(w, h).map_err(gpu)?;
+    r.over.clock = Some(0.0);
+    r.over.install(&r.device.clone(), &built, pal).map_err(gpu)?;
+
+    let mut reels: Vec<Reel> = plans.iter().map(|p| Reel { src: fetch::frames(p), now: None, until: 0, frames: 0, cost: Duration::ZERO }).collect();
+    let mut over_cost = (Duration::ZERO, 0u32);
+    let mut clock = 0.0f64;
+    let mut cells: Vec<GpuCell> = Vec::new();
+    for &t in &a.at {
+        let mut n = 0;
+        for x in &mut reels {
+            x.seek((t * 1000.0) as u64);
+        }
+        let mut stills: Vec<Arc<Live>> = Vec::new();
+        let b = design::build(&d, &ctx, a.cols, a.rows, &mut |_, c, rw| {
+            let f = reels.get(n)?.now.as_ref().map(|f| Frame { w: f.w, h: f.h, px: f.px.clone() });
+            n += 1;
+            let l = live::create(c, rw, 1.0, Box::new(Still(f)))?;
+            if !l.ready(Duration::from_secs(5)) {
+                return None;
+            }
+            stills.push(l.clone());
+            Some(l)
+        });
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let shared = Arc::new(crate::emu::Shared::new(pal.clone()));
+        let mut emu = crate::emu::Emu::new(a.cols as usize, a.rows as usize, crate::emu::Listener { tx, shared });
+        emu.feed(&b.bytes.unwrap_or_default());
+        emu.feed(&crate::settings::sample::prompt_only(None, None));
+        let mut v = crate::view::ViewState { focused: true, cursor_on: true, link: None, search: None, highlighter: None, hud: None, message: None, notice: None, hints: None };
+        for _ in 0..2 {
+            crate::view::build(&mut emu, &mut r, &mut v, pal, &mut cells);
+            if !r.atlas_full {
+                break;
+            }
+            r.clear_glyphs();
+        }
+        let consts = Consts {
+            cell: [m.cell_w, m.cell_h],
+            origin: [pad, pad],
+            grid: [a.cols as u32, a.rows as u32],
+            zoom: 1.0,
+            atlas_cols: r.atlas_cols(),
+            bg: pal.bg,
+            img_cell: [crate::emu::IMAGE_CELL.0, crate::emu::IMAGE_CELL.1],
+            underline: [m.underline_pos, m.underline_thick],
+            cursor: pal.cursor,
+            scroll_color: pal.dim,
+            ..Default::default()
+        };
+        r.place_over(&consts, 1.0);
+        // El overlay, cuadro por cuadro hasta ese segundo (lo que recuerda depende de eso).
+        while r.over.active() && clock + 1.0 / 30.0 < t {
+            clock += 1.0 / 30.0;
+            r.over.clock = Some(clock);
+            let s = Instant::now();
+            if !r.over.ready(w, h) {
+                r.draw(&cells, &consts, &[]).map_err(gpu)?;
+            } else {
+                r.draw_over(&[]).map_err(gpu)?;
+            }
+            if over_cost.1 % 30 == 29 {
+                // Que la placa no junte trabajo sin fin.
+                r.finish();
+            }
+            over_cost = (over_cost.0 + s.elapsed(), over_cost.1 + 1);
+        }
+        clock = t;
+        r.over.clock = Some(clock);
+        r.draw(&cells, &consts, &[]).map_err(gpu)?;
+        if let Some(out) = &a.out {
+            std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+            let path = out.join(format!("{}-{t:.2}s.png", dir.file_name().unwrap_or_default().to_string_lossy()));
+            let img = r.read_back().map_err(gpu)?;
+            save_png(&path, &img).map_err(|e| format!("{}: {}", path.display(), e.message()))?;
+            let _ = writeln!(log, "picture {}", path.display());
+        }
+        for l in stills {
+            live::retire(l.id);
+        }
+    }
+    if let Some(p) = super::anim::problem() {
+        let _ = writeln!(log, "error   {p}");
+        ok = false;
+    }
+    for (i, x) in reels.iter().enumerate() {
+        if x.frames > 1 {
+            let _ = writeln!(log, "image {i}: {} frames, {:.2} ms each", x.frames, x.cost.as_secs_f64() * 1000.0 / x.frames as f64);
+        }
+    }
+    if over_cost.1 > 0 {
+        let _ = writeln!(log, "overlay: {} frames, {:.2} ms each", over_cost.1, over_cost.0.as_secs_f64() * 1000.0 / over_cost.1 as f64);
+    }
+    Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_its_options() {
+        let p = |s: &str| parse(&s.split(' ').map(str::to_string).collect::<Vec<_>>());
+        let a = p("cat --size 120x30 --at 3,1.5 --out x").unwrap();
+        assert_eq!((a.design.as_str(), a.cols, a.rows, a.at), ("cat", 120, 30, vec![1.5, 3.0]));
+        assert!(p("cat --size 120").is_err() && p("--out").is_err() && p("cat --nope").is_err() && p("cat --size 2x2").is_err());
+    }
+}

@@ -93,6 +93,9 @@ impl App {
         }
         // Un comando largo que termino sin que se lo mire.
         let n = self.cfg.commands.notify_after_s;
+        if let (Some((code, _)), true) = (done, active) {
+            self.renderer.over.finished(code);
+        }
         if let Some((_, took)) = done {
             if n > 0 && took >= Duration::from_secs(n as u64) && (!self.focused || !active) {
                 self.flash_taskbar_always();

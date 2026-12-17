@@ -102,13 +102,22 @@ Phase 5 (December 2026): Etherm inside Ethereon. Design, protocol and gaps in
   shell (`reparent`, 8 ms). Ethereon's overlays cut holes in the panes, its shortcuts are forwarded.
 - Ethereon no longer opens a separate Etherm window: standalone Etherm is its own exe.
 
+Phase 6 (December 2026): designs, so a new look needs no release. How to write them in
+[etherm-designs.md](etherm-designs.md).
+
+- A design is a folder (`design.json`, images, HLSL): the splash in layers, images that change with a
+  transition drawn by a shader, and shaders over the whole terminal. Edits show in the open tabs.
+- First one: [`apps/etherm/designs/ethereon`](../apps/etherm/designs/ethereon), athanor's layout with
+  engravings that turn to dust into the next one, and a cat that lives at the bottom of the terminal.
+- `etherm --check-design` draws one to PNG files and lists its problems without opening a window.
+
 | Next | Notes |
 |---|---|
 | Test | Use it as the main PowerShell for a day: typing feel, tabs, search, zoom, `theme`, `etherm wsl` with vim / htop, the hotkey with `etherm --resident`. Decide whether to keep the spare at logon (~310 MB) |
 | The other machine | The work notebook's profile and `splash.ps1` have the phase 2 changes, not phase 3's (Math fix, `shell_integration`, the Etherm cache fix for oh-my-posh's session id). Phase 4: press "Connect to my profile" in Etherm's settings there |
 | Startup leftovers | The spare's memory (~310 MB, not trimmed); fewer WARP frames before the switch (the prompt arrives 18 ms later with WARP); oh-my-posh cost per prompt; EcoQoS still on `oh-my-posh.exe` |
 | Embed leftovers | The `focus` op and focus restored by Windows not checked on screen; square corners under the pane; Etherm background is its own theme; panes not dimmed behind dialog backdrops; not tested: workspaces with Etherm members, session restore after an update, mixed-DPI monitors; GPU reset not recovered in panes |
-| Settings leftovers | No slide animation for the dropdown; no folder picker for start folders; prompt segment edits are not in undo; a custom prompt costs ~100 ms at startup (a second `oh-my-posh init`); background image and custom shaders not built |
+| Settings leftovers | No slide animation for the dropdown; no folder picker for start folders; prompt segment edits are not in undo; a custom prompt costs ~100 ms at startup (a second `oh-my-posh init`); background image not built (an overlay shader can draw one) |
 | Later | SSH hosts from the vault (through Ethereon, never a credential to Etherm), tab context menu, splits, default terminal (`ITerminalHandoff`), IME position, UI Automation, splash image stripes when narrowing (reflow) |
 | Releases | Ethereon's installer (`v*`, `desktop.yml`) ships `etherm.exe` next to `ethereon.exe`; `etherm-v*` tags (`etherm.yml`) publish `Etherm-X.Y.Z-setup.exe` (NSIS, `apps/etherm/installer`) and a portable zip, never marked as the repo's latest release (Ethereon's updater reads `releases/latest`). Both installers replace a running Etherm's files by renaming them aside and restart the resident one when autostart points to their folder. Still to check with the first real tags: the runner's NSIS and the bundled `etherm.exe` |
 
@@ -131,6 +140,7 @@ Phase 5 (December 2026): Etherm inside Ethereon. Design, protocol and gaps in
 | Etherm copies Ethereon's Neovim theme (the user's reference), athanor's PxPlus style stays behind `ETHERM_STYLE=athanor` | Athanor's PxPlus look | The screenshot the user asked to match is Ethereon with the Neovim theme |
 | Fonts embedded in the exe (JetBrains Mono, Symbols Nerd Font Mono) and box/block glyphs drawn in software like xterm's customGlyphs | Installed fonts | The look doesn't depend on what's installed; the pixel clock, sigil and bars are seamless |
 | Startup work in parallel (shell thread first, Direct3D and atlases on a thread), shaders compiled in `build.rs`, EcoQoS off for the shell | Sequential init | 248 → 113 ms to the first frame; the background pwsh ran ~3x slower under EcoQoS |
+| Designs are data plus HLSL compiled when used, in the user's folder | Plugins (DLL, WASM) or more built-in options | A shader can draw anything and cannot touch files, the shell or the network; every built-in option needs a release. The risk is a shader that hangs the graphics card: hence `--check-design`, in its own process |
 | Optional spare (`etherm --resident`): a hidden, ready Etherm with pwsh at its prompt takes over the next launch | An instant prompt drawn from a cache | The cached prompt shows stale time and git status; the spare shows the real one in ~100 ms. Opt-in because it costs ~310 MB |
 | Etherm: global hotkey registered by the spare, which re-presents its pre-built window | Opening a new process faster | Creating any process costs 23 ms here (33 ms on the notebook): 100x needs no process on the hot path |
 | Etherm: first frames with WARP, then the GPU device | Waiting for the hardware device | Creating the NVIDIA device takes ~190 ms; WARP ~44 ms, with no blank frame at the switch |

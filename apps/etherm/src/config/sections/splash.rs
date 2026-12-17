@@ -17,6 +17,7 @@ choice! {
         Dashboard = "dashboard" "Dashboard",
         Minimal = "minimal" "A few lines",
         Media = "media" "Only the image",
+        Design = "design" "A design (files)",
         Off = "off" "Off",
     }
 }
@@ -211,6 +212,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("moon", "Moon"),
     ("planet", "Planetary hour"),
     ("card", "Card of the day"),
+    ("athanor", "Room of the hour"),
     ("user", "User"),
     ("processes", "Processes"),
     ("bios", "BIOS"),
@@ -222,6 +224,10 @@ settings! {
     pub struct Splash in splash, section Splash {
         preset: Preset = Preset::Auto, Kind::Choice(Preset::CHOICES), apply NEW_TABS,
             "Preset", "Starting point; everything set below wins over it. Auto: no splash, unless the look is the athanor preset (then athanor's or illusi0n's, following its theme) or you set something below.", since "0.9.0";
+        design: String = String::new(), Kind::Text, apply NEW_TABS,
+            "Design", "With the preset Design: a folder of ~\\.config\\etherm\\designs with a design.json (texts, data, images, shaders), or the path of one. Edits to its files show in the next tab.", since "0.11.0";
+        overlay: Auto<String> = Auto::Preset, Kind::Text, apply NEW_TABS,
+            "Overlay", "Shaders over the whole terminal, always moving (a pet, rain, a CRT). Auto: the ones of the design in use; a design's name: that one's, with any splash; off: none. Edits show at once.", since "0.11.0";
         layout: Auto<Layout> = Auto::Preset, Kind::Choice(Layout::CHOICES), apply NEW_TABS,
             "Layout", "Where the image goes next to the info.", since "0.9.0";
         valign: Auto<VAlign> = Auto::Preset, Kind::Choice(VAlign::CHOICES), apply NEW_TABS,
