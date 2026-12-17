@@ -6,6 +6,8 @@ import type { Trace, TraceHop } from "./api";
 export type NodeKind = "root" | "router" | "host" | "lost" | "jump" | "unreached";
 
 export interface NetNode {
+  /** El camino desde la raiz, no la IP sola: un router puede salir en dos ramas (si el salto
+   *  anterior no contesto en una traza, o con balanceo) y Svelte no dibuja con claves repetidas. */
   key: string;
   kind: NodeKind;
   /** Lo que se lee primero: el host del vault, el nombre DNS o la IP. */
@@ -43,7 +45,7 @@ function node(key: string, kind: NodeKind, label: string, sub: string, ttl: numb
 function hopNode(h: TraceHop, parentKey: string): NetNode {
   if (!h.ip) return node(`${parentKey}/*${h.ttl}`, "lost", "* * *", "no reply", h.ttl, h.rtts);
   const label = h.host ?? h.dns ?? h.ip;
-  return node(h.ip, h.host ? "host" : "router", label, label === h.ip ? (h.dns ?? "") : h.ip, h.ttl, h.rtts);
+  return node(`${parentKey}/${h.ip}`, h.host ? "host" : "router", label, label === h.ip ? (h.dns ?? "") : h.ip, h.ttl, h.rtts);
 }
 
 /** El hijo de `parent` con la misma clave, o lo agrega. */
@@ -77,7 +79,7 @@ export function buildTree(traces: Trace[]): NetNode {
       at.kind = "host";
       if (!at.dest.includes(chain[0])) at.dest.push(chain[0]);
       at.label = at.dest.join(", ");
-      at.sub = at.key;
+      at.sub = t.hops[t.hops.length - 1].ip ?? "";
     }
     for (const name of chain.slice(1)) {
       at = child(at, node(`${at.key}/ssh:${name}`, "jump", name, "via SSH", at.ttl + 1));
