@@ -135,10 +135,15 @@ impl Code {
         self.text.lines().map(|l| l.split("//").next().unwrap_or("")).any(|l| l.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| words.contains(&w)))
     }
 
-    /// Compila `entry`. `tail`: lo que va despues del archivo (el `main` que Etherm le agrega).
+    /// Compila `entry`. `tail`: lo que va despues del archivo (el `main` que Etherm le agrega). Lo ya
+    /// compilado sale de la cache (shader_cache.rs): compilar uno grande tarda hasta 20 segundos.
     pub fn compile(&self, entry: &str, target: &str, tail: &str) -> std::result::Result<Vec<u8>, String> {
         let src = format!("#line 1 \"common.hlsl\"\n{COMMON}\n#line 1 \"params\"\n{}\n#line 1 \"{}\"\n{}\n#line 1 \"etherm\"\n{tail}\n", self.params, self.name, self.text);
-        unsafe { crate::render::compile_src(&src, entry, target) }.map_err(|e| {
+        super::shader_cache::get_or(&src, entry, target, || self.compile_now(&src, entry, target))
+    }
+
+    fn compile_now(&self, src: &str, entry: &str, target: &str) -> std::result::Result<Vec<u8>, String> {
+        unsafe { crate::render::compile_src(src, entry, target) }.map_err(|e| {
             // Cada linea trae la carpeta de trabajo adelante del nombre: sobra.
             let m = e.message();
             let cwd = std::env::current_dir().map(|d| format!("{}\\", d.display())).unwrap_or_default();

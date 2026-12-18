@@ -622,6 +622,8 @@ impl App {
         if self.drawer.is_none() {
             // Las fuentes del sistema se buscan ya, en otro hilo: la lista de Font sale completa.
             let _ = fontpick::families(self.hwnd, crate::WM_SETTINGS_WAKE);
+            // Los diseños se compilan ya, de a uno: al elegirlos en Splash la vista previa sale en el acto.
+            crate::splash::overlay::warm(self.style.palette.clone());
             let first = rows::visible_sections().first().copied().unwrap_or(Section::Appearance);
             self.drawer = Some(Box::new(Drawer::new(section.unwrap_or(first))));
             self.renderer.ui_grow(true);

@@ -39,12 +39,46 @@ pub fn chosen(cfg: &Config) -> std::result::Result<Option<PathBuf>, String> {
     design::find(name).map(Some).ok_or_else(|| format!("Overlay: no design {name:?}."))
 }
 
-/// El shader de pantalla y el de `update`.
+/// El shader de pantalla y el de `update`, a la vez (sin cache, cada uno tarda segundos).
 pub fn compile(l: &OverlayLayer) -> std::result::Result<(Vec<u8>, Option<Vec<u8>>), String> {
     const MAIN: &str = "float4 etherm_main(float4 p : SV_Position) : SV_Target { return overlay(p.xy); }";
-    let ps = l.code.compile("etherm_main", "ps_5_0", MAIN)?;
-    let cs = if l.code.has("update") { Some(l.code.compile("update", "cs_5_0", "")?) } else { None };
-    Ok((ps, cs))
+    std::thread::scope(|s| {
+        let cs = l.code.has("update").then(|| s.spawn(|| l.code.compile("update", "cs_5_0", "")));
+        let ps = l.code.compile("etherm_main", "ps_5_0", MAIN)?;
+        let cs = match cs {
+            Some(h) => Some(h.join().map_err(|_| "update: the compiler stopped".to_string())??),
+            None => None,
+        };
+        Ok((ps, cs))
+    })
+}
+
+/// Compila de a uno, en un hilo de baja prioridad, los overlays de todos los diseños que hay, para que
+/// al elegirlos en settings (o al abrir una pestaña) salgan de la cache (shader_cache.rs) y no tarden
+/// segundos. Uno a la vez por proceso; lo ya compilado no cuesta nada.
+pub fn warm(pal: Palette) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let started = std::thread::Builder::new().name("overlay-warm".into()).spawn(move || {
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        for name in design::list() {
+            let Some(dir) = design::find(&name) else { continue };
+            let Ok((d, _)) = Design::load(&dir, &pal) else { continue };
+            for layer in design::overlays(&d).0 {
+                let _ = compile(&layer);
+            }
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+    });
+    if started.is_err() {
+        RUNNING.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Un shader compilado con sus imagenes, sin placa de video todavia.
@@ -61,15 +95,21 @@ pub fn build(d: &Design) -> std::result::Result<Vec<Built>, String> {
     if let Some(e) = issues.iter().find(|i| i.error) {
         return Err(e.to_string());
     }
-    media::com();
-    layers
-        .into_iter()
-        .map(|layer| {
-            let (ps, cs) = compile(&layer)?;
-            let imgs = layer.files.iter().map(|f| media::open(f, (4096, 4096)).next().map(|i| i.0).ok_or_else(|| format!("{}: could not be read", f.display()))).collect::<std::result::Result<_, _>>()?;
-            Ok(Built { layer, ps, cs, imgs })
-        })
-        .collect()
+    // Cada capa en su hilo: lo que tarda es compilar.
+    std::thread::scope(|s| {
+        let hs: Vec<_> = layers
+            .into_iter()
+            .map(|layer| {
+                s.spawn(move || {
+                    media::com();
+                    let (ps, cs) = compile(&layer)?;
+                    let imgs = layer.files.iter().map(|f| media::open(f, (4096, 4096)).next().map(|i| i.0).ok_or_else(|| format!("{}: could not be read", f.display()))).collect::<std::result::Result<_, _>>()?;
+                    Ok(Built { layer, ps, cs, imgs })
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("Overlay: the compiler stopped".into()))).collect()
+    })
 }
 
 /// Lo que se esta mostrando, para saber si hay que leerlo de nuevo.

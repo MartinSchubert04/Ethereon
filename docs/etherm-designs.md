@@ -41,6 +41,11 @@ this process down instead of the open tabs.
 
 Use times inside a transition (`hold` to `hold + move`) to see it, and several for an overlay.
 
+Compiled shaders are kept in `%LOCALAPPDATA%\Etherm\shader-cache` (the newest 256), so `--check-design` also
+leaves the design ready: its tab opens with the drawing at once. A shader that was never compiled takes from
+one to twenty seconds the first time it is shown, and the tab shows the splash without its drawing meanwhile.
+Opening Settings compiles every design in the background, one at a time.
+
 ## `design.json`
 
 ```json

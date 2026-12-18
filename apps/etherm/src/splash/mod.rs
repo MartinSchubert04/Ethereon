@@ -6,7 +6,8 @@
 //! - `media.rs`: imagenes, GIF y video (WIC y Media Foundation); `gen.rs`: animaciones generadas.
 //! - `design.rs`: un splash hecho con archivos (`designs/<nombre>/design.json` y sus shaders);
 //!   `anim.rs`: sus imagenes (pasadas con transicion y shaders); `overlay.rs`: sus shaders sobre toda
-//!   la terminal; `fx.rs`: lo que los shaders tienen a mano; `check.rs`: `--check-design`.
+//!   la terminal; `fx.rs`: lo que los shaders tienen a mano; `shader_cache.rs`: lo ya compilado;
+//!   `check.rs`: `--check-design`.
 //! - `preview.rs`: la vista previa de settings, con la imagen que sigue andando al cambiar el estilo.
 //! - `info.rs`: los datos de las lineas tipo fastfetch; `fetch.rs`: presets, armado y `start`.
 
@@ -21,6 +22,7 @@ pub mod fetch;
 pub mod live;
 pub mod media;
 pub mod preview;
+mod shader_cache;
 pub mod gen;
 pub mod info;
 pub mod style;
