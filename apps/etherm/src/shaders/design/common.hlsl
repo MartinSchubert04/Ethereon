@@ -32,9 +32,23 @@ cbuffer Globals : register(b0) {
     float4 Beat;          // 1 en el golpe y baja a 0, segundos desde el ultimo, cuantos hubo, 1 si suena algo
     float4 Spectrum[16];  // 64 bandas, de grave a agudo: spectrum_at
     float4 Wave[64];      // la onda, 256 puntos: wave_at
+    // Overlay: donde quedo el cover de la pestaña, calculado por Etherm una vez por cambio de la grilla
+    // con sus celdas marca (cover/place.rs). Sin cover intacto en pantalla, todo 0.
+    float4 CoverRect;     // pixeles: izquierda (la columna de las marcas), arriba (la fila de la marca 1,
+                          // puede quedar arriba de la grilla), derecha (despues de lo ultimo escrito en
+                          // sus filas), abajo (despues de la ultima fila con marca)
+    uint CoverOn;         // 1 con el cover y sus marcas intactas en pantalla
+    uint CoverLayout;     // el juego de marcas que se ve: 0 el de 0x1a (ART_1A), 1 el de 0x1b
+    int CoverRow;         // fila de la grilla de la marca 1 (0 arriba; negativa si subio)
+    uint CoverRows;       // cuantas filas con marca tiene
+    uint CoverCol;        // columna de las marcas (lo que se corrio el cover para quedar centrado)
+    uint CoverMine;       // 1 si el overlay es el del diseño del cover (`Grid.x` va corrido igual)
+    uint2 CoverSpare;
 };
 // Para un shader que tambien quiera andar en un Etherm de antes: #ifdef ETHERM_AUDIO.
 #define ETHERM_AUDIO 1
+// Lo mismo para los Cover* de arriba: #ifdef ETHERM_COVER.
+#define ETHERM_COVER 1
 
 // Imagenes sin premultiplicar. En una transicion: 0 la que se va, 1 la que llega.
 Texture2DArray<float4> Images : register(t0);

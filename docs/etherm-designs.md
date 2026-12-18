@@ -89,9 +89,9 @@ Ctrl+L) draws the cover again with the same rows, columns and marker cells (`[co
 by default), so an overlay that finds its art through them keeps finding it. The marker cells count only
 while the rows of the cover are as they were drawn: once a program writes or erases over one of them
 (it moves the cursor up into the cover), or a narrower window wraps them, Etherm stops drawing the marker
-cells' color and the overlay finds nothing, so its art does not land on top of the program's text. They
-count again if the rows come back as they were (the window widened again). `layers` are drawn
-in order; every layer takes:
+cells' color and `CoverOn` goes to 0 ([Where the cover is](#where-the-cover-is)), so the art does not land
+on top of the program's text. They count again if the rows come back as they were (the window widened
+again). `layers` are drawn in order; every layer takes:
 
 | Key | |
 |---|---|
@@ -191,6 +191,7 @@ float4 overlay(float2 px) {          // every pixel of the window, premultiplied
 | `behind(c, px)` | `c` behind the text, with a clear edge around the letters. **Use it for anything that moves**: the text has to stay readable |
 | `over(c, under)`, `ink(px)` | `c` on top; how much is written there |
 | `Grid`, `Cell`, `Scale` | The text area (left, top, right, bottom), a cell's size, 1 = 96 dpi: multiply sizes by it. With its own design's cover centered, `Grid.x` is where the cover's column 1 went |
+| `CoverOn`, `CoverRect`... | Where the tab's cover is, already found: [Where the cover is](#where-the-cover-is) |
 | `Cursor`, `CursorPrev`, `CursorTime` | x, y, width, height; where it was; seconds since it moved |
 | `KeyTime`, `Focus` | Seconds since the last key (a day before the first one); 1 with the focus |
 | `Mouse` | x, y, seconds since it moved, 1 while pressed. Before it ever moves, and when it leaves the window: -1, -1 and a day |
@@ -206,6 +207,64 @@ pixels. It writes `Next[i]`; `overlay` reads the same as `State[i]`:
     Next[0] = a;
 }
 ```
+
+### Where the cover is
+
+An overlay that draws on its design's cover (a ship next to the log, a knight in the frame) needs to know where
+that cover is: it moves up as the shell writes below it, it is centered in wide windows, it is redrawn by a
+clear, it is cut when the window narrows, and it stops counting when a program writes over it. Etherm works
+all of that out on the CPU from the cover's **marker cells** and gives it to every overlay:
+
+| | |
+|---|---|
+| `CoverOn` | 1 while the tab's cover is on screen with its marker cells intact. 0 with no cover, with it scrolled away, or after a program wrote over its rows; then every other `Cover*` is 0 too |
+| `CoverRect` | In pixels: left (the column of the markers), top (the row of marker 1), right (after the last thing written in the marker rows, cut parts included), bottom (after the last marker row). The top is above `Grid.y` when the cover scrolled up, and the right can pass `Grid.z` in a window narrower than the cover |
+| `CoverLayout` | Which set of markers shows: 0 for `{##1a17NN}` (the wide cover, `ART_1A`), 1 for `{##1b17NN}` (the narrow one, `ART_1B`) |
+| `CoverRow` | `int`: the grid row of marker 1, 0 at the top of the grid, negative once it scrolled above it |
+| `CoverRows` | How many marker rows the cover has (its highest `NN`) |
+| `CoverCol` | The grid column of the markers: how far the cover moved right to sit in the center |
+| `CoverMine` | 1 when this overlay is the cover's own design (and so `Grid.x` is shifted with it); 0 for an overlay used with another design's cover |
+
+`CoverRect` and `CoverRow` are the same thing in two units: `CoverRect.y = Grid.y + CoverRow * Cell.y`. The
+cell is `Cell`, exact (also in the small preview of Settings): there is no need to measure it from the markers.
+
+**Marker cells.** Put one in the first column of each row of the cover's art, colored `{##1a17NN}█` where `NN`
+(hex, 01 to 28) is the row, counted from 1. A design with a second layout (a narrower window) uses `{##1b17NN}`
+in that layout's layer (`from` / `upto`). Rows can be left without one; `NN` still says which row it is. The
+overlay paints over them (they are never seen). See `sailboat`'s `design.json`.
+
+**When the values change.** Etherm computes them once per change of the grid, together with the check that
+the markers are intact: new output from the shell, scrolling the view, a resize, a new cover (a new tab, the
+spare's refresh, a clear with `keep_on_clear`), a change of the centering. A frame of the overlay alone (no
+output) reads the same values, and costs nothing to find them.
+
+**Before 0.19** each overlay found the markers itself every frame: `update` read the column at `Grid.x`
+pixel by pixel (`scan_marks`, 256 or 1024 threads with `Interlocked*` on `groupshared`) and `locate()` turned
+the result into the art's place and the cell size. That still works: the marker cells are still in the grid,
+invisible, with the same colors. Migrating removes the scan from every frame:
+
+```hlsl
+// Before (each frame): a scan of the marker column, then
+//   locate(found, size);   // found: x, y, width, height of the art; size: the cell, measured
+// After:
+void locate(out float4 h, out float2 cell) {
+    cell = Cell;                       // exact, no need to measure
+    h = 0;
+    if (CoverOn == 0) return;          // no cover, or a program wrote over it
+    h = float4(CoverRect.x, CoverRect.y, (CoverLayout == 0 ? 104 : 64) * cell.x, CoverRows * cell.y);
+}
+```
+
+- Delete `scan_marks` (or leave it empty) and its `groupshared` counters.
+- An `update` that used many threads only for the scan (`[numthreads(256, 1, 1)]` followed by
+  `if (id != 0) return;`) can run with `[numthreads(1, 1, 1)]`.
+- `Grid.x` and `CoverRect.x` are the same for the cover's own overlay; `CoverRect.x` is also right for an
+  overlay used with another design's cover.
+- A design that should also work on an older Etherm keeps both under `#ifdef ETHERM_COVER` (defined from 0.19):
+  the new `locate()` in the `#ifdef`, the scan in the `#else`.
+
+`apps/etherm/scripts/migrate-cover-api.py <designs folder> <output folder>` does that to every design that has
+the standard scan, writing copies (it never changes the input folder).
 
 ### Render modes
 
@@ -338,8 +397,8 @@ Good manners:
 - `update` runs as a single group on one corner of the graphics card, and the pixels wait for it. A loop
   of hundreds of steps in one thread (`[numthreads(1, 1, 1)]`) costs more than the whole drawing: give it
   256 threads and split the loop (`for (i = id; i < n; i += 256)`, results with `Interlocked*` on
-  `groupshared`), then let thread 0 do the rest. Looking for the cover's marker column that way took
-  0.1 to 0.2 ms off every frame of the designs that do it.
+  `groupshared`), then let thread 0 do the rest. Don't look for the cover in `update`: Etherm already
+  did ([Where the cover is](#where-the-cover-is)).
 - Only the overlay is drawn again between one output and the next; hidden, minimized and background tabs
   stop, and so does a window covered by a full-screen program (a game). It does not run on PCs without a
   graphics card.

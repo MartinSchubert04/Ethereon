@@ -4,7 +4,7 @@
 // letras de la terminal y el borde libre que les deja `behind`) queda igual.
 //
 // Solo dentro del dibujo (design.rs, `art_of`): lo que el overlay escribe en el panel (una altura, un
-// rumbo, un reloj) queda como lo dibujo. `update` busca las celdas marca para saber donde esta.
+// rumbo, un reloj) queda como lo dibujo. Donde esta lo dice Etherm (`CoverRect`, `art_rect`).
 //
 // Screen es lo que dejo el overlay; Plain, la terminal antes de cualquier overlay (overlay.rs).
 // Cada pixel promedia su bloque con 12 (ASCII) o 4 lecturas bilineales en cada textura, sin pasadas
@@ -120,33 +120,17 @@ float4 dither_color(float3 c, float t) {
 
 // --- Donde esta el dibujo ---
 
-// Las celdas marca (`{##1a17NN}` en la columna 1, una por fila; 0x1b en el cover angosto), buscadas
-// por todos los hilos a la vez: la de numero mas grande y su primera fila de pixeles, y de que cover es.
-groupshared uint MarkLast, MarkWide;
-
-// State[0]: el dibujo en pixeles (izquierda, arriba, derecha, abajo).
-[numthreads(256, 1, 1)] void update(uint id : SV_GroupIndex) {
-    if (id == 0) { MarkLast = 0; MarkWide = 0; }
-    GroupMemoryBarrierWithGroupSync();
-    [loop] for (uint i = id; i < 0xFFFF; i += 256) {
-        float y = Grid.y + i + 0.5;
-        if (y >= min(Grid.w, Size.y)) break;
-        uint3 c = uint3(round(Plain.Load(int3(Grid.x + 1.5, y, 0)).rgb * 255));
-        if ((c.r != 0x1a && c.r != 0x1b) || c.g != 0x17 || c.b < 1 || c.b > 40) continue;
-        InterlockedMax(MarkLast, (c.b << 16) | (0xFFFF - i));
-        InterlockedMax(MarkWide, ((i + 1) << 1) | (c.r == 0x1a));
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (id != 0) return;
+// En pixeles (izquierda, arriba, derecha, abajo), desde la marca 1 del cover que dice Etherm
+// (`CoverRect`, cover/place.rs: la fila de la marca 1 aunque ya no se vea, porque el cover subio con
+// lo que se escribio abajo). Solo con el cover del mismo diseño: `ART_*` es de su JSON.
+float4 art_rect() {
     float2 o = Grid.xy;
     float4 r = ART_ANY;
-    if (MarkLast != 0) {
-        // La fila de la marca 1, aunque ya no se vea (el cover subio con lo que se escribio abajo).
-        uint k = MarkLast >> 16;
-        o.y = Grid.y + (0xFFFF - (MarkLast & 0xFFFF)) - (k - 1.0) * Cell.y;
-        r = (MarkWide & 1) ? ART_1A : ART_1B;
+    if (CoverOn != 0 && CoverMine != 0) {
+        o = CoverRect.xy;
+        r = CoverLayout == 0 ? ART_1A : ART_1B;
     }
-    Next[0] = float4(o + r.xy * Cell, o + r.zw * Cell);
+    return float4(o + r.xy * Cell, o + r.zw * Cell);
 }
 
 // --- La pasada ---
@@ -155,7 +139,7 @@ float4 overlay(float2 px) {
     int3 at = int3(px, 0);
     float4 op = Screen.Load(at), tp = Plain.Load(at);
     // Fuera del dibujo (el panel): como lo dejo el overlay.
-    float4 art = State[0];
+    float4 art = art_rect();
     if (any(px < art.xy) || any(px >= art.zw)) return op;
     // Las letras de la terminal y su borde libre quedan como estan.
     if (same(op, tp)) {

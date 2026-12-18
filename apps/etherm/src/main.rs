@@ -481,14 +481,15 @@ impl App {
         let pal = self.style.palette.clone();
         // "Sample" o la vista previa del cover de settings en vez de la pestaña.
         let shown = self.sample_view();
-        // `shift`: cuanto se corrio el cover del diseño para quedar centrado (para su overlay).
-        let (history, offset, shift) = if let (Some(_), Some((emu, v))) = (&shown, self.drawer.as_mut().and_then(|d| d.grid_shown())) {
+        // `shift`: cuanto se corrio el cover del diseño para quedar centrado (para su overlay);
+        // `placed`: donde quedo el cover (cover/place.rs, se calcula una vez por cambio de la grilla).
+        let (history, offset, shift, placed) = if let (Some(_), Some((emu, v))) = (&shown, self.drawer.as_mut().and_then(|d| d.grid_shown())) {
             view::build(emu, &mut self.renderer, v, &pal, &mut self.cells);
             if self.renderer.atlas_full {
                 self.renderer.clear_glyphs();
                 view::build(emu, &mut self.renderer, v, &pal, &mut self.cells);
             }
-            (0, 0, emu.cover_shift)
+            (0, 0, emu.cover_shift, emu.cover_place())
         } else {
             let t = &mut self.tabs[self.active];
             let mut emu = t.emu.lock().unwrap();
@@ -502,7 +503,7 @@ impl App {
                 view::build(&mut emu, &mut self.renderer, &mut t.v, &pal, &mut self.cells);
             }
             self.renderer.over.prompt(emu.at_prompt);
-            (emu.term.grid().history_size(), emu.term.grid().display_offset(), emu.cover_shift)
+            (emu.term.grid().history_size(), emu.term.grid().display_offset(), emu.cover_shift, emu.cover_place())
         };
         self.after_output();
         self.live_at = self.renderer.live_due.map(|d| Instant::now() + d);
@@ -571,8 +572,10 @@ impl App {
         }
 
         self.last_consts = Some(consts);
-        let shift = if cover::overlay::with_cover(&self.cfg) { shift } else { 0 };
+        let mine = cover::overlay::with_cover(&self.cfg);
+        let shift = if mine { shift } else { 0 };
         self.renderer.place_over(&consts, self.dpi as f32 / 96.0, shift);
+        self.renderer.place_cover(&consts, placed, mine);
         let drawn = self.renderer.draw(&self.cells, &consts, &self.quads);
         if drawn.is_ok() {
             trace::frame_presented();

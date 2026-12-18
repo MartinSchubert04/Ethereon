@@ -62,6 +62,15 @@ pub struct Globals {
     pub beat: [f32; 4],
     pub spectrum: [f32; audio::BANDS],
     pub wave: [f32; audio::WAVE],
+    /// Donde quedo el cover de la pestaña (place.rs); sin cover, todo en cero.
+    pub cover_rect: [f32; 4],
+    pub cover_on: u32,
+    pub cover_layout: u32,
+    pub cover_row: i32,
+    pub cover_rows: u32,
+    pub cover_col: u32,
+    pub cover_mine: u32,
+    pub cover_spare: [u32; 2],
 }
 
 pub fn rgba(c: u32) -> [f32; 4] {
@@ -93,6 +102,14 @@ impl Globals {
     /// Lo que suena (audio.rs).
     pub fn hear(&mut self, h: &audio::Heard) {
         (self.audio, self.beat, self.spectrum, self.wave) = (h.levels, h.beat, h.bands, h.wave);
+    }
+
+    /// Donde quedo el cover (place.rs).
+    pub fn cover(&mut self, s: &super::place::Shown) {
+        let p = &s.place;
+        self.cover_rect = s.rect;
+        (self.cover_on, self.cover_layout, self.cover_row, self.cover_rows, self.cover_col) = (p.on as u32, p.layout as u32, p.row, p.rows, p.col);
+        self.cover_mine = s.mine as u32;
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -266,9 +283,12 @@ mod tests {
     /// El cbuffer mide lo mismo en los dos lados: el ultimo campo cae donde dice HLSL.
     #[test]
     fn globals_match_the_shader() {
-        assert_eq!(std::mem::size_of::<Globals>(), 16 * (6 + 16 + 3 + 2 + 2 + 16 + 2 + 16 + 64));
+        assert_eq!(std::mem::size_of::<Globals>(), 16 * (6 + 16 + 3 + 2 + 2 + 16 + 2 + 16 + 64 + 3));
         assert_eq!(std::mem::offset_of!(Globals, image_size), 16 * 29);
         assert_eq!(std::mem::offset_of!(Globals, audio), 16 * 45);
+        assert_eq!(std::mem::offset_of!(Globals, cover_rect), 16 * 127);
+        assert_eq!(std::mem::offset_of!(Globals, cover_on), 16 * 128);
+        assert_eq!(std::mem::offset_of!(Globals, cover_col), 16 * 129);
         assert_eq!(std::mem::offset_of!(Globals, cell) % 16, 0);
     }
 

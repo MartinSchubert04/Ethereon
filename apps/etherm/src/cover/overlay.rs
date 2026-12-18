@@ -460,6 +460,8 @@ pub struct Overlay {
     cursor: [f32; 4],
     cursor_prev: [f32; 4],
     cursor_at: f64,
+    /// Donde quedo el cover de la pestaña (place.rs, `Cover*` de common.hlsl).
+    cover: super::place::Shown,
     key_at: f64,
     mouse: [f32; 2],
     mouse_at: f64,
@@ -493,6 +495,7 @@ impl Default for Overlay {
             cursor: [0.0; 4],
             cursor_prev: [0.0; 4],
             cursor_at: 0.0,
+            cover: Default::default(),
             key_at: NEVER,
             mouse: [-1.0; 2],
             mouse_at: NEVER,
@@ -727,6 +730,12 @@ impl Overlay {
         }
     }
 
+    /// Donde quedo el cover (lo calcula la pestaña una vez por cambio de la grilla, place.rs). Lo
+    /// guarda aca y no en los globales: un overlay que se pone entre un cuadro entero y otro lo ve igual.
+    pub fn place_cover(&mut self, s: super::place::Shown) {
+        self.cover = s;
+    }
+
     /// En cuanto toca el proximo cuadro. None: no hay overlay, o esta en pausa.
     pub fn due(&self) -> Option<Duration> {
         let g = self.gpu.as_ref()?;
@@ -806,6 +815,7 @@ impl Overlay {
         u.focus = self.focused as u32 as f32;
         u.mouse = [self.mouse[0], self.mouse[1], (now - self.mouse_at) as f32, self.mouse_down as u32 as f32];
         u.shell = [self.busy as u32 as f32, (now - self.busy_at) as f32, self.code as f32, self.done as f32];
+        u.cover(&self.cover);
         u.tell_time();
         if let Some(t) = &self.tap {
             u.hear(self.ear.listen(t, now));

@@ -26,7 +26,8 @@
 //!   ubica su dibujo): valen solo mientras las filas del cover siguen como se dibujaron. Un programa
 //!   que escribe o borra encima (sube el cursor hasta ahi) o un ancho menor que parte sus filas deja
 //!   marcas sueltas, y el overlay dibujaria sobre lo que haya; entonces view.rs no las pinta
-//!   (`cover_marks_ok`).
+//!   (`cover_marks_ok`). Con las mismas marcas se sabe donde quedo el cover (`cover_place`, una vez
+//!   por cambio de la grilla), que los overlays reciben ya hecho (cover/place.rs).
 //!
 //! Lo que dice la config (`Options`: historial, separadores de palabras, OSC 52, disparadores)
 //! esta en una copia global que lee cada `Emu` nueva; `App::output_apply` la cambia y se la pasa a
@@ -48,6 +49,7 @@ use alacritty_terminal::grid::Dimensions;
 
 use crate::config::sections::terminal::{has_capitals, Case, CmdInfo, HintAction, Osc52};
 use crate::config::Palette;
+use crate::cover::place;
 use crate::sixel;
 
 /// Lo de la config que usa la emulacion. Se arma una vez por cambio (`set_options`).
@@ -496,8 +498,12 @@ pub struct Emu {
     cover_prints: Option<Vec<(usize, u64)>>,
     /// Sube con cada `note_cover` (para `cover_check`).
     cover_gen: u64,
-    /// La ultima respuesta de `cover_marks_ok` y para que estado de la grilla vale.
-    cover_check: (CoverKey, bool),
+    /// Lo que anoto `note_cover` del cover recien dibujado: filas con marca (el numero mas grande) y
+    /// la columna despues de lo ultimo escrito en ellas (cover/place.rs).
+    cover_size: (u32, u32),
+    /// La ultima respuesta de `cover_marks_ok`, donde quedo el cover (`cover_place`) y para que
+    /// estado de la grilla valen.
+    cover_check: (CoverKey, bool, crate::cover::place::Place),
     /// Lo que no entra de cada fila del cover en una grilla mas angosta, por su numero
     /// (`COVER_ROW_BASE`): la columna donde empieza y sus celdas. Ver `resize`.
     cover_tails: HashMap<u32, (usize, Vec<Cell>)>,
@@ -563,7 +569,8 @@ impl Emu {
             lift: Lift { keep, kept: None, recipe: None, on: false, busy: false, pending: None, reply },
             cover_prints: None,
             cover_gen: 0,
-            cover_check: ((u64::MAX, 0, 0, 0, 0, 0), true),
+            cover_size: (0, 0),
+            cover_check: ((u64::MAX, 0, 0, 0, 0, 0), true, Default::default()),
             cover_tails: HashMap::new(),
             next_cover_row: 0,
             any_cover: false,
@@ -697,17 +704,24 @@ impl Emu {
         let g = self.term.grid();
         let (col, cols) = (self.cover_shift as usize, g.columns());
         let mut prints = Vec::new();
+        // Filas con marca (el numero mas grande) y hasta donde llega lo escrito en ellas, con lo
+        // guardado aparte de una fila cortada (`cover_tails`).
+        let mut size = (0, 0);
         if col < cols {
             let mut first = None;
             for l in 0..g.screen_lines() {
                 let row = &g[Line(l as i32)];
-                if is_cover_mark(&row[Column(col)]) {
+                if let Some((_, n)) = place::mark_of(&row[Column(col)]) {
                     let top = *first.get_or_insert(l);
-                    prints.push((l - top, row_print(row, cols, tail_of(&self.cover_tails, row))));
+                    let tail = tail_of(&self.cover_tails, row);
+                    prints.push((l - top, row_print(row, cols, tail)));
+                    let right = place::row_right(row, cols).max(tail.map_or(0, |(s, t)| (s + t.len()) as u32));
+                    size = (size.0.max(n as u32), size.1.max(right));
                 }
             }
         }
         self.cover_prints = Some(prints);
+        self.cover_size = size;
         self.cover_gen += 1;
     }
 
@@ -716,13 +730,28 @@ impl Emu {
     /// un ancho menor), y no hay otras. Las que se fueron por arriba o por abajo no cuentan. Sin
     /// marcas en pantalla, o sin saber del cover (`note_cover`), si.
     pub fn cover_marks_ok(&mut self) -> bool {
-        let Some(prints) = self.cover_prints.as_ref() else { return true };
+        self.cover_refresh();
+        self.cover_check.1
+    }
+
+    /// Donde quedo el cover en la grilla que se ve, para los overlays (cover/place.rs): sin marcas
+    /// que valgan (`cover_marks_ok`), apagado. Se calcula una vez por cambio de la grilla.
+    pub fn cover_place(&mut self) -> place::Place {
+        self.cover_refresh();
+        self.cover_check.2
+    }
+
+    /// `cover_check` al dia: lo de las marcas y donde quedo el cover, con la clave de la grilla.
+    fn cover_refresh(&mut self) {
         let g = self.term.grid();
         let key = (self.feeds, g.display_offset(), g.columns(), g.screen_lines(), self.cover_shift, self.cover_gen);
-        if self.cover_check.0 != key {
-            self.cover_check = (key, marks_intact(g, self.cover_shift as usize, prints, &self.cover_tails));
+        if self.cover_check.0 == key {
+            return;
         }
-        self.cover_check.1
+        let col = self.cover_shift as usize;
+        let ok = self.cover_prints.as_ref().is_none_or(|prints| marks_intact(g, col, prints, &self.cover_tails));
+        let at = if ok { place::find(g, col, self.cover_prints.as_ref().map(|_| self.cover_size)) } else { place::Place::default() };
+        self.cover_check = (key, ok, at);
     }
 
     /// Como rehacer el cover de esta pestaña con otro tamaño (`refit_cover`).
@@ -1350,8 +1379,7 @@ pub fn is_mark_color(rgb: u32) -> bool {
 /// Si la celda lleva el color de una marca del cover donde el shader lo lee: el fondo, o la letra de
 /// una celda escrita (el cover usa `█`).
 fn is_cover_mark(cell: &Cell) -> bool {
-    let mark = |c: Color| matches!(c, Color::Spec(Rgb { r, g, b }) if is_mark_color(((r as u32) << 16) | ((g as u32) << 8) | b as u32));
-    mark(cell.bg) || (cell.c != ' ' && cell.c != '\0' && mark(cell.fg))
+    place::mark_of(cell).is_some()
 }
 
 /// La huella de una fila: lo que tiene cada celda escrita, con su columna (las vacias no cuentan, asi
@@ -2310,5 +2338,114 @@ mod tests {
         e.feed(b"abc\x1b[6n\x1b[c");
         assert_eq!(rx.try_recv().unwrap(), b"\x1b[1;4R");
         assert_eq!(rx.try_recv().unwrap(), b"\x1b[?61;4;22c");
+    }
+
+    /// Un cover de diseño de 40x14 como lo deja pty.rs, corrido `shift` columnas para quedar centrado:
+    /// la marca NN del juego `set` (0x1a o 0x1b) al principio de las filas 1..8, el panel 19 columnas
+    /// mas a la derecha y la shell en la fila 10.
+    fn placed_cover(set: u8, shift: usize) -> Emu {
+        let (mut e, _rx) = emu();
+        e.resize(40, 14);
+        let mut cover = format!("\x1b]9271;shift;{shift}\x07");
+        for r in 1..=8 {
+            cover += &format!("\x1b[{r};{}H\x1b[38;2;{set};23;{r}m\u{2588}\x1b[0m\x1b[{r};{}Hpanel row {r}", shift + 1, shift + 20);
+        }
+        cover += "\x1b[10;1H";
+        e.feed(cover.as_bytes());
+        e.mark_cover();
+        e.keep_cover(cover.into_bytes(), 40, 14);
+        e
+    }
+
+    /// El cover de `placed_cover` (apagado: todo en cero).
+    fn at(on: bool, layout: u8, row: i32, col: u32) -> place::Place {
+        if !on {
+            return place::Place::default();
+        }
+        place::Place { on, layout, row, rows: 8, col, right: col + 30 }
+    }
+
+    /// Donde quedo el cover recien dibujado, con cada juego de marcas y centrado.
+    #[test]
+    fn cover_place_as_drawn() {
+        assert_eq!(placed_cover(0x1a, 0).cover_place(), at(true, 0, 0, 0));
+        assert_eq!(placed_cover(0x1b, 0).cover_place(), at(true, 1, 0, 0));
+        // Centrado: las marcas se corren con el resto.
+        let mut e = placed_cover(0x1a, 3);
+        assert_eq!(e.cover_place(), at(true, 0, 0, 3));
+        // En pixeles: la grilla en (8, 8) y celdas de 10x20.
+        let s = e.cover_place().shown([8.0, 8.0], [10.0, 20.0], true);
+        assert_eq!(s.rect, [38.0, 8.0, 338.0, 168.0]);
+        // Una pestaña sin cover de diseño: nada.
+        let (mut e, _rx) = emu();
+        e.feed(b"$ ls\r\n");
+        assert_eq!(e.cover_place(), place::Place::default());
+    }
+
+    /// La salida empuja el cover al historial: la marca 1 queda arriba de la pantalla (fila negativa)
+    /// mientras se vea alguna; mirando el historial vuelve a su lugar.
+    #[test]
+    fn cover_place_after_scrolling() {
+        let mut e = placed_cover(0x1a, 0);
+        e.feed(b"$ claude\r\none\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");
+        assert_eq!(e.term.grid().history_size(), 2);
+        assert_eq!(e.cover_place(), at(true, 0, -2, 0));
+        e.term.scroll_display(alacritty_terminal::grid::Scroll::Delta(1));
+        assert_eq!(e.cover_place(), at(true, 0, -1, 0));
+        e.term.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+        // Todo en el historial: no se ve.
+        e.feed("x\r\n".repeat(20).as_bytes());
+        assert_eq!(e.cover_place(), at(false, 0, 0, 0));
+        e.term.scroll_display(alacritty_terminal::grid::Scroll::Top);
+        assert_eq!(e.cover_place(), at(true, 0, 0, 0));
+    }
+
+    /// Angostar corta las filas del cover sin partirlas: sigue en su lugar y mide lo mismo (lo cortado
+    /// cuenta). Si se partieran (sin el corte), no valdria.
+    #[test]
+    fn cover_place_when_narrower() {
+        let mut e = placed_cover(0x1a, 0);
+        e.resize(20, 14);
+        assert!(!e.cover_tails.is_empty());
+        assert_eq!(e.cover_place(), at(true, 0, 0, 0));
+        e.resize(12, 14);
+        assert_eq!(e.cover_place(), at(true, 0, 0, 0));
+        e.resize(40, 14);
+        assert_eq!(e.cover_place(), at(true, 0, 0, 0));
+        e.term.resize(Size { cols: 24, rows: 14 });
+        assert_eq!(e.cover_place(), at(false, 0, 0, 0));
+    }
+
+    /// Un clear con `keep_on_clear` dibuja el cover otra vez arriba; algo escrito encima de sus filas lo
+    /// apaga, igual que una celda con color de marca que no es del cover.
+    #[test]
+    fn cover_place_after_a_clear_and_when_written_over() {
+        let mut e = placed_cover(0x1a, 2);
+        e.feed("out\r\n".repeat(12).as_bytes());
+        assert_eq!(e.cover_place(), at(false, 0, 0, 2));
+        e.feed(b"\x1b[2J\x1b[3J\x1b[H$ ");
+        assert_eq!(e.cover_place(), at(true, 0, 0, 2));
+        e.feed(b"$ claude\r\n");
+        assert_eq!(e.cover_place(), at(true, 0, 0, 2));
+        // Un programa que sube el cursor hasta el cover y escribe en una de sus filas.
+        let mut e = placed_cover(0x1a, 2);
+        e.feed(b"\x1b[4;8Hxyz\x1b[12;1H");
+        assert_eq!(e.cover_place(), at(false, 0, 0, 0));
+        let mut e = placed_cover(0x1a, 0);
+        e.feed(b"\x1b[12;1H\x1b[38;2;26;23;5m\xe2\x96\x88\x1b[0m");
+        assert_eq!(e.cover_place(), at(false, 0, 0, 0));
+    }
+
+    /// Sin saber del cover (las vistas previas de settings, `--check-design`): sale de lo que se ve.
+    #[test]
+    fn cover_place_without_notes() {
+        let (mut e, _rx) = emu();
+        e.resize(40, 14);
+        let mut cover = String::from("\x1b]9271;shift;1\x07");
+        for r in 3..=8 {
+            cover += &format!("\x1b[{r};2H\x1b[38;2;27;23;{r}m\u{2588}\x1b[0m\x1b[{r};21Hpanel row {r}");
+        }
+        e.feed(cover.as_bytes());
+        assert_eq!(e.cover_place(), place::Place { on: true, layout: 1, row: 0, rows: 8, col: 1, right: 31 });
     }
 }

@@ -1048,6 +1048,14 @@ impl Renderer {
         self.over.place(grid, cell, scale, cursor);
     }
 
+    /// Le dice al overlay donde quedo el cover del ultimo `view::build` (`Emu::cover_place`), en
+    /// pixeles de la pantalla como la grilla de `place_over`. `mine`: el overlay es el del diseño
+    /// del cover.
+    pub fn place_cover(&mut self, c: &Consts, p: crate::cover::place::Place, mine: bool) {
+        let (_, cell, _, _) = over_place(c, 1.0, 0, None);
+        self.over.place_cover(p.shown([c.origin[0] as f32, c.origin[1] as f32], cell, mine));
+    }
+
     /// Sin ventana: el tamaño de lo que se dibuja.
     pub fn canvas(&mut self, w: u32, h: u32) -> Result<()> {
         let d = D3D11_TEXTURE2D_DESC {
