@@ -1040,12 +1040,22 @@ impl Renderer {
         Ok(true)
     }
 
-    /// Le dice al overlay donde quedaron la grilla y el cursor del ultimo `view::build`. `shift`: las
-    /// columnas que se corrio el cover del diseño para quedar centrado (cover/design.rs); el overlay
-    /// ve la grilla empezar ahi, asi lo que busca en la columna 1 lo encuentra.
+    /// Le dice a los overlays donde quedaron la grilla y el cursor del ultimo `view::build`. `shift`:
+    /// las columnas que se corrio el cover del diseño para quedar centrado (cover/design.rs); el
+    /// overlay del cover ve la grilla empezar ahi, asi lo que busca en la columna 1 lo encuentra. El
+    /// vivo ve la grilla entera.
     pub fn place_over(&mut self, c: &Consts, scale: f32, shift: u16) {
+        let whole = over_place(c, scale, 0, None).0;
         let (grid, cell, scale, cursor) = over_place(c, scale, shift, self.cursor_cell);
-        self.over.place(grid, cell, scale, cursor);
+        self.over.place([grid, whole], cell, scale, cursor);
+    }
+
+    /// Le dice al overlay donde quedo el cover del ultimo `view::build` (`Emu::cover_place`), en
+    /// pixeles de la pantalla como la grilla de `place_over`. `mine`: el overlay es el del diseño
+    /// del cover.
+    pub fn place_cover(&mut self, c: &Consts, p: crate::cover::place::Place, mine: bool) {
+        let (_, cell, _, _) = over_place(c, 1.0, 0, None);
+        self.over.place_cover(p.shown([c.origin[0] as f32, c.origin[1] as f32], cell, mine));
     }
 
     /// Sin ventana: el tamaño de lo que se dibuja.
@@ -1094,9 +1104,27 @@ impl Renderer {
         }
     }
 
-    /// Espera a que la placa de video termine lo que tiene pendiente.
+    /// Espera a que la placa de video termine lo que tiene pendiente (una consulta de evento: sin
+    /// copiar nada a la memoria).
     pub fn finish(&self) {
-        let _ = self.read_back();
+        unsafe {
+            let d = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+            let mut q = None;
+            if self.device.CreateQuery(&d, Some(&mut q)).is_err() {
+                return;
+            }
+            let Some(q) = q else { return };
+            self.ctx.End(&q);
+            let mut done = 0i32;
+            let t0 = std::time::Instant::now();
+            // Mientras no termino no escribe nada (S_FALSE); un dispositivo perdido da error.
+            while done == 0 && self.ctx.GetData(&q, Some(&mut done as *mut i32 as *mut _), 4, 0).is_ok() {
+                if t0.elapsed() > std::time::Duration::from_secs(10) {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
     }
 
     pub fn atlas_cols(&self) -> u32 {
@@ -1429,6 +1457,12 @@ pub(crate) unsafe fn compile_src(src: &str, entry: &str, target: &str) -> Result
 }
 
 const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
+
+/// El vertex shader de pantalla entera, para probar los overlays sin renderer (cover/overlay.rs).
+#[cfg(test)]
+pub(crate) unsafe fn test_vs(device: &ID3D11Device) -> Result<ID3D11VertexShader> {
+    shaders(device).map(|s| s.0)
+}
 
 unsafe fn shaders(device: &ID3D11Device) -> Result<(ID3D11VertexShader, ID3D11PixelShader)> {
     let vsb = bytecode(CELLS_VS, SHADER, "vs", "vs_4_0")?;

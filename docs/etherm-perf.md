@@ -183,6 +183,92 @@ reaches 22 ms. This is why only the hotkey, which doesn't start a process, gets 
 - **The first key after a show** is pwsh's 11–16 ms. Making it faster is up to PSReadLine, or a shell
   kept warm by typing into it, which would change its state and was not tried.
 
+## Shader warm-up
+
+Etherm 0.18, December 2026, same desktop (debug builds, other agents compiling on the machine at the same
+time). A design's overlay is HLSL compiled at runtime with `D3DCompile` (fxc); a shader that is not in the
+disk cache (`cover/shader_cache.rs`) made the tab show the cover without its drawing for seconds, and in
+Settings each design you passed queued a compile that was never cancelled.
+
+### What was built
+
+- **Background warm-up** (`cover/warm.rs`): one thread per process compiles every design in every render
+  mode into the disk cache, one shader at a time, at the lowest thread priority and with EcoQoS (efficiency
+  cores). Order: the cover's overlay in its mode, the live overlay, the cover design, then every other
+  design and mode. It starts 5 s after `overlay::prewarm` (the first pane is up by then), at once when
+  Settings opens, and 2 s after anything changes under `designs\` (`FindFirstChangeNotification`). Before
+  each compile it waits while a tab is compiling something it needs now, while the CPU is over 50% busy
+  (`GetSystemTimes`, 250 ms), while a full-screen app runs (`SHQueryUserNotificationState`) and in battery
+  saver. Cached shaders are skipped (a file check, not read into memory). One process at a time per cache
+  folder (named mutex), so Ethereon's host, standalone windows and the spare don't repeat the work.
+- **Priority between requests** (`shader_cache::Ctx`): a tab that needs a shader the background is compiling
+  waits for that compile and raises its thread to normal priority. A tab's compile waits 0.3 s before
+  starting and doesn't start if no tab wants that design any more (`overlay.rs`: each load knows the tabs
+  waiting for it; Settings checks the config once per 250 ms tick, so a design seen for one tick is dropped).
+  One that already started goes on at the lowest priority and still ends in the cache.
+- **Cache size**: by bytes, not files: up to 64 MB, least recently used first (reading a file renews its
+  date), never what the running process uses or the chosen designs. All 21 of the user's designs in their 4
+  modes are 61 shaders and 2.9 MB, so this is ~20x headroom (several palettes, edited versions, live
+  overlays). Before: the newest 256 files by creation date, so the daily design could be pushed out by a
+  sweep.
+
+### Results
+
+Scratch `ETHERM_CONFIG_DIR` with copies of the user's 21 designs, cache deleted before each run, times from
+`ETHERM_STARTUP_TRACE` (`overlay-installed` after the change), one run each:
+
+| | before (0.18.0) | after |
+|---|---|---|
+| A design shown for the first time in an open tab (config switched to it, like a new tab with it), `detonation` | 4046 ms | 375 ms |
+| same, `ronin` (the slowest shader, 10–26 s alone) | 10201 ms | 664 ms |
+| Settings → Cover → Design list, 4 designs down 100 ms apart, landing on `valley`: last key to its art | 4465 ms | 156 ms (cache warmed) |
+| same, Settings opened 10 s after a cold start (the warm-up has barely begun) | 4465 ms | 3845 ms |
+
+"After" assumes the warm-up has finished: on a cold cache it took **246 s** for 59 shaders, using 0.59 of one
+core on average (process CPU time over that period; 16 threads on this machine). The remaining ~0.3–0.6 s
+of a first show is the 250 ms config poll, opening the design's images and the upload. With the cache
+already filled, a later start compiles nothing (no `shader warm-up` line in the events log).
+
+The cold Settings case only gains what cancellation gives: the compile of the landed design itself is the
+floor. In both builds the passed designs were coalesced by the 250 ms tick into one intermediate load; before,
+it compiled to the end at normal priority; now it is cancelled if it was seen for one tick, or demoted.
+
+### Compile flags and DXC (measured, not changed)
+
+`cargo test -p etherm compile_bench -- --ignored --nocapture` (all 61 shaders of the user's designs, serial):
+
+| flags | total | median | max (ronin) | bytecode |
+|---|---|---|---|---|
+| `OPTIMIZATION_LEVEL3` (what Etherm uses) | 174.5 s | 0.21 s | 26.0 s | 1x |
+| `OPTIMIZATION_LEVEL1` (default) | 175.4 s | 0.23 s | 24.6 s | 1x |
+| `OPTIMIZATION_LEVEL0` | 171.6 s | 0.22 s | 23.7 s | ~1x |
+| `SKIP_OPTIMIZATION` | 42.2 s | 0.12 s | 5.3 s (ronin 2.6 s) | ~2x |
+| `OPTIMIZATION_LEVEL3 \| SKIP_VALIDATION` | 171.6 s | 0.24 s | 23.0 s | 1x |
+
+- The optimization level and skipping validation change nothing: fxc's time goes to unrolling and flattening
+  the designs' loops, which it does at every level. Only `SKIP_OPTIMIZATION` is faster (4x overall, 10x for
+  ronin), with twice the bytecode.
+- Its cost on the GPU: `--check-design` at 164x46 drew ronin, crypt, detonation, sailboat, paladin and
+  skyship at 1.03–1.13 ms per overlay frame with either flag (second run of each). That number is dominated by
+  the debug build's CPU side, so it only shows nothing is badly worse; a GPU-timestamp measurement was not
+  done. Not adopted. A possible next step: compile a cache miss with `SKIP_OPTIMIZATION` to show it in a few
+  seconds, and let the warm-up replace it with the optimized one for the next tab.
+- `d3dcompiler_47` compiles in parallel (8 shaders: 37.2 s one after another, 23.3 s on 8 threads, about the
+  slowest one alone), so passed designs never made the landed one wait on a lock; they only took cores.
+- At the background pace (lowest priority + EcoQoS) the slowest shader took 23.5 s against 17.6 s at normal
+  priority (1.3x).
+- **DXC** doesn't apply: it emits DXIL (shader model 6), which Direct3D 11 can't load. Etherm would need
+  Direct3D 12 for it.
+
+### Left open
+
+- A design used only as a live overlay is warmed in its default mode (what the live lane uses) along with
+  every other mode; nothing is skipped by role.
+- Cover image shaders (`anim.rs`, the transitions of the cover's own layers) are not warmed: none of the
+  user's designs has one, and they start 1.5 s after the tab opens anyway.
+- A process that doesn't hold the warm-up mutex doesn't warm its own palette if it differs from the owner's
+  (only with per-profile color schemes); it retries every 10 s and does it once the owner is done.
+
 ## Verdict (notebook)
 
 Measured on branch `etherm-perf` rebased on `origin/etherm` at **4c1980b** (the merged terminal look).
@@ -466,3 +552,5 @@ frame already built). That would give about 2219 / 10 ≈ 200x for (c). This was
 - `apps/etherm/bench/profile-marks.ps1`: profile breakdown; `bench/profile-block.ps1`: copy of the profile block.
 - `apps/etherm/src/trace.rs`: `ETHERM_STARTUP_TRACE`.
 - `apps/etherm/src/spare.rs`: the spare.
+- `apps/etherm/src/cover/warm.rs`, `cover/shader_cache.rs`: the shader warm-up and cache; the
+  `compile_bench` test in `warm.rs`.

@@ -5,6 +5,11 @@
 //! la pantalla; la barra, settings y la paleta van encima. `update`, si esta, corre una vez por cuadro
 //! antes y deja lo suyo en `State`.
 //!
+//! Cada pestaña tiene dos (`Which`): el del diseño del cover (`[cover] overlay`, el que dibuja su arte
+//! sobre las celdas marca) y el vivo (`[live] overlay`), encima de toda la terminal todo el tiempo. El
+//! del cover va primero y el vivo lee lo que dejo (`keep`); cada uno con su `State`, sus imagenes, su
+//! `Time` y sus cuadros por segundo (`step`), y los dos con las mismas teclas, mouse, cursor y shell.
+//!
 //! Entre una salida y otra la terminal no se vuelve a armar: se repite la textura con el cuadro nuevo
 //! del shader (`Renderer::draw_over`), solo con la ventana visible. Leer y compilar el diseño va en un
 //! hilo; los cambios en sus archivos se ven solos (`sync`, un cuarto de segundo).
@@ -45,7 +50,9 @@ pub struct Pick {
     pub mode: String,
 }
 
-/// El diseño cuyo overlay va con esta config. Err: no existe.
+/// El diseño cuyo overlay va con esta config como el del cover (`[cover] overlay`). Err: no existe.
+/// El modo de render (`[cover] render`) es el del diseño del cover: otro diseño puesto como overlay
+/// solo toma el que recuerda para el (`[cover.render_by_design]`), si no, su modo de fabrica.
 pub fn chosen(cfg: &Config) -> std::result::Result<Option<Pick>, String> {
     let name = match &cfg.cover.overlay {
         Auto::Preset if super::fetch::chosen(cfg) == cs::Preset::Design => cfg.cover.design.trim(),
@@ -55,12 +62,32 @@ pub fn chosen(cfg: &Config) -> std::result::Result<Option<Pick>, String> {
     if matches!(name, "" | "off" | "none") {
         return Ok(None);
     }
-    let pick = |dir| Pick { dir, mode: design::mode_for(cfg, name) };
+    let mode = if with_cover(cfg) { design::mode_for(cfg, name) } else { design::own_mode(cfg, name) };
     match design::find(name) {
-        Some(dir) => Ok(Some(pick(dir))),
+        Some(dir) => Ok(Some(Pick { dir, mode })),
         None if matches!(cfg.cover.overlay, Auto::Preset) => Ok(None),
         None => Err(format!("Overlay: no design {name:?}.")),
     }
+}
+
+/// El overlay vivo (`[live] overlay`): va encima de toda la terminal todo el tiempo, con cualquier
+/// cover y sin cover, en el modo de fabrica de su diseño (los modos de render son del cover). Si es
+/// el mismo diseño que el overlay del cover, no va dos veces. Err: no existe.
+pub fn live(cfg: &Config) -> std::result::Result<Option<Pick>, String> {
+    let name = cfg.live.overlay.trim();
+    if matches!(name, "" | "off" | "none") {
+        return Ok(None);
+    }
+    let dir = design::find(name).ok_or_else(|| format!("Live overlay: no design {name:?}."))?;
+    if chosen(cfg).ok().flatten().is_some_and(|p| p.dir == dir) {
+        return Ok(None);
+    }
+    Ok(Some(Pick { dir, mode: String::new() }))
+}
+
+/// Lo que piden los dos (el del cover y el vivo), para empezar a prepararlo al arrancar (`prewarm`).
+pub fn wanted(cfg: &Config) -> Vec<Pick> {
+    [chosen(cfg), live(cfg)].into_iter().filter_map(|p| p.ok().flatten()).collect()
 }
 
 /// El overlay es el del diseño del cover (el suyo, `auto`, o el mismo por nombre): ve la grilla
@@ -235,7 +262,7 @@ fn alive(w: &Want) -> bool {
 }
 
 /// Si alguna pestaña todavia espera lo que esta armando un hilo.
-fn wanted(id: usize, key: &Key) -> bool {
+fn awaited(id: usize, key: &Key) -> bool {
     let c = cache().0.lock().unwrap_or_else(|e| e.into_inner());
     match c.iter().find(|e| e.dev == id && e.key == *key && e.ready.is_none()) {
         Some(Entry { wants: Some(w), .. }) => w.iter().any(alive),
@@ -244,8 +271,8 @@ fn wanted(id: usize, key: &Key) -> bool {
 }
 
 /// Cuantos quedan guardados sin que nadie los use (las imagenes de uno grande pesan cientos de MB en
-/// la placa). Los que usa algun panel viven igual en ese panel.
-const KEEP: usize = 2;
+/// la placa): el del cover, el vivo y uno mas. Los que usa algun panel viven igual en ese panel.
+const KEEP: usize = 3;
 
 fn cache() -> &'static (Mutex<Vec<Entry>>, Condvar) {
     static C: OnceLock<(Mutex<Vec<Entry>>, Condvar)> = OnceLock::new();
@@ -319,7 +346,7 @@ fn obtain(dev: &ID3D11Device, key: &Key, want: Option<Want>) -> std::result::Res
     }
     crate::trace::mark("overlay-load");
     let k = key.clone();
-    let ctx = Ctx::wanted(move || wanted(id, &k));
+    let ctx = Ctx::wanted(move || awaited(id, &k));
     let r = ctx.run(|| load(key)).map_err(|msg| Fail { msg, gpu: false }).and_then(|b| {
         crate::trace::mark("overlay-read");
         unsafe { upload(dev, &b) }.map(Arc::new).map_err(|e| Fail::gpu(dev, e))
@@ -341,22 +368,25 @@ fn obtain(dev: &ID3D11Device, key: &Key, want: Option<Want>) -> std::result::Res
     r
 }
 
-/// Deja listo en otro hilo el overlay de `dir` en este dispositivo, antes de que lo pida una pestaña:
-/// al arrancar el host de embed (o la ventana), la primera pestaña lo pone en su primer cuadro.
-pub fn prewarm(dev: &ID3D11Device, pick: Pick, pal: Palette) {
+/// Deja listos en otros hilos los overlays de `picks` (el del cover y el vivo) en este dispositivo,
+/// antes de que los pida una pestaña: al arrancar el host de embed (o la ventana), la primera pestaña
+/// los pone en su primer cuadro.
+pub fn prewarm(dev: &ID3D11Device, picks: Vec<Pick>, pal: Palette) {
     // Y despues, de fondo, los demas diseños (warm.rs), para que ninguno tarde la primera vez.
-    super::warm::kick(vec![pick.clone()], pal.clone(), false);
-    let dev = Dev(dev.clone());
-    let _ = std::thread::Builder::new().name("overlay-prewarm".into()).spawn(move || {
-        unsafe {
-            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        }
-        let key = Key::of(pick, &pal);
-        if let Err(f) = obtain(dev.get(), &key, None) {
-            crate::events::note(&format!("overlay {}: prewarm failed: {}", key.name(), f.msg));
-        }
-    });
+    super::warm::kick(picks.clone(), pal.clone(), false);
+    for pick in picks {
+        let (dev, pal) = (Dev(dev.clone()), pal.clone());
+        let _ = std::thread::Builder::new().name("overlay-prewarm".into()).spawn(move || {
+            unsafe {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            let key = Key::of(pick, &pal);
+            if let Err(f) = obtain(dev.get(), &key, None) {
+                crate::events::note(&format!("overlay {}: prewarm failed: {}", key.name(), f.msg));
+            }
+        });
+    }
 }
 
 type SlotIn = Mutex<Option<std::result::Result<Ready, Fail>>>;
@@ -429,17 +459,13 @@ struct Target {
     srv: ID3D11ShaderResourceView,
 }
 
+/// Lo de un diseño puesto en la placa de video.
 struct Gpu {
     passes: Vec<Pass>,
     consts: ID3D11Buffer,
     /// Lineal y sin repetir, para los que promedian (render.hlsl).
     sampler: Option<ID3D11SamplerState>,
     globals: Globals,
-    /// La terminal, y entre un shader y otro.
-    targets: Vec<Target>,
-    size: (u32, u32),
-    /// `targets[0]` tiene la terminal dibujada.
-    fresh: bool,
     /// Llego tarde: desde cuando aparece de a poco (`FADE`), y la mezcla que lo hace.
     fade: Option<f64>,
     blend: Option<ID3D11BlendState>,
@@ -448,8 +474,31 @@ struct Gpu {
     lap: u64,
 }
 
-/// Lo que pasa en la terminal, en segundos del reloj del overlay.
-pub struct Overlay {
+/// Cual de los dos overlays de la pestaña: el del diseño del cover (`[cover] overlay`) o el vivo
+/// (`[live] overlay`), que va encima de toda la terminal todo el tiempo. Se dibujan en ese orden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    Cover = 0,
+    Live = 1,
+}
+
+impl Which {
+    pub const ALL: [Which; 2] = [Which::Cover, Which::Live];
+
+    /// Como se lo nombra en el registro (events.rs).
+    fn tag(self) -> &'static str {
+        match self {
+            Which::Cover => "overlay",
+            Which::Live => "live overlay",
+        }
+    }
+}
+
+/// Un overlay de la pestaña: que diseño, si se esta leyendo, lo puesto y su reloj. Cada uno tiene su
+/// `State`, sus imagenes, sus cuadros por segundo y su `Time`; lo que pasa en la terminal (teclas,
+/// mouse, cursor, shell, sonido, foco) es lo mismo para los dos (`Overlay`).
+#[derive(Default)]
+struct Lane {
     key: Option<Key>,
     loading: Option<Slot>,
     gpu: Option<Gpu>,
@@ -457,14 +506,89 @@ pub struct Overlay {
     retry: Option<Retry>,
     /// Desde cuando se dibuja la terminal sin el overlay que se pidio (se esta leyendo, o no anda).
     plain: Option<f64>,
+    /// Ya se le dijo que diseño va (aunque sea ninguno).
+    synced: bool,
+    /// Cuando corrio por ultima vez con su reloj andando, y cuantos cuadros lleva.
+    last: f64,
+    frame: u32,
+    /// La grilla que ve: la del cover, corrida como el cover centrado (`Renderer::place_over`).
+    grid: [f32; 4],
+}
+
+impl Lane {
+    /// Cuanto falta para su proximo cuadro (negativo: ya toca) y cada cuanto le toca. None: no hay
+    /// nada puesto, o esta en pausa sin el foco.
+    fn wait(&self, now: f64, focused: bool) -> Option<(f64, f64)> {
+        let g = self.gpu.as_ref()?;
+        // Mientras aparece (`FADE`) sigue aunque pida pausa sin el foco: si no, quedaba quieto en el
+        // primer cuadro de la mezcla, la terminal sola sin el dibujo.
+        let fps = g.passes.iter().filter(|p| focused || !p.pause || g.fade.is_some()).map(|p| p.fps).max()?;
+        // Mientras aparece, a 60 cuadros aunque el shader pida menos.
+        let fps = if g.fade.is_some() { fps.max(60) } else { fps };
+        let every = 1.0 / fps.max(1) as f64;
+        Some((self.last + every - now, every))
+    }
+}
+
+/// Un cuadro que no le toca a un overlay igual lo corre si le falta menos que esta parte de su
+/// periodo: con dos a ritmos distintos (30 y 24) la pestaña se dibuja al ritmo del mas rapido y no a
+/// la suma de los dos.
+const EARLY: f64 = 0.4;
+
+/// Como corre un overlay en un cuadro.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// Con su reloj andando: `Time`, `Delta`, `update`.
+    Run,
+    /// Lo de abajo cambio pero a el no le toca (otro ritmo, o en pausa sin el foco): el mismo `Time`
+    /// que la vez anterior, `Delta` 0 y sin `update`, sobre lo nuevo de abajo.
+    Hold,
+    /// Nada que hacer: lo que dejo la vez anterior (`Overlay::kept`) sigue valiendo.
+    Skip,
+}
+
+/// Que hace en este cuadro uno de los overlays puestos. `fresh`: se dibujo la terminal de nuevo;
+/// `due`: le toca a el; `below`: el de abajo corrio; `last`: es el de arriba (escribe la pantalla, no
+/// se puede saltear); `kept`: lo que dejo la vez anterior esta.
+fn step(fresh: bool, due: bool, below: bool, last: bool, kept: bool) -> Step {
+    if fresh || due {
+        Step::Run
+    } else if below {
+        Step::Hold
+    } else if last || !kept {
+        // Sin que nada cambie (un cuadro que llego antes de tiempo): como siempre.
+        Step::Run
+    } else {
+        Step::Skip
+    }
+}
+
+/// Lo que pasa en la terminal, en segundos del reloj de los overlays, y los dos overlays de la
+/// pestaña (`Which`).
+pub struct Overlay {
+    lanes: [Lane; 2],
+    /// La terminal (`targets[0]`), las del medio entre una capa y otra (`mids`) y, con los dos
+    /// overlays puestos, la que deja el del cover para el vivo (`keep`).
+    targets: Vec<Target>,
+    size: (u32, u32),
+    mids: usize,
+    keep: Option<usize>,
+    /// `targets[0]` tiene la terminal dibujada.
+    fresh: bool,
+    /// La terminal se dibujo de nuevo desde el ultimo `run`.
+    changed: bool,
+    /// `keep` tiene lo del ultimo cuadro del overlay del cover.
+    kept: bool,
     born: Instant,
     /// Un reloj a mano (`--check-design`).
     pub clock: Option<f64>,
-    last: f64,
-    frame: u32,
+    cell: [f32; 2],
+    scale: f32,
     cursor: [f32; 4],
     cursor_prev: [f32; 4],
     cursor_at: f64,
+    /// Donde quedo el cover de la pestaña (place.rs, `Cover*` de common.hlsl).
+    cover: super::place::Shown,
     key_at: f64,
     mouse: [f32; 2],
     mouse_at: f64,
@@ -481,23 +605,30 @@ pub struct Overlay {
     pub focused: bool,
     /// Windows dijo que la ventana no se ve (tapada entera, pantalla bloqueada).
     pub hidden: bool,
+    /// El overlay del cover es el del diseño del cover (`with_cover`): el que dibuja su arte sobre las
+    /// celdas marca. Con otro (o ninguno) las marcas no se pintan (`draws_art`).
+    pub art: bool,
 }
 
 impl Default for Overlay {
     fn default() -> Self {
         Self {
-            key: None,
-            loading: None,
-            gpu: None,
-            retry: None,
-            plain: None,
+            lanes: Default::default(),
+            targets: Vec::new(),
+            size: (0, 0),
+            mids: 0,
+            keep: None,
+            fresh: false,
+            changed: false,
+            kept: false,
             born: Instant::now(),
             clock: None,
-            last: 0.0,
-            frame: 0,
+            cell: [0.0; 2],
+            scale: 1.0,
             cursor: [0.0; 4],
             cursor_prev: [0.0; 4],
             cursor_at: 0.0,
+            cover: Default::default(),
             key_at: NEVER,
             mouse: [-1.0; 2],
             mouse_at: NEVER,
@@ -511,6 +642,7 @@ impl Default for Overlay {
             ear: Ear::default(),
             focused: true,
             hidden: false,
+            art: false,
         }
     }
 }
@@ -520,77 +652,104 @@ impl Overlay {
         self.clock.unwrap_or_else(|| self.born.elapsed().as_secs_f64())
     }
 
+    fn lane(&mut self, w: Which) -> &mut Lane {
+        &mut self.lanes[w as usize]
+    }
+
+    /// Hay alguno puesto.
     pub fn active(&self) -> bool {
-        self.gpu.is_some()
+        self.lanes.iter().any(|l| l.gpu.is_some())
     }
 
-    /// Se esta leyendo el overlay que se pidio (ver `embed::App::embed_reveal`).
+    /// El overlay `w` esta puesto y dibujando.
+    pub fn shows(&self, w: Which) -> bool {
+        self.lanes[w as usize].gpu.is_some()
+    }
+
+    /// El arte del cover se esta dibujando: su overlay es el del diseño y esta puesto. Si no (otro
+    /// overlay en su lugar, uno que fallo o que todavia se lee), las celdas marca van en blanco
+    /// (view.rs): si no, quedaba a la vista una franja de colores donde iba el dibujo.
+    pub fn draws_art(&self) -> bool {
+        self.art && self.shows(Which::Cover)
+    }
+
+    /// Se esta leyendo alguno de los que se pidieron (ver `embed::App::embed_reveal`).
     pub fn loading(&self) -> bool {
-        self.loading.is_some()
+        self.lanes.iter().any(|l| l.loading.is_some())
     }
 
-    /// Ya sabe que overlay va y no espera nada: un panel oculto no necesita volver a mirar.
+    /// Ya sabe que overlays van y no espera nada: un panel oculto no necesita volver a mirar.
     pub fn settled(&self) -> bool {
-        self.key.is_some() && self.loading.is_none()
+        self.lanes.iter().all(|l| l.synced && l.loading.is_none()) && self.lanes.iter().any(|l| l.key.is_some())
     }
 
     /// La ventana esta oculta: lo dibujado sin el overlay no se vio (no aparece de a poco).
     pub fn unseen(&mut self) {
-        self.plain = None;
+        for l in &mut self.lanes {
+            l.plain = None;
+        }
     }
 
     // --- Que se muestra ---
 
-    /// Que el overlay sea el de `dir` con los colores de ahora: si cambio algo lo pone ya (si otra
+    /// Que el overlay `w` sea el de `pick` con los colores de ahora: si cambio algo lo pone ya (si otra
     /// pestaña o `prewarm` lo dejaron listo) o lo lee y compila en un hilo, que llama a `wake` al
     /// terminar (la ventana vuelve a llamar a `sync` y lo pone). Devuelve algo cuando cambio lo que se
     /// ve: Err, que no anda (queda el de antes, salvo que sea otro diseño).
-    pub fn sync(&mut self, dev: &ID3D11Device, pick: Option<Pick>, pal: &Palette, wake: impl Fn() + Send + 'static) -> Option<std::result::Result<(), String>> {
+    pub fn sync(&mut self, dev: &ID3D11Device, w: Which, pick: Option<Pick>, pal: &Palette, wake: impl Fn() + Send + 'static) -> Option<std::result::Result<(), String>> {
+        self.lane(w).synced = true;
         let Some(pick) = pick else {
-            self.loading = None;
-            self.tap = None;
-            self.plain = None;
-            self.retry = None;
-            let had = self.key.take();
-            let shown = self.gpu.take().is_some();
+            let l = self.lane(w);
+            l.loading = None;
+            l.plain = None;
+            l.retry = None;
+            let had = l.key.take();
+            let shown = l.gpu.take().is_some();
+            if shown {
+                self.lanes_changed();
+            }
             if let (true, Some(k)) = (shown, &had) {
                 // Lo que ya esta en la grilla (el cover) queda sin su dibujo: que se sepa por que.
-                crate::events::note(&format!("overlay {}: off, the config no longer asks for it", k.name()));
+                crate::events::note(&format!("{} {}: off, the config no longer asks for it", w.tag(), k.name()));
             }
             return (shown || had.is_some()).then_some(Ok(()));
         };
         let key = Key::of(pick, pal);
-        if self.key.as_ref() != Some(&key) {
-            if self.key.as_ref().is_some_and(|k| k.dir != key.dir || k.mode != key.mode) {
-                self.gpu = None;
-                self.tap = None;
+        let l = self.lane(w);
+        if l.key.as_ref() != Some(&key) {
+            let other = l.key.as_ref().is_some_and(|k| k.dir != key.dir || k.mode != key.mode);
+            if other && l.gpu.take().is_some() {
+                self.lanes_changed();
             }
-            self.key = Some(key.clone());
-            self.retry = None;
+            let l = self.lane(w);
+            l.key = Some(key.clone());
+            l.retry = None;
             if let Some(r) = peek(dev, &key) {
-                self.loading = None;
-                return Some(self.installed(dev, Ok(r), pal));
+                l.loading = None;
+                return Some(self.installed(dev, w, Ok(r), pal));
             }
-            self.start(dev, key, wake);
+            self.start(dev, w, key, wake);
             return None;
         }
-        let Some(slot) = &self.loading else {
+        let Some(slot) = l.loading.clone() else {
             // Falta porque no anduvo: otra vez cuando toque (`Retry`).
-            if self.gpu.is_none() && self.retry.as_ref().and_then(|r| r.at).is_some_and(|at| self.now() >= at) {
-                self.start(dev, key, wake);
+            let now = self.now();
+            let l = self.lane(w);
+            if l.gpu.is_none() && l.retry.as_ref().and_then(|r| r.at).is_some_and(|at| now >= at) {
+                self.start(dev, w, key, wake);
             }
             return None;
         };
         let r = slot.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-        self.loading = None;
-        Some(self.installed(dev, r, pal))
+        self.lane(w).loading = None;
+        Some(self.installed(dev, w, r, pal))
     }
 
     /// Lee y compila (o saca de lo guardado) el overlay de `key` en un hilo, que llama a `wake` al
     /// terminar.
-    fn start(&mut self, dev: &ID3D11Device, key: Key, wake: impl Fn() + Send + 'static) {
+    fn start(&mut self, dev: &ID3D11Device, w: Which, key: Key, wake: impl Fn() + Send + 'static) {
         let slot = Slot::default();
-        self.loading = Some(slot.clone());
+        self.lane(w).loading = Some(slot.clone());
         let dev = Dev(dev.clone());
         let want = Arc::downgrade(&slot);
         let spawned = std::thread::Builder::new().name("overlay".into()).spawn(move || {
@@ -600,53 +759,58 @@ impl Overlay {
         });
         if let Err(e) = spawned {
             // Sin hilo no llega nunca: se prueba de nuevo despues.
-            self.loading = None;
-            self.failed(Fail { msg: format!("Overlay: {e}"), gpu: true });
+            self.lane(w).loading = None;
+            self.failed(w, Fail { msg: format!("Overlay: {e}"), gpu: true });
         }
     }
 
     /// Pone lo que llego o anota que fallo (para volver a probar), y lo cuenta en events.rs.
-    fn installed(&mut self, dev: &ID3D11Device, r: std::result::Result<Ready, Fail>, pal: &Palette) -> std::result::Result<(), String> {
-        match r.and_then(|b| self.install_ready(dev, &b, pal).map_err(|e| Fail::gpu(dev, e))) {
+    fn installed(&mut self, dev: &ID3D11Device, w: Which, r: std::result::Result<Ready, Fail>, pal: &Palette) -> std::result::Result<(), String> {
+        match r.and_then(|b| self.install_ready(dev, w, &b, pal).map_err(|e| Fail::gpu(dev, e))) {
             Ok(()) => {
-                if let (Some(p), Some(k)) = (self.retry.take(), &self.key) {
-                    crate::events::note(&format!("overlay {}: on after {} failed tries", k.name(), p.tries));
+                let l = self.lane(w);
+                if let (Some(p), Some(k)) = (l.retry.take(), &l.key) {
+                    crate::events::note(&format!("{} {}: on after {} failed tries", w.tag(), k.name(), p.tries));
                 }
                 Ok(())
             }
-            Err(f) => Err(self.failed(f)),
+            Err(f) => Err(self.failed(w, f)),
         }
     }
 
     /// Otro intento que fallo: cuando se prueba de nuevo. Devuelve el error, para el aviso.
-    fn failed(&mut self, fail: Fail) -> String {
-        let tries = self.retry.as_ref().map_or(0, |r| r.tries) + 1;
-        let at = (fail.gpu || tries <= LOAD_TRIES).then(|| self.now() + backoff(tries - 1));
+    fn failed(&mut self, w: Which, fail: Fail) -> String {
+        let now = self.now();
+        let l = self.lane(w);
+        let tries = l.retry.as_ref().map_or(0, |r| r.tries) + 1;
+        let at = (fail.gpu || tries <= LOAD_TRIES).then(|| now + backoff(tries - 1));
         // Al registro la primera vez y cuando cambia lo que dice (no cada intento).
-        if self.retry.as_ref().is_none_or(|r| r.fail != fail) || at.is_none() {
-            let name = self.key.as_ref().map(Key::name).unwrap_or_default();
+        if l.retry.as_ref().is_none_or(|r| r.fail != fail) || at.is_none() {
+            let name = l.key.as_ref().map(Key::name).unwrap_or_default();
             let next = match at {
                 Some(_) => format!("tries again in {} s", backoff(tries - 1)),
                 None => "not again until its files change".into(),
             };
-            crate::events::note(&format!("overlay {name}: failed (try {tries}, {next}): {}", fail.msg));
+            crate::events::note(&format!("{} {name}: failed (try {tries}, {next}): {}", w.tag(), fail.msg));
         }
         let msg = fail.msg.clone();
-        self.retry = Some(Retry { tries, at, fail });
+        l.retry = Some(Retry { tries, at, fail });
         msg
     }
 
-    /// Pone estos shaders (ninguno: no hay overlay). `--check-design`, sin cache.
-    pub fn install(&mut self, dev: &ID3D11Device, built: &[Built], pal: &Palette) -> Result<()> {
+    /// Pone estos shaders como el overlay `w` (ninguno: no hay). `--check-design`, sin cache.
+    pub fn install(&mut self, dev: &ID3D11Device, w: Which, built: &[Built], pal: &Palette) -> Result<()> {
         let ready = Arc::new(unsafe { upload(dev, built)? });
-        self.install_ready(dev, &ready, pal)
+        self.install_ready(dev, w, &ready, pal)
     }
 
-    fn install_ready(&mut self, dev: &ID3D11Device, ready: &Ready, pal: &Palette) -> Result<()> {
-        self.gpu = None;
-        self.tap = None;
+    fn install_ready(&mut self, dev: &ID3D11Device, w: Which, ready: &Ready, pal: &Palette) -> Result<()> {
+        let had = self.lane(w).gpu.take().is_some();
         if ready.is_empty() {
-            self.plain = None;
+            self.lane(w).plain = None;
+            if had {
+                self.lanes_changed();
+            }
             return Ok(());
         }
         let mut passes = Vec::new();
@@ -663,19 +827,33 @@ impl Overlay {
             });
         }
         let mut globals = Globals::new(pal);
-        globals.seed = (self.born.elapsed().subsec_nanos() ^ std::process::id()) as f32 % 1000.0 / 1000.0;
+        globals.seed = (self.born.elapsed().subsec_nanos() ^ std::process::id() ^ ((w as u32) << 16)) as f32 % 1000.0 / 1000.0;
+        (globals.cell, globals.scale) = (self.cell, self.scale);
         let now = self.now();
+        let l = self.lane(w);
+        globals.grid = l.grid;
         // La pestaña ya se vio sin el dibujo: aparece de a poco en vez de saltar.
-        let fade = self.plain.take().filter(|t| now - t > LATE).map(|_| now);
+        let fade = l.plain.take().filter(|t| now - t > LATE).map(|_| now);
         crate::trace::mark(if fade.is_some() { "overlay-installed-late" } else { "overlay-installed" });
         let blend = if fade.is_some() { unsafe { fade_blend(dev) } } else { None };
         let sampler = unsafe { linear(dev) };
-        self.gpu = Some(Gpu { passes, consts: unsafe { fx::constants(dev)? }, sampler, globals, targets: Vec::new(), size: (0, 0), fresh: false, fade, blend, start: now, lap: 0 });
-        self.frame = 0;
-        self.last = now;
-        let hears = ready.iter().any(|r| r.audio);
-        self.tap = (hears && self.clock.is_none()).then(audio::tap);
+        l.gpu = Some(Gpu { passes, consts: unsafe { fx::constants(dev)? }, sampler, globals, fade, blend, start: now, lap: 0 });
+        l.frame = 0;
+        l.last = now;
+        self.lanes_changed();
         Ok(())
+    }
+
+    /// Se puso o se saco un overlay: lo guardado del de abajo ya no vale (y cambian las texturas que
+    /// hacen falta, ver `ready`), y puede cambiar si alguno escucha lo que suena.
+    fn lanes_changed(&mut self) {
+        self.kept = false;
+        let hears = self.lanes.iter().filter_map(|l| l.gpu.as_ref()).any(|g| g.passes.iter().any(|p| p.audio));
+        if !hears || self.clock.is_some() {
+            self.tap = None;
+        } else if self.tap.is_none() {
+            self.tap = Some(audio::tap());
+        }
     }
 
     // --- Lo que pasa en la terminal ---
@@ -716,8 +894,9 @@ impl Overlay {
         self.busy_at = self.now();
     }
 
-    /// Donde quedo la grilla y el cursor (None: no se ve; queda donde estaba, sin tamaño).
-    pub fn place(&mut self, grid: [f32; 4], cell: [f32; 2], scale: f32, cursor: Option<[f32; 4]>) {
+    /// Donde quedo la grilla y el cursor (None: no se ve; queda donde estaba, sin tamaño). `grids`:
+    /// la que ve cada overlay (`Which`); la del cover empieza donde quedo su columna 1.
+    pub fn place(&mut self, grids: [[f32; 4]; 2], cell: [f32; 2], scale: f32, cursor: Option<[f32; 4]>) {
         match cursor {
             Some(c) if c[..2] != self.cursor[..2] => {
                 // El primero no viene de ningun lado.
@@ -728,100 +907,173 @@ impl Overlay {
             Some(c) => self.cursor = c,
             None => (self.cursor[2], self.cursor[3]) = (0.0, 0.0),
         }
-        if let Some(g) = &mut self.gpu {
-            (g.globals.grid, g.globals.cell, g.globals.scale) = (grid, cell, scale);
+        (self.cell, self.scale) = (cell, scale);
+        for (l, grid) in self.lanes.iter_mut().zip(grids) {
+            l.grid = grid;
+            if let Some(g) = &mut l.gpu {
+                (g.globals.grid, g.globals.cell, g.globals.scale) = (grid, cell, scale);
+            }
         }
     }
 
-    /// En cuanto toca el proximo cuadro. None: no hay overlay, o esta en pausa.
+    /// Donde quedo el cover (lo calcula la pestaña una vez por cambio de la grilla, place.rs). Lo
+    /// guarda aca y no en los globales: un overlay que se pone entre un cuadro entero y otro lo ve igual.
+    pub fn place_cover(&mut self, s: super::place::Shown) {
+        self.cover = s;
+    }
+
+    /// En cuanto toca el proximo cuadro: el primero que le toque a alguno. None: no hay overlay, o
+    /// estan en pausa.
     pub fn due(&self) -> Option<Duration> {
-        let g = self.gpu.as_ref()?;
-        // Mientras aparece (`FADE`) sigue aunque pida pausa sin el foco: si no, quedaba quieto en el
-        // primer cuadro de la mezcla, la terminal sola sin el dibujo.
-        let fps = g.passes.iter().filter(|p| self.focused || !p.pause || g.fade.is_some()).map(|p| p.fps).max()?;
+        let now = self.now();
+        let left = self.lanes.iter().filter_map(|l| l.wait(now, self.focused)).map(|w| w.0).min_by(f64::total_cmp)?;
         if self.hidden {
             return Some(Duration::from_millis(500));
         }
-        // Mientras aparece (`FADE`), a 60 cuadros aunque el shader pida menos.
-        let fps = if g.fade.is_some() { fps.max(60) } else { fps };
-        let left = self.last + 1.0 / fps.max(1) as f64 - self.now();
         Some(Duration::from_secs_f64(left.clamp(0.001, 1.0)))
     }
 
     // --- Dibujar ---
 
-    /// Donde dibujar la terminal para que el overlay la lea. None: directo a la pantalla.
+    /// Las texturas del medio que hacen falta, y si hace falta `keep` (los dos puestos).
+    fn layout(&self) -> (usize, bool) {
+        let on: Vec<&Gpu> = self.lanes.iter().filter_map(|l| l.gpu.as_ref()).collect();
+        let mids = on.iter().map(|g| (g.passes.len() - 1).min(2)).max().unwrap_or(0);
+        (mids, on.len() > 1)
+    }
+
+    /// Donde dibujar la terminal para que los overlays la lean. None: directo a la pantalla.
     pub unsafe fn target(&mut self, dev: &ID3D11Device, w: u32, h: u32) -> Option<ID3D11RenderTargetView> {
-        if self.gpu.is_none() {
-            // Se pidio uno y todavia no esta: se esta viendo la terminal sola.
-            if self.key.is_some() && self.plain.is_none() {
-                self.plain = Some(self.now());
+        let now = self.now();
+        // Uno que se pidio y todavia no esta: se esta viendo sin el.
+        for l in &mut self.lanes {
+            if l.gpu.is_none() && l.key.is_some() && l.plain.is_none() {
+                l.plain = Some(now);
             }
+        }
+        if !self.active() {
             return None;
         }
-        let g = self.gpu.as_mut()?;
-        let want = 1 + (g.passes.len() - 1).min(2);
-        if g.size != (w, h) || g.targets.len() != want {
-            g.targets.clear();
-            g.size = (w, h);
+        let (mids, keep) = self.layout();
+        let want = 1 + mids + keep as usize;
+        if self.size != (w, h) || self.targets.len() != want || self.mids != mids || self.keep.is_some() != keep {
+            self.targets.clear();
+            self.size = (w, h);
+            self.kept = false;
             for _ in 0..want {
                 match target(dev, w.max(1), h.max(1)) {
-                    Ok(t) => g.targets.push(t),
+                    Ok(t) => self.targets.push(t),
                     Err(e) => {
                         // Sin memoria de video (un juego abierto): la terminal sola, y se vuelve a
                         // probar en un rato (`sync`).
-                        self.gpu = None;
-                        self.tap = None;
-                        self.failed(Fail::gpu(dev, e));
+                        self.targets.clear();
+                        for which in Which::ALL {
+                            if self.lane(which).gpu.take().is_some() {
+                                self.failed(which, Fail::gpu(dev, e.clone()));
+                            }
+                        }
+                        self.lanes_changed();
                         return None;
                     }
                 }
             }
+            (self.mids, self.keep) = (mids, keep.then_some(1 + mids));
         }
-        g.fresh = true;
-        Some(g.targets[0].rtv.clone())
+        self.fresh = true;
+        self.changed = true;
+        Some(self.targets[0].rtv.clone())
     }
 
-    /// La terminal de `target` sigue valiendo para ese tamaño.
+    /// La terminal de `target` sigue valiendo para ese tamaño y para los overlays que hay.
     pub fn ready(&self, w: u32, h: u32) -> bool {
-        self.gpu.as_ref().is_some_and(|g| g.fresh && g.size == (w, h))
+        let (mids, keep) = self.layout();
+        self.active() && self.fresh && self.size == (w, h) && self.mids == mids && self.keep.is_some() == keep && self.targets.len() == 1 + mids + keep as usize
     }
 
-    /// Un cuadro: los shaders, de la terminal a `back` (que queda puesto como destino).
+    /// Un cuadro: los overlays, de la terminal a `back` (que queda puesto como destino). El del cover
+    /// primero y el vivo encima, leyendo lo que dejo el otro; cada uno a su ritmo (`step`).
     pub unsafe fn run(&mut self, ctx: &ID3D11DeviceContext, vs: &ID3D11VertexShader, back: &ID3D11RenderTargetView) {
+        if !self.ready(self.size.0, self.size.1) {
+            return;
+        }
         let now = self.now();
-        let Some(g) = &mut self.gpu else { return };
-        let u = &mut g.globals;
-        u.size = [g.size.0 as f32, g.size.1 as f32];
-        let (time, lap) = shader_time(now - g.start);
-        if lap != g.lap {
-            // Otra vuelta: el diseño empieza de nuevo (ver `shader_time`).
-            g.lap = lap;
-            self.frame = 0;
-            for p in &g.passes {
-                ctx.ClearUnorderedAccessViewUint(&p.state.0, &[0; 4]);
+        let fresh = std::mem::take(&mut self.changed);
+        let hears = self.lanes.iter().filter_map(|l| l.gpu.as_ref()).any(|g| g.passes.iter().any(|p| p.audio));
+        let heard = match (&self.tap, hears) {
+            (_, false) => None,
+            (Some(t), true) => Some(*self.ear.listen(t, now)),
+            (None, true) => Some(*self.ear.pretend(now)),
+        };
+        ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
+        ctx.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx.IASetInputLayout(None);
+        let on: Vec<usize> = (0..self.lanes.len()).filter(|&i| self.lanes[i].gpu.is_some()).collect();
+        let mut below = false;
+        for (n, &i) in on.iter().enumerate() {
+            let last = n + 1 == on.len();
+            let due = self.lanes[i].wait(now, self.focused).is_some_and(|(left, every)| left <= every * EARLY);
+            let s = step(fresh, due, below, last, self.kept);
+            if s == Step::Skip {
+                continue;
+            }
+            below = true;
+            let from = if n == 0 { 0 } else { self.keep.unwrap_or(0) };
+            let to = if last { None } else { self.keep };
+            self.lane_run(ctx, vs, i, s == Step::Run, now, heard.as_ref(), (from, to), back);
+            if !last {
+                self.kept = true;
             }
         }
-        u.time = time;
-        u.delta = (now - self.last).clamp(0.0, 0.1) as f32;
-        u.frame = self.frame;
-        u.cursor = self.cursor;
-        u.cursor_prev = self.cursor_prev;
-        u.cursor_time = (now - self.cursor_at) as f32;
-        u.key_time = (now - self.key_at) as f32;
-        u.focus = self.focused as u32 as f32;
-        u.mouse = [self.mouse[0], self.mouse[1], (now - self.mouse_at) as f32, self.mouse_down as u32 as f32];
-        u.shell = [self.busy as u32 as f32, (now - self.busy_at) as f32, self.code as f32, self.done as f32];
-        u.tell_time();
-        if let Some(t) = &self.tap {
-            u.hear(self.ear.listen(t, now));
-        } else if g.passes.iter().any(|p| p.audio) {
-            u.hear(self.ear.pretend(now));
-        }
-        self.last = now;
-        self.frame = self.frame.wrapping_add(1);
+    }
 
-        // Llego tarde: la terminal sola abajo y el overlay encima, cada vez mas (0 a 1 en `FADE`).
+    /// Las capas del overlay `i`, de `targets[from]` a `targets[to]` (None: a `back`). `live`: con su
+    /// reloj andando; si no, quieto como quedo (ver `Step::Hold`).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lane_run(&mut self, ctx: &ID3D11DeviceContext, vs: &ID3D11VertexShader, i: usize, live: bool, now: f64, heard: Option<&audio::Heard>, (from, to): (usize, Option<usize>), back: &ID3D11RenderTargetView) {
+        let cursor = [self.cursor, self.cursor_prev];
+        let since = [(now - self.cursor_at) as f32, (now - self.key_at) as f32];
+        let mouse = [self.mouse[0], self.mouse[1], (now - self.mouse_at) as f32, self.mouse_down as u32 as f32];
+        let shell = [self.busy as u32 as f32, (now - self.busy_at) as f32, self.code as f32, self.done as f32];
+        let focus = self.focused as u32 as f32;
+        let size = [self.size.0 as f32, self.size.1 as f32];
+        // El vivo nunca es el diseño del cover: su Grid no se corre con el cover centrado.
+        let cover = super::place::Shown { mine: self.cover.mine && i == Which::Cover as usize, ..self.cover };
+        let (targets, mids) = (&self.targets, self.mids);
+        let l = &mut self.lanes[i];
+        let Some(g) = &mut l.gpu else { return };
+        let u = &mut g.globals;
+        u.size = size;
+        u.cover(&cover);
+        if live {
+            let (time, lap) = shader_time(now - g.start);
+            if lap != g.lap {
+                // Otra vuelta: el diseño empieza de nuevo (ver `shader_time`).
+                g.lap = lap;
+                l.frame = 0;
+                for p in &g.passes {
+                    ctx.ClearUnorderedAccessViewUint(&p.state.0, &[0; 4]);
+                }
+            }
+            u.time = time;
+            u.delta = (now - l.last).clamp(0.0, 0.1) as f32;
+            u.frame = l.frame;
+            [u.cursor, u.cursor_prev] = cursor;
+            [u.cursor_time, u.key_time] = since;
+            u.focus = focus;
+            u.mouse = mouse;
+            u.shell = shell;
+            u.tell_time();
+            if let (Some(h), true) = (heard, g.passes.iter().any(|p| p.audio)) {
+                u.hear(h);
+            }
+            l.last = now;
+            l.frame = l.frame.wrapping_add(1);
+        } else {
+            // Quieto: el mismo `Time` y lo demas como la vez anterior.
+            u.delta = 0.0;
+        }
+
+        // Llego tarde: lo de abajo y el overlay encima, cada vez mas (0 a 1 en `FADE`).
         let fade = match (g.fade, &g.blend) {
             (Some(t0), Some(b)) if now - t0 < FADE => Some((b.clone(), ((now - t0) / FADE).max(0.0) as f32)),
             _ => None,
@@ -830,38 +1082,42 @@ impl Overlay {
             g.fade = None;
             g.blend = None;
         }
-
-        ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
-        ctx.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctx.IASetInputLayout(None);
+        let out = match to {
+            Some(k) => &targets[k].rtv,
+            None => back,
+        };
         let last = g.passes.len() - 1;
-        for (i, p) in g.passes.iter().enumerate() {
+        for (j, p) in g.passes.iter().enumerate() {
             u.slides = p.sizes.len() as u32;
             for (s, (w, h)) in u.image_size.iter_mut().zip(p.sizes.iter().chain(std::iter::repeat(&(0, 0)))) {
                 *s = [*w as f32, *h as f32, 0.0, 0.0];
             }
-            // Lo que dejo el anterior: la terminal, o uno de los dos del medio.
-            let mid = |n: usize| 1 + n % (g.targets.len() - 1).max(1);
-            let from = if i == 0 { 0 } else { mid(i - 1) };
-            let to = if i == last { back } else { &g.targets[mid(i)].rtv };
-            let mixing = if i == last { fade.as_ref() } else { None };
+            // Lo que dejo la capa anterior: lo de abajo, o una de las del medio.
+            let mid = |n: usize| 1 + n % mids.max(1);
+            let src = if j == 0 { from } else { mid(j - 1) };
+            let dst = if j == last { out } else { &targets[mid(j)].rtv };
+            let mixing = if j == last { fade.as_ref() } else { None };
             if mixing.is_some() {
-                // La terminal (`targets[0]`, del mismo tamaño y formato que la pantalla) abajo.
+                // Lo de abajo (del mismo tamaño y formato que el destino) primero.
                 ctx.OMSetRenderTargets(None, None);
-                if let Ok(res) = back.GetResource() {
-                    ctx.CopyResource(&res, &g.targets[0].tex);
+                let res: Option<ID3D11Resource> = match to {
+                    Some(k) => targets[k].tex.cast().ok(),
+                    None => back.GetResource().ok(),
+                };
+                if let Some(res) = res {
+                    ctx.CopyResource(&res, &targets[from].tex);
                 }
             }
             // Primero el destino: la textura que se lee pudo ser el destino de antes.
-            ctx.OMSetRenderTargets(Some(&[Some(to.clone())]), None);
+            ctx.OMSetRenderTargets(Some(&[Some(dst.clone())]), None);
             if let Some((b, k)) = mixing {
                 ctx.OMSetBlendState(b, Some(&[*k; 4]), 0xFFFF_FFFF);
             }
             ctx.UpdateSubresource(&g.consts, 0, None, u.bytes().as_ptr() as *const _, 0, 0);
-            let inputs = [Some(p.images.clone()), Some(g.targets[from].srv.clone())];
+            let inputs = [Some(p.images.clone()), Some(targets[src].srv.clone())];
             // t4: la terminal sin ningun overlay (la lee la pasada de los modos de render).
-            let plain = Some(g.targets[0].srv.clone());
-            if let Some(cs) = &p.update {
+            let plain = Some(targets[0].srv.clone());
+            if let (Some(cs), true) = (&p.update, live) {
                 ctx.CSSetShader(cs, None);
                 ctx.CSSetConstantBuffers(0, Some(&[Some(g.consts.clone())]));
                 ctx.CSSetShaderResources(0, Some(&[inputs[0].clone(), inputs[1].clone(), None, None, plain.clone()]));
@@ -941,6 +1197,7 @@ unsafe fn target(dev: &ID3D11Device, w: u32, h: u32) -> Result<Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::schema::Value;
 
     fn cfg(preset: cs::Preset, design: &str, overlay: Auto<String>) -> Config {
         let mut c = Config::default();
@@ -979,12 +1236,12 @@ mod tests {
     #[test]
     fn remembers_where_the_cursor_came_from() {
         let mut o = Overlay { clock: Some(1.0), ..Default::default() };
-        o.place([0.0; 4], [8.0, 16.0], 1.0, Some([8.0, 16.0, 8.0, 16.0]));
+        o.place([[0.0; 4]; 2], [8.0, 16.0], 1.0, Some([8.0, 16.0, 8.0, 16.0]));
         assert_eq!(o.cursor_prev, o.cursor);
         o.clock = Some(2.0);
-        o.place([0.0; 4], [8.0, 16.0], 1.0, Some([80.0, 16.0, 8.0, 16.0]));
+        o.place([[0.0; 4]; 2], [8.0, 16.0], 1.0, Some([80.0, 16.0, 8.0, 16.0]));
         assert_eq!((o.cursor_prev[0], o.cursor[0], o.cursor_at), (8.0, 80.0, 2.0));
-        o.place([0.0; 4], [8.0, 16.0], 1.0, None);
+        o.place([[0.0; 4]; 2], [8.0, 16.0], 1.0, None);
         assert_eq!(o.cursor, [80.0, 16.0, 0.0, 0.0]);
     }
 
@@ -1003,10 +1260,15 @@ mod tests {
 
     /// Un diseño que es solo un overlay, en una carpeta propia.
     fn folder(tag: &str, overlay: &str) -> PathBuf {
+        shader(tag, overlay, "return term(px) * 0.5;")
+    }
+
+    /// Lo mismo con otro `overlay(px)` en `a.hlsl`.
+    fn shader(tag: &str, overlay: &str, body: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("etherm-overlay-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join(design::FILE), format!(r#"{{"name": "x", "overlay": {overlay}}}"#)).unwrap();
-        std::fs::write(d.join("a.hlsl"), "float4 overlay(float2 px) { return term(px) * 0.5; }").unwrap();
+        std::fs::write(d.join(design::FILE), format!(r#"{{"name": "x", "overlay": {overlay}, "modes": {{"big": {{"label": "Big"}}}}}}"#)).unwrap();
+        std::fs::write(d.join("a.hlsl"), format!("float4 overlay(float2 px) {{ {body} }}")).unwrap();
         d
     }
 
@@ -1016,17 +1278,20 @@ mod tests {
     fn how_often_it_tries_again() {
         let mut o = Overlay { clock: Some(0.0), ..Default::default() };
         let bad = Fail { msg: "a.hlsl: error".into(), gpu: false };
+        let c = Which::Cover;
         for n in 1..=LOAD_TRIES {
-            o.failed(bad.clone());
-            assert_eq!(o.retry.as_ref().map(|r| (r.tries, r.at)), Some((n, Some(backoff(n - 1)))));
+            o.failed(c, bad.clone());
+            assert_eq!(o.lanes[0].retry.as_ref().map(|r| (r.tries, r.at)), Some((n, Some(backoff(n - 1)))));
         }
-        o.failed(bad);
-        assert_eq!(o.retry.as_ref().unwrap().at, None);
-        o.retry = None;
+        o.failed(c, bad);
+        assert_eq!(o.lanes[0].retry.as_ref().unwrap().at, None);
+        o.lanes[0].retry = None;
         for _ in 0..20 {
-            o.failed(Fail { msg: "Overlay: out of memory".into(), gpu: true });
+            o.failed(c, Fail { msg: "Overlay: out of memory".into(), gpu: true });
         }
-        assert_eq!(o.retry.as_ref().unwrap().at, Some(RETRY_MAX));
+        assert_eq!(o.lanes[0].retry.as_ref().unwrap().at, Some(RETRY_MAX));
+        // El otro overlay no se entera.
+        assert!(o.lanes[1].retry.is_none());
     }
 
     /// Una pestaña a la que le falto el overlay (la placa sin memoria con un juego abierto) lo vuelve
@@ -1037,24 +1302,25 @@ mod tests {
         let (dev, pal) = (warp(), pal());
         let pick = Pick { dir: dir.clone(), mode: String::new() };
         let mut o = Overlay { clock: Some(10.0), ..Default::default() };
-        o.key = Some(Key::of(pick.clone(), &pal));
-        o.retry = Some(Retry { tries: 1, at: Some(11.0), fail: Fail { msg: "Overlay: out of memory".into(), gpu: true } });
+        let w = Which::Live;
+        o.lanes[1].key = Some(Key::of(pick.clone(), &pal));
+        o.lanes[1].retry = Some(Retry { tries: 1, at: Some(11.0), fail: Fail { msg: "Overlay: out of memory".into(), gpu: true } });
         // Todavia no toca.
-        assert_eq!(o.sync(&dev, Some(pick.clone()), &pal, || {}), None);
+        assert_eq!(o.sync(&dev, w, Some(pick.clone()), &pal, || {}), None);
         assert!(!o.loading() && !o.active());
         o.clock = Some(11.0);
-        assert_eq!(o.sync(&dev, Some(pick.clone()), &pal, || {}), None);
+        assert_eq!(o.sync(&dev, w, Some(pick.clone()), &pal, || {}), None);
         assert!(o.loading());
         let t0 = Instant::now();
         let r = loop {
-            if let Some(r) = o.sync(&dev, Some(pick.clone()), &pal, || {}) {
+            if let Some(r) = o.sync(&dev, w, Some(pick.clone()), &pal, || {}) {
                 break r;
             }
             assert!(t0.elapsed() < Duration::from_secs(60), "the overlay never arrived");
             std::thread::sleep(Duration::from_millis(20));
         };
         assert_eq!(r, Ok(()));
-        assert!(o.active() && o.retry.is_none());
+        assert!(o.shows(w) && !o.shows(Which::Cover) && o.lanes[1].retry.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1068,15 +1334,118 @@ mod tests {
         let built = build(&d).unwrap();
         let mut o = Overlay { clock: Some(0.0), focused: false, ..Default::default() };
         // Se vio sin el dibujo (`target` sin overlay) y llega un segundo despues.
-        o.key = Some(Key::of(Pick { dir: dir.clone(), mode: String::new() }, &pal));
+        o.lanes[0].key = Some(Key::of(Pick { dir: dir.clone(), mode: String::new() }, &pal));
         assert!(unsafe { o.target(&dev, 8, 8) }.is_none());
         o.clock = Some(1.0);
-        o.install(&dev, &built, &pal).unwrap();
-        assert!(o.gpu.as_ref().unwrap().fade.is_some());
+        o.install(&dev, Which::Cover, &built, &pal).unwrap();
+        assert!(o.lanes[0].gpu.as_ref().unwrap().fade.is_some());
         assert!(o.due().is_some());
         // Ya aparecido, la pausa vale.
-        o.gpu.as_mut().unwrap().fade = None;
+        o.lanes[0].gpu.as_mut().unwrap().fade = None;
         assert!(o.due().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Los modos de render son del diseño del cover: uno puesto solo como overlay (o como el vivo) no
+    /// toma el `[cover] render` de todos, solo el que se le eligio a el.
+    #[test]
+    fn render_modes_are_the_covers() {
+        let dir = folder("modes", r#"{"shader": "a.hlsl"}"#);
+        let name = dir.to_string_lossy().into_owned();
+        let mut c = cfg(cs::Preset::Design, "some-cover", Auto::Set(name.clone()));
+        c.cover.render = "dots".into();
+        assert_eq!(chosen(&c).unwrap().unwrap().mode, "");
+        c.cover.render_by_design = Value::Table(vec![(name.clone(), Value::Str("Big".into()))]);
+        assert_eq!(chosen(&c).unwrap().unwrap().mode, "big");
+        // El del cover si: el de todos, o el suyo.
+        let mut c = cfg(cs::Preset::Design, &name, Auto::Preset);
+        c.cover.render = "dots".into();
+        assert_eq!(chosen(&c).unwrap().unwrap().mode, "dots");
+        // El vivo, nunca: ni el de todos ni el que recuerda.
+        let mut c = cfg(cs::Preset::Design, "some-cover", Auto::Set("off".into()));
+        c.live.overlay = name.clone();
+        c.cover.render = "dots".into();
+        c.cover.render_by_design = Value::Table(vec![(name.clone(), Value::Str("big".into()))]);
+        assert_eq!(live(&c).unwrap().unwrap(), Pick { dir: dir.clone(), mode: String::new() });
+        assert_eq!(wanted(&c).len(), 1);
+        // El mismo diseño que el del cover no va dos veces; uno que no existe se dice.
+        let mut c = cfg(cs::Preset::Design, &name, Auto::Preset);
+        c.live.overlay = name.clone();
+        assert_eq!(live(&c), Ok(None));
+        c.live.overlay = "no-such-design".into();
+        assert!(live(&c).is_err());
+        c.live.overlay = "none".into();
+        assert_eq!(live(&c), Ok(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cada overlay a su ritmo: con la terminal nueva corren los dos; si no, el que le toca, el de
+    /// arriba quieto sobre lo nuevo de abajo, y el de abajo no se vuelve a dibujar si no le toca.
+    #[test]
+    fn each_at_its_own_pace() {
+        // (fresh, due, below, last, kept)
+        assert_eq!(step(true, false, false, false, true), Step::Run);
+        assert_eq!(step(false, true, false, false, true), Step::Run);
+        assert_eq!(step(false, false, false, false, true), Step::Skip);
+        assert_eq!(step(false, false, false, false, false), Step::Run);
+        assert_eq!(step(false, false, true, true, true), Step::Hold);
+        assert_eq!(step(false, false, false, true, true), Step::Run);
+    }
+
+    /// Los dos puestos: el del cover dibuja sobre la terminal y el vivo encima de lo que dejo el otro;
+    /// el proximo cuadro es el del mas rapido.
+    #[test]
+    fn the_live_one_goes_on_top() {
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::*;
+        let (mut dev, mut ctx) = (None, None);
+        unsafe { D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)) }.unwrap();
+        let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
+        let pal = pal();
+        // Abajo: rojo entero. Arriba: el rojo de lo de abajo y verde: amarillo si va en ese orden.
+        let a = shader("lane-a", r#"{"shader": "a.hlsl", "fps": 20}"#, "return float4(1, 0, 0, 1);");
+        let b = shader("lane-b", r#"{"shader": "a.hlsl", "fps": 50}"#, "float4 t = term(px); return float4(t.r, 1, 0, 1);");
+        let built = |d: &PathBuf| build(&Design::load_mode(d, &pal, "").unwrap().0).unwrap();
+        let mut o = Overlay { clock: Some(0.0), ..Default::default() };
+        o.install(&dev, Which::Cover, &built(&a), &pal).unwrap();
+        o.install(&dev, Which::Live, &built(&b), &pal).unwrap();
+        assert_eq!(o.layout(), (0, true));
+        // A 50 cuadros: el proximo en 20 ms, no en 50.
+        assert!((o.due().unwrap().as_secs_f64() - 0.02).abs() < 0.001);
+        unsafe {
+            let vs = crate::render::test_vs(&dev).unwrap();
+            let back = target(&dev, 8, 8).unwrap();
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 8.0, Height: 8.0, MinDepth: 0.0, MaxDepth: 1.0 }]));
+            let term = o.target(&dev, 8, 8).unwrap();
+            ctx.ClearRenderTargetView(&term, &[0.0, 0.0, 0.0, 1.0]);
+            assert!(o.ready(8, 8));
+            o.run(&ctx, &vs, &back.rtv);
+            assert_eq!(pixel(&dev, &ctx, &back.tex), 0xFFFF_FF00, "BGRA: red and green, so yellow");
+            // Un cuadro que solo le toca al vivo: el de abajo no corre (su reloj queda donde estaba).
+            o.clock = Some(0.02);
+            o.run(&ctx, &vs, &back.rtv);
+            assert_eq!((o.lanes[0].last, o.lanes[1].last), (0.0, 0.02));
+            assert_eq!(pixel(&dev, &ctx, &back.tex), 0xFFFF_FF00);
+            // Sacar el de abajo: hace falta otra disposicion de texturas antes de seguir.
+            o.install(&dev, Which::Cover, &[], &pal).unwrap();
+            assert!(!o.ready(8, 8) && o.active());
+        }
+        let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
+    }
+
+    /// El primer pixel de una textura.
+    unsafe fn pixel(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D) -> u32 {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut d);
+        (d.Usage, d.BindFlags, d.CPUAccessFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
+        let mut t = None;
+        dev.CreateTexture2D(&d, None, Some(&mut t)).unwrap();
+        let t = t.unwrap();
+        ctx.CopyResource(&t, tex);
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&t, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+        let px = *(m.pData as *const u32);
+        ctx.Unmap(&t, 0);
+        px
     }
 }

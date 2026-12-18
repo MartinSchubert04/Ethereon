@@ -281,6 +281,9 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
     // Celdas marca que ya no son del cover (algo escribio encima, un ancho menor partio sus filas):
     // van sin su color, asi el overlay del diseño no dibuja sobre lo que haya ahi.
     let stale_marks = (!emu.cover_marks_ok()).then_some(emu.cover_shift as usize);
+    // Sin el overlay del diseño del cover dibujando (otro en su lugar, uno que fallo o que todavia se
+    // lee, WARP) nadie tapa las marcas: todas en blanco.
+    let no_art = !r.over.draws_art();
     let term = &emu.term;
     let cols = term.columns();
     let rows = term.screen_lines();
@@ -412,7 +415,7 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
         }
         // Sin el overlay que la tapaba, la marca tampoco se ve: fondo del esquema y la letra del color
         // del fondo.
-        if stale_marks == Some(item.point.column.0) {
+        if no_art || stale_marks == Some(item.point.column.0) {
             if is_mark_color(g.bg & 0xFF_FFFF) {
                 g.bg = pal.bg;
             }

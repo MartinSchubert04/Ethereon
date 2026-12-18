@@ -116,6 +116,7 @@ cover check for `Etherm` to pick the athanor theme and show the engraving with S
 | Ctrl click | Open the link under the mouse (it is underlined on hover) |
 | Double / triple click | Select a word / a line; Shift click extends |
 | Ctrl , | Settings (also in the ≡ menu) |
+| Ctrl Shift S | Settings over the tab you're on, live: the drawer opens in "This tab" on every page, Cover included (no Sample, no cover preview, no Replay), so each change shows on the real terminal. Ctrl Shift S again, Esc or × closes it; changes are saved as usual. Does nothing in a settings-only window or tab. Ctrl S (no Shift) still goes to the shell: without the kitty or win32-input keyboard protocols the shell can't tell the two apart anyway |
 | Ctrl Shift P | Command palette |
 | F2 (held), or holding Compare | With Settings open: show the tab as it was when Settings opened |
 
@@ -143,6 +144,9 @@ there is no Save button.
 - **Cover page**: instead of Sample it has **Preview**, on as soon as you open the page: a whole new
   window, shrunk to fit left of the drawer, with the cover and the prompt. See
   [Preview](#preview).
+- **Ctrl+Shift+S** opens the same drawer over the tab in **This tab** on every page, Cover included,
+  for editing what you see right now (font, colors, cursor, padding, cover, overlay) on the real
+  terminal. Sample and Preview are still there if you click them.
 - **This tab / Sample**: Sample replaces the grid with sample output (ls, git diff, logs, the 256
   colors, text styles, box drawing, icons) to judge a scheme or a font.
 - **Compare**: hold F2 or the Compare button to see the tab as it was before.
@@ -510,16 +514,30 @@ shows the change in the open tabs (the overlay) and in the next ones (the cover)
 [cover]
 preset = "design"
 design = "ethereon"
-overlay = "auto"      # auto: the design's own; a design's name: that one's, with any cover; off
+overlay = "auto"      # auto: the design's own (it draws the cover's art); a design's name: that one's instead; off
 render = ""           # empty: the design's default; one of its modes (hd, dots...) or original, ascii, dither, dots
+
+[live]
+overlay = "gloamwater" # a design that lives over the whole terminal all the time, on top of the cover's
 ```
+
+**Live overlay** (Settings → Cover → Live overlay) is a second overlay that runs alongside the cover design's own
+instead of replacing it: a pet, a world behind the text, effects on what you type. The cover design keeps its art
+at the top of new tabs, and the live one goes on over the whole terminal before and after the cover scrolls away,
+in every tab, with any cover or none. `[cover] overlay = "<name>"` still exists, but it takes the place of the
+design's own overlay, so the design's art is gone (and its marker cells are drawn blank). Designs that say
+`"live": true` in their `design.json` are listed first in Live overlay.
 
 **Render** (Settings → Cover → Render) picks how the design is drawn: one of the modes the design brings (the
 same ship as a realistic render or in dots) or one that works with any design, redrawing what its overlay draws
 as letters (ASCII), a few colors with ordered dithering (Dither) or round dots (Dots), only over the drawing (the
 panel beside it stays sharp). Each design remembers its own choice (`[cover.render_by_design]`).
 
-`etherm --check-design <name or folder> [--render mode]` says what is wrong with one and draws it to PNG files without opening a
+An overlay that draws on its design's cover does not look for it: Etherm finds the cover's marker cells in the
+grid once per change of the grid (new output, scroll, resize, a clear, a write over its rows) and gives every
+overlay where it is (`CoverOn`, `CoverRect`, `CoverLayout`..., `cover/place.rs`).
+
+`etherm --check-design <name or folder> [--render mode] [--live design] [--output lines]` says what is wrong with one and draws it to PNG files without opening a
 window. How to write them, with every key and what a shader receives:
 [docs/etherm-designs.md](../../docs/etherm-designs.md). [`designs/ethereon`](designs/ethereon) is an example, and
 [`designs/mascot`](designs/mascot) a mascot that takes any sheet of sprites and
@@ -538,7 +556,7 @@ style changes: only the style is redone, the file is not opened again.
 - **Replay** (below the preview, and as a row) plays it from the start, like opening another window: the
   next engraving with athanor, the next file of a folder. It doesn't touch athanor's playlist.
 - Below the preview: the size of the window it shows and, if nothing would show, why.
-- **This tab** shows the terminal again.
+- **This tab** shows the terminal again. Settings opened with Ctrl+Shift+S starts here, with no preview.
 
 ### The image (`[cover.media]`)
 
@@ -682,8 +700,8 @@ Ethereon → Etherm (stdin):
 | `bounds` | `id`, `rect` | move / resize (several in one batch: only the last counts) |
 | `visible` | `id`, `visible` | show / hide (hidden panes keep reading but do not draw) |
 | `holes` | `id`, `rects` (parent client coordinates) | cut those rects out of the pane with `SetWindowRgn` so Ethereon's overlays show; `[]` = whole pane |
-| `focus` | `id` | keyboard focus (`SetFocus`) |
-| `blur` | | Ethereon took the focus: panes draw an unfocused cursor (except the one that has the keyboard focus again when it arrives; each pane also checks its focus every 250 ms and on each key) |
+| `focus` | `id` | keyboard focus (`SetFocus`), only while the parent window is the active one. A hidden pane takes it when it is shown, unless another `focus`, a `blur`, hiding or closing it comes first |
+| `blur` | | Ethereon took the focus: panes draw an unfocused cursor (except the one that has the keyboard focus again when it arrives; each pane also checks its focus every 250 ms and on each key). A hidden pane waiting for focus stops waiting |
 | `input` | `id`, `text` | text to the shell, as is |
 | `keys` | `chords` | Ethereon's shortcuts: forwarded as `key` instead of handled |
 | `close` | `id` | kill the session, destroy the pane |
@@ -723,7 +741,9 @@ is lost meanwhile.
 
 All panes share one Direct3D device (created when the host starts, on the graphics card unless
 `[startup] gpu = "warp"`) and the glyph atlas of panes with the same font and scale. A pane
-never comes to the front or activates anything: focus only with `SetFocus` on `focus` or a click.
+never comes to the front or activates anything: focus only with `SetFocus` on `focus` or a click,
+and `focus` does nothing unless Ethereon's window is the active window of the input queue the panes
+share with it (`SetFocus` would activate it otherwise).
 Panes present without waiting for vblank (DWM still composes once per refresh), so several panes
 drawing in the same tick do not wait for each other. DPI follows the parent window: checked on
 every `bounds`, `reparent`, `WM_DPICHANGED_AFTERPARENT` and every 250 ms.

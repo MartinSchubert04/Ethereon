@@ -1,7 +1,9 @@
-//! `etherm --check-design <nombre|carpeta> [--render modo] [--size 164x46] [--at 0,14.5,15.5] [--out carpeta]`: prueba
-//! un diseño (design.rs) sin abrir ninguna ventana. Dice todos los problemas del JSON y de los shaders
+//! `etherm --check-design <nombre|carpeta> [--render modo] [--live diseño] [--output n] [--size 164x46] [--at 0,14.5,15.5]
+//! [--out carpeta]`: prueba un diseño (design.rs) sin abrir ninguna ventana. Dice todos los problemas del JSON y de los shaders
 //! (con su linea), cuanto tarda cada cuadro y, con `--out`, deja una foto de la terminal en cada
-//! segundo de `--at`, dibujada con el renderer de verdad: el cover, un prompt y el overlay.
+//! segundo de `--at`, dibujada con el renderer de verdad: el cover, un prompt y el overlay. `--live`
+//! pone otro diseño como overlay vivo encima (`[live] overlay`), y `--output` escribe `n` lineas
+//! despues del prompt, como un comando, para ver como queda con el cover ya ido para arriba.
 //!
 //! Es como se arma un diseño sin verlo en vivo (Claude), y conviene pasarlo antes de usar uno: un
 //! shader que se cuelga se lleva puesto a este proceso y no a las pestañas.
@@ -92,6 +94,10 @@ struct Args {
     design: String,
     /// El modo de render (vacio: el de fabrica del diseño).
     render: String,
+    /// El overlay vivo encima (vacio: ninguno).
+    live: String,
+    /// Lineas de salida despues del prompt.
+    output: u16,
     cols: u16,
     rows: u16,
     at: Vec<f64>,
@@ -99,8 +105,8 @@ struct Args {
 }
 
 fn parse(args: &[String]) -> std::result::Result<Args, String> {
-    const USE: &str = "etherm --check-design <name or folder> [--render mode] [--size 164x46] [--at 0,14.5,15.5] [--out folder]";
-    let mut a = Args { design: String::new(), render: String::new(), cols: 164, rows: 46, at: vec![0.0], out: None };
+    const USE: &str = "etherm --check-design <name or folder> [--render mode] [--live design] [--output lines] [--size 164x46] [--at 0,14.5,15.5] [--out folder]";
+    let mut a = Args { design: String::new(), render: String::new(), live: String::new(), output: 0, cols: 164, rows: 46, at: vec![0.0], out: None };
     let mut it = args.iter();
     while let Some(x) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{x} needs a value.\n{USE}"));
@@ -117,6 +123,11 @@ fn parse(args: &[String]) -> std::result::Result<Args, String> {
             }
             "--out" => a.out = Some(PathBuf::from(val()?)),
             "--render" => a.render = val()?.trim().to_lowercase(),
+            "--live" => a.live = val()?.trim().to_string(),
+            "--output" => {
+                let v = val()?;
+                a.output = v.parse().ok().filter(|n| *n <= 1000).ok_or_else(|| format!("--output {v}: lines, from 0 to 1000"))?;
+            }
             s if !s.starts_with("--") && a.design.is_empty() => a.design = s.to_string(),
             s => return Err(format!("Unknown option {s}.\n{USE}")),
         }
@@ -128,6 +139,16 @@ fn parse(args: &[String]) -> std::result::Result<Args, String> {
         return Err("--size: from 10x4 to 400x200".into());
     }
     Ok(a)
+}
+
+/// `n` lineas de salida de un comando que se parece a `dir` (`--output`).
+fn output(n: u16) -> Vec<u8> {
+    let mut s = String::from("\r\n");
+    for i in 0..n {
+        let size = (i as u64 * 7919 + 311) % 90_000;
+        s.push_str(&format!("-a---   18/12/2026  14:{:02}   {size:>8}  notes-{i:03}.md\r\n", i % 60));
+    }
+    s.into_bytes()
 }
 
 /// Lo que dice el chequeo y si esta bien.
@@ -210,6 +231,27 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
             return Ok(false);
         }
     };
+    // El overlay vivo, encima (`[live] overlay`): en su modo de fabrica, como lo pone una pestaña.
+    let live = match a.live.as_str() {
+        "" => None,
+        name => {
+            let ldir = design::find(name).ok_or_else(|| format!("--live: no design {name:?}"))?;
+            let _ = writeln!(log, "live    {}", ldir.display());
+            let (ld, li) = Design::load_mode(&ldir, pal, "").map_err(|e| format!("live: {e}"))?;
+            let (_, lo) = design::overlays(&ld);
+            for i in li.iter().chain(&lo) {
+                let _ = writeln!(log, "{} live: {i}", if i.error { "error  " } else { "warning" });
+            }
+            ok &= !li.iter().chain(&lo).any(|i| i.error);
+            match overlay::build(&ld) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    let _ = writeln!(log, "error   live: {e}");
+                    return Ok(false);
+                }
+            }
+        }
+    };
     if !ok {
         return Ok(false);
     }
@@ -226,7 +268,12 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
     let (w, h) = (a.cols as u32 * m.cell_w + pad * 2, a.rows as u32 * m.cell_h + pad * 2);
     r.canvas(w, h).map_err(gpu)?;
     r.over.clock = Some(0.0);
-    r.over.install(&r.device.clone(), &built, pal).map_err(gpu)?;
+    r.over.install(&r.device.clone(), overlay::Which::Cover, &built, pal).map_err(gpu)?;
+    // Su overlay es el del diseño: dibuja el arte sobre las marcas.
+    r.over.art = true;
+    if let Some(l) = &live {
+        r.over.install(&r.device.clone(), overlay::Which::Live, l, pal).map_err(gpu)?;
+    }
 
     let mut reels: Vec<Reel> = plans.iter().map(|p| Reel { src: fetch::frames(p), now: None, until: 0, frames: 0, cost: Duration::ZERO }).collect();
     let mut over_cost = (Duration::ZERO, 0u32);
@@ -253,6 +300,10 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
         let mut emu = crate::emu::Emu::new(a.cols as usize, a.rows as usize, crate::emu::Listener { tx, shared });
         emu.feed(&b.bytes.unwrap_or_default());
         emu.feed(&crate::settings::sample::prompt_only(None, None));
+        if a.output > 0 {
+            emu.feed(&output(a.output));
+            emu.feed(&crate::settings::sample::prompt_only(None, None));
+        }
         let mut v = crate::view::ViewState { focused: true, cursor_on: true, link: None, search: None, highlighter: None, hud: None, message: None, notice: None, hints: None };
         for _ in 0..2 {
             crate::view::build(&mut emu, &mut r, &mut v, pal, &mut cells);
@@ -275,6 +326,7 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
             ..Default::default()
         };
         r.place_over(&consts, 1.0, emu.cover_shift);
+        r.place_cover(&consts, emu.cover_place(), true);
         // El overlay, cuadro por cuadro hasta ese segundo (lo que recuerda depende de eso).
         if t - clock > JUMP {
             clock = t - RUN_UP;
@@ -288,10 +340,8 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
             } else {
                 r.draw_over(&[]).map_err(gpu)?;
             }
-            if over_cost.1 % 30 == 29 {
-                // Que la placa no junte trabajo sin fin.
-                r.finish();
-            }
+            // Cada cuadro hasta que la placa lo termina: lo que se mide es lo que cuesta de verdad.
+            r.finish();
             over_cost = (over_cost.0 + s.elapsed(), over_cost.1 + 1);
         }
         clock = t;
@@ -300,7 +350,10 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
         if let Some(out) = &a.out {
             std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
             let mode = if a.render.is_empty() { String::new() } else { format!("-{}", d.mode) };
-            let path = out.join(format!("{}{mode}-{t:.2}s.png", dir.file_name().unwrap_or_default().to_string_lossy()));
+            // El nombre de la carpeta del vivo (se pudo pedir con su ruta).
+            let live = design::find(&a.live).and_then(|d| d.file_name().map(|n| format!("+{}", n.to_string_lossy()))).unwrap_or_default();
+            let lines = if a.output == 0 { String::new() } else { format!("-output{}", a.output) };
+            let path = out.join(format!("{}{mode}{live}{lines}-{t:.2}s.png", dir.file_name().unwrap_or_default().to_string_lossy()));
             let img = r.read_back().map_err(gpu)?;
             save_png(&path, &img).map_err(|e| format!("{}: {}", path.display(), e.message()))?;
             let _ = writeln!(log, "picture {}", path.display());
@@ -335,6 +388,9 @@ mod tests {
         assert_eq!((a.design.as_str(), a.cols, a.rows, a.at, a.render.as_str()), ("cat", 120, 30, vec![1.5, 3.0], "ascii"));
         // Hasta dos dias (Time grande y su vuelta); mas, no.
         assert_eq!(p("cat --at 86400.5").unwrap().at, vec![86400.5]);
+        let a = p("gargantua --live gloamwater --output 60").unwrap();
+        assert_eq!((a.live.as_str(), a.output), ("gloamwater", 60));
+        assert!(p("cat --output many").is_err() && p("cat --output 5000").is_err() && p("cat --live").is_err());
         assert!(p("cat --at 200000").is_err());
         assert!(p("cat --size 120").is_err() && p("--out").is_err() && p("cat --nope").is_err() && p("cat --size 2x2").is_err());
     }

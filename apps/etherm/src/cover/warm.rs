@@ -7,8 +7,9 @@
 //! una pestaña compila algo que necesita ya, mientras la PC esta ocupada (`BUSY`), con una aplicacion a
 //! pantalla completa (un juego) o con el ahorro de bateria prendido.
 //!
-//! El orden: primero lo que se va a ver (el overlay elegido en su modo, y el diseño del cover), despues
-//! los demas diseños en todos sus modos. Arranca:
+//! El orden: primero lo que se va a ver (el overlay del cover en su modo, el vivo y el diseño del
+//! cover), despues los demas diseños en todos sus modos (un diseño puesto como vivo usa el de
+//! fabrica, que esta entre ellos). Arranca:
 //! - `SETTLE` despues de que el host o la ventana empiezan a preparar el overlay (`overlay::prewarm`),
 //!   cuando la primera pestaña ya esta;
 //! - en el acto al abrir Settings;
@@ -58,9 +59,10 @@ fn lock() -> std::sync::MutexGuard<'static, Plan> {
     plan().0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Lo que se ve con esta config: el overlay en su modo y el diseño del cover.
+/// Lo que se ve con esta config: el overlay del cover en su modo, el vivo (sin modo: los modos son del
+/// cover) y el diseño del cover.
 pub fn picks(cfg: &Config) -> Vec<Pick> {
-    let mut v: Vec<Pick> = overlay::chosen(cfg).ok().flatten().into_iter().collect();
+    let mut v: Vec<Pick> = overlay::wanted(cfg);
     if super::fetch::chosen(cfg) == crate::config::sections::cover::Preset::Design {
         let name = cfg.cover.design.trim();
         if let Some(dir) = design::find(name) {

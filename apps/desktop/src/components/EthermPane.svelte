@@ -8,7 +8,7 @@
   import { app, closeMember, closeTab, leaving, toast, type TermTab } from "../lib/state.svelte";
   import { closeLeaf } from "../lib/tiles.svelte";
   import { cwdWatcher } from "../lib/cwd";
-  import { claim, close, forget, hereAlready, rectOf, release, windowActive } from "../lib/etherm.svelte";
+  import { claim, close, forget, hereAlready, rectOf, release } from "../lib/etherm.svelte";
 
   let { tab, active, bare = false, shown = active }: { tab: TermTab; active: boolean; bare?: boolean; shown?: boolean } = $props();
 
@@ -138,7 +138,8 @@
     }
     try {
       const shell = m.local && m.local !== "default" ? m.local : null;
-      const focus = active && (await windowActive());
+      // Rust lo da solo si la ventana es la activa (nunca se le saca el teclado a otra app).
+      const focus = active;
       const nid = await api.ethermPaneOpen(shell, m.cwd ?? null, rect, visible, focus, !!m.ethermSettings);
       if (gone) return close(nid);
       id = nid;
@@ -150,15 +151,16 @@
   }
 
   // El foco: al pasar a ser la terminal activa, o cuando la interfaz lo devuelve (focusTick:
-  // otra pestaña, se cerro New tab). Solo con la ventana activa: nunca se lo saca a otra app.
+  // otra pestaña, se cerro New tab). Se pide ya, en el mismo cambio: Rust lo manda solo si la
+  // ventana es la activa (nunca se lo saca a otra app) y Etherm, si el panel todavia esta oculto,
+  // se lo da al mostrarlo. Antes se preguntaba aca con `isFocused` de Tauri, que da `false`
+  // cuando el foco esta en el WebView o en un panel: casi nunca se pedia, y despues de Ctrl+Tab
+  // la pestaña de Etherm quedaba elegida con el teclado en la interfaz.
   $effect(() => {
     void app.focusTick;
     if (!active || phase !== "ready" || app.quickOpen) return;
     untrack(() => {
-      const target = id;
-      windowActive().then((yes) => {
-        if (yes && target && target === id) api.ethermPaneFocus(target).catch(() => {});
-      });
+      if (id) api.ethermPaneFocus(id).catch(() => {});
     });
   });
 

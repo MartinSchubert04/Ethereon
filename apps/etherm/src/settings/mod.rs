@@ -10,6 +10,8 @@
 //! - Las listas que se recorren con flechas (esquemas, fuentes, la paleta de comandos) muestran
 //!   cada opcion sin guardarla (`preview`); Enter se queda con ella y Esc vuelve.
 //! - "Sample" cambia la grilla por una muestra fija (`sample.rs`) para ver todo junto.
+//! - Ctrl+Shift+S (`settings_live_toggle`) lo abre sobre la pestaña en "This tab" en todas las
+//!   secciones, Cover incluida: ni muestra ni vista previa salvo que se elijan a mano.
 //!
 //! No cuesta nada hasta que se abre: el estado se crea al abrir (`Option<Box<Drawer>>` en `App`) y
 //! el atlas de la interfaz crece mientras esta abierto (ver `Renderer::ui_grow`).
@@ -193,7 +195,7 @@ pub struct Shown {
 
 /// Las opciones de texto que se eligen de una lista que cambia (perfiles, diseños).
 pub fn picks(key: &str) -> bool {
-    matches!(key, "profiles.default" | "cover.design" | "cover.overlay" | "cover.render")
+    matches!(key, "profiles.default" | "cover.design" | "cover.overlay" | "cover.render" | "live.overlay")
 }
 
 /// Elegir un diseño es usarlo: el preset pasa a ser ese (y sacarlo lo deja en `auto`), con el modo de
@@ -302,6 +304,8 @@ pub struct Drawer {
     pub cover: Option<CoverView>,
     /// En Cover, ver la pestaña en vez de la vista previa.
     cover_tab: bool,
+    /// Abierto con Ctrl+Shift+S: sobre la pestaña, sin muestra ni vista previa salvo que se pidan.
+    pub live: bool,
     /// La muestra armada es la de la shell (paginas Prompt y PSReadLine) o la general.
     pub sample_shell: bool,
 }
@@ -346,6 +350,7 @@ impl Drawer {
             sample_shell: false,
             cover: None,
             cover_tab: false,
+            live: false,
         }
     }
 
@@ -649,6 +654,28 @@ impl App {
         } else {
             self.settings_open(section);
         }
+    }
+
+    /// Ctrl+Shift+S: settings sobre la pestaña de ahora, en "This tab" en todas las secciones (Cover
+    /// tambien: sin vista previa ni Replay). Cada cambio se ve en la terminal de verdad y se guarda
+    /// como siempre. Con settings abierto (de cualquier modo), lo cierra. En una pestaña o ventana
+    /// que es solo settings no hace nada.
+    pub(crate) fn settings_live_toggle(&mut self) {
+        if self.settings_only {
+            return;
+        }
+        if self.drawer.is_some() {
+            self.settings_close();
+            return;
+        }
+        self.settings_open(None);
+        if let Some(d) = self.drawer.as_mut() {
+            d.live = true;
+            d.cover_tab = true;
+            d.sample = false;
+            d.sample_emu = None;
+        }
+        self.render();
     }
 
     pub(crate) fn settings_open(&mut self, section: Option<Section>) {
@@ -1781,11 +1808,22 @@ impl App {
                 }
                 out
             }
+            // El overlay vivo: los diseños que dicen que son para eso (`"live": true`) primero.
+            Kind::Text if target.setting().key == "live.overlay" => {
+                let mut names: Vec<(bool, String)> = crate::cover::design::list().into_iter().map(|n| (crate::cover::design::find(&n).is_some_and(|d| crate::cover::design::is_live(&d)), n)).collect();
+                // Estable: dentro de cada grupo, el orden alfabetico de `list`.
+                names.sort_by_key(|(live, _)| !*live);
+                let none = item(Value::Str(String::new()), "None".into(), String::new());
+                std::iter::once(none).chain(names.into_iter().map(|(live, n)| item(Value::Str(n.clone()), n, if live { "live".into() } else { String::new() }))).collect()
+            }
             // Los diseños que hay en su carpeta.
             Kind::Text if picks(target.setting().key) => {
-                let first: &[(&str, &str, &str)] = if target.setting().key == "cover.overlay" { &[("auto", "Auto", "the design's"), ("off", "Off", "")] } else { &[("", "None", "")] };
+                let first: &[(&str, &str, &str)] = if target.setting().key == "cover.overlay" { &[("auto", "Auto", "the design's own art"), ("off", "Off", "")] } else { &[("", "None", "")] };
                 let fixed = first.iter().map(|(v, l, h)| item(Value::Str(v.to_string()), l.to_string(), h.to_string()));
-                fixed.chain(crate::cover::design::list().into_iter().map(|n| item(Value::Str(n.clone()), n, String::new()))).collect()
+                // Uno hecho para el overlay vivo, puesto aca, reemplaza el arte del diseño: que se vea.
+                let over = target.setting().key == "cover.overlay";
+                let hint = |n: &str| if over && crate::cover::design::find(n).is_some_and(|d| crate::cover::design::is_live(&d)) { "meant for Live overlay".to_string() } else { String::new() };
+                fixed.chain(crate::cover::design::list().into_iter().map(|n| item(Value::Str(n.clone()), n.clone(), hint(&n)))).collect()
             }
             _ => choices(Some(target.setting()), kind).into_iter().map(|(v, l)| {
                 let hint = v.as_str().unwrap_or("").to_string();
@@ -2502,7 +2540,8 @@ impl App {
         if self.drawer.as_ref().is_some_and(|d| !d.on_cover()) {
             self.set_section(Section::Cover);
         }
-        if let Some(d) = self.drawer.as_mut() {
+        // Con Ctrl+Shift+S se sigue viendo la pestaña.
+        if let Some(d) = self.drawer.as_mut().filter(|d| !d.live) {
             d.cover_tab = false;
         }
         self.drawer_message(Some(format!("The cover image is now {name}.")));

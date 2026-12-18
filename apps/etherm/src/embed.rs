@@ -21,9 +21,12 @@
 //! misma historia) o `close`.
 //!
 //! Nunca se trae nada al frente: el foco del teclado solo con `SetFocus`, cuando Ethereon lo pide
-//! (`focus`) o con un clic en el panel.
+//! (`focus`) o con un clic en el panel, y solo si la ventana de Ethereon es la activa. Un `focus`
+//! para un panel oculto (Ethereon lo pide en cuanto cambia de pestaña, el panel se muestra un par de
+//! cuadros despues) se cumple al mostrarlo: darle el foco oculto mandaria lo que se escribe a una
+//! terminal que no se ve (ver `focus_plan`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -38,7 +41,7 @@ use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_DIFF};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateWaitableTimerExW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, VK_DOWN, VK_LEFT, VK_LWIN, VK_RIGHT, VK_RWIN, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, GetKeyState, SetFocus, VK_DOWN, VK_LEFT, VK_LWIN, VK_RIGHT, VK_RWIN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::chrome::{Chrome, Geom};
@@ -503,8 +506,6 @@ pub struct Pane {
     pub stale: bool,
     /// Su ventana se destruyo con la de Ethereon: espera `reparent` o `close`.
     pub orphan: bool,
-    /// El proximo WM_SETFOCUS lo pidio Ethereon (`focus`): no se le avisa.
-    pub quiet_focus: bool,
     /// La ultima carpeta avisada (`cwd`) y el ultimo titulo (`title`).
     pub cwd: Option<String>,
     pub title: Option<String>,
@@ -759,7 +760,7 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         dropdown: false,
         comparing: false,
         settings_only: settings,
-        embed: Some(Pane { id, visible, drawn: false, stale: false, orphan: false, quiet_focus: false, cwd: None, title: None, shown: visible, reveal_at: None }),
+        embed: Some(Pane { id, visible, drawn: false, stale: false, orphan: false, cwd: None, title: None, shown: visible, reveal_at: None }),
     };
     let app = Rc::new(RefCell::new(app));
     crate::set_app(hwnd, Some(app.clone()));
@@ -802,6 +803,9 @@ fn show(hwnd: HWND, visible: bool) {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+    if visible {
+        focus_when_shown(hwnd);
+    }
 }
 
 /// Se cerro settings en un panel de settings (`open.settings`): el panel se oculta y Ethereon cierra
@@ -818,22 +822,85 @@ fn timers(hwnd: HWND) {
     }
 }
 
+thread_local! {
+    /// El panel al que Ethereon le pidio el foco cuando estaba oculto: lo toma al mostrarse, salvo
+    /// que antes llegue otro `focus`, un `blur` o se oculte o cierre.
+    static WANT_FOCUS: Cell<Option<u64>> = const { Cell::new(None) };
+    /// La ventana del panel cuyo proximo WM_SETFOCUS lo pidio Ethereon: no se le avisa `focus`.
+    /// Por hilo y no en la app del panel: el WM_SETFOCUS puede llegar con la app ocupada (al
+    /// mostrarlo desde `embed_reveal`) y lo atiende despues `sync_focus`.
+    static QUIET_FOCUS: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Lo que se hace con un `focus` de Ethereon.
+#[derive(Debug, PartialEq, Eq)]
+enum FocusPlan {
+    /// Oculto: al mostrarse (`show`).
+    Later,
+    /// La ventana de Ethereon no es la activa: nada. `SetFocus` la activaria (y le sacaria el
+    /// teclado a la app de adelante).
+    Skip,
+    /// Ya lo tiene: nada (y nada que callar: no va a llegar WM_SETFOCUS).
+    Has,
+    /// `SetFocus` ya.
+    Now,
+}
+
+/// `visible`: la ventana del panel se ve; `active`: la ventana de Ethereon es la activa de la cola
+/// de entrada (que el panel comparte, por ser su hija); `has`: el panel ya tiene el foco.
+fn focus_plan(visible: bool, active: bool, has: bool) -> FocusPlan {
+    if !visible {
+        FocusPlan::Later
+    } else if !active {
+        FocusPlan::Skip
+    } else if has {
+        FocusPlan::Has
+    } else {
+        FocusPlan::Now
+    }
+}
+
+/// Si el proximo WM_SETFOCUS de `hwnd` lo pidio Ethereon (y ya no lo sera mas).
+pub fn quiet_focus(hwnd: HWND) -> bool {
+    QUIET_FOCUS.with(|q| q.get() == hwnd.0 as isize && q.replace(0) != 0)
+}
+
 fn give_focus(id: u64, hwnd: HWND) {
-    with_pane(id, |a| {
-        if let Some(e) = a.embed.as_mut() {
-            e.quiet_focus = true;
-        }
-    });
+    let plan = unsafe {
+        let active = GetActiveWindow();
+        focus_plan(IsWindowVisible(hwnd).as_bool(), !active.is_invalid() && active == GetAncestor(hwnd, GA_ROOT), GetFocus() == hwnd)
+    };
+    WANT_FOCUS.with(|w| w.set((plan == FocusPlan::Later).then_some(id)));
+    if crate::test_mode() {
+        eprintln!("embed: focus {id}: {plan:?}");
+    }
+    if plan != FocusPlan::Now {
+        return;
+    }
+    QUIET_FOCUS.with(|q| q.set(hwnd.0 as isize));
     unsafe {
         let _ = SetFocus(Some(hwnd));
         if GetFocus() != hwnd {
-            with_pane(id, |a| {
-                if let Some(e) = a.embed.as_mut() {
-                    e.quiet_focus = false;
-                }
-            });
+            QUIET_FOCUS.with(|q| q.set(0));
         }
     }
+}
+
+/// Un panel se mostro: si Ethereon le habia pedido el foco mientras estaba oculto, ahora.
+fn focus_when_shown(hwnd: HWND) {
+    let Some(id) = WANT_FOCUS.with(|w| w.get()) else { return };
+    if hwnd_of(id) == Some(hwnd) {
+        give_focus(id, hwnd);
+    }
+}
+
+/// Ese panel ya no espera el foco (se oculto, se cerro, Ethereon lo tomo con `blur`).
+fn forget_focus(id: Option<u64>) {
+    WANT_FOCUS.with(|w| {
+        if id.is_none() || w.get() == id {
+            w.set(None);
+        }
+    });
 }
 
 fn bounds(id: u64, rect: Rect) -> Result<(), String> {
@@ -858,6 +925,9 @@ fn bounds(id: u64, rect: Rect) -> Result<(), String> {
 fn visible(id: u64, visible: bool) -> Result<(), String> {
     let app = app_rc(id).ok_or_else(|| format!("no pane {id}"))?;
     let hwnd = hwnd_of(id);
+    if !visible {
+        forget_focus(Some(id));
+    }
     if let Ok(mut a) = app.try_borrow_mut() {
         // La primera vez, si falta el overlay o el cover, se espera un poco (`embed_reveal`).
         let wait = visible && a.embed.as_ref().is_some_and(|e| !e.shown) && !a.embed_complete();
@@ -910,6 +980,7 @@ fn holes(id: u64, rects: Vec<Rect>) -> Result<(), String> {
 }
 
 fn close(id: u64) {
+    forget_focus(Some(id));
     // Primero fuera del host: asi `on_destroy` sabe que lo cerro Ethereon.
     let Some(rec) = with_host(|h| h.panes.remove(&id)).flatten() else { return };
     if let Ok(mut a) = rec.app.try_borrow_mut() {
@@ -1071,8 +1142,10 @@ fn handle(op: Op) {
             None => Err((Some(id), format!("no pane {id}"))),
         },
         Op::Blur => {
+            // El teclado es de la interfaz: el panel oculto que esperaba el foco ya no lo toma.
+            forget_focus(None);
             // Llega por el pipe, tarde: si el foco ya volvio a un panel (Alt+Tab a Ethereon se lo
-            // devuelve solo), ese se queda con el.
+            // devuelve, ver docs/etherm-embed.md), ese se queda con el.
             let apps: Vec<Rc<RefCell<App>>> = with_host(|h| h.panes.values().map(|r| r.app.clone()).collect()).unwrap_or_default();
             let has = unsafe { GetFocus() };
             for app in apps {
@@ -1214,13 +1287,13 @@ pub fn run(parent: u64, loading: Option<std::thread::JoinHandle<config::Loaded>>
     let style = crate::scaled(&loaded.style, 0);
     // El overlay del diseño se empieza a preparar apenas esta el dispositivo, asi la primera pestaña
     // lo tiene en su primer cuadro (cover/overlay.rs).
-    let early = crate::cover::overlay::chosen(&loaded.cfg).ok().flatten().map(|d| (d, loaded.style.palette.clone()));
+    let early = (crate::cover::overlay::wanted(&loaded.cfg), loaded.style.palette.clone());
     let prep = std::thread::Builder::new()
         .name("renderer".into())
         .spawn(move || -> Result<render::Prepared, String> {
             let p = Renderer::prepare(&style, dpi, kind).map_err(|e| format!("Could not start Direct3D: {e}"))?;
-            if let (Some(dev), Some((dir, pal))) = (p.gpu_device(), early) {
-                crate::cover::overlay::prewarm(dev, dir, pal);
+            if let Some(dev) = p.gpu_device() {
+                crate::cover::overlay::prewarm(dev, early.0, early.1);
             }
             Ok(p)
         })
@@ -1430,6 +1503,41 @@ mod tests {
 
     fn m(ctrl: bool, shift: bool, alt: bool) -> Mods {
         Mods { ctrl, shift, alt }
+    }
+
+    #[test]
+    fn focus_waits_for_the_pane_to_show() {
+        // Ethereon pide el foco en cuanto cambia de pestaña, antes de mostrar el panel: se guarda.
+        assert_eq!(focus_plan(false, true, false), FocusPlan::Later);
+        // Tambien con la ventana inactiva: al mostrarse se vuelve a mirar.
+        assert_eq!(focus_plan(false, false, false), FocusPlan::Later);
+        // Con la ventana de Ethereon atras, nada: SetFocus la activaria.
+        assert_eq!(focus_plan(true, false, false), FocusPlan::Skip);
+        // Ya lo tiene: no se anota un WM_SETFOCUS que no va a llegar (callaria el proximo clic).
+        assert_eq!(focus_plan(true, true, true), FocusPlan::Has);
+        assert_eq!(focus_plan(true, true, false), FocusPlan::Now);
+    }
+
+    #[test]
+    fn quiet_focus_is_used_once_and_only_by_its_pane() {
+        let (a, b) = (HWND(0x10 as *mut _), HWND(0x20 as *mut _));
+        QUIET_FOCUS.with(|q| q.set(a.0 as isize));
+        assert!(!quiet_focus(b));
+        assert!(quiet_focus(a));
+        assert!(!quiet_focus(a));
+    }
+
+    #[test]
+    fn a_hidden_or_closed_pane_stops_waiting_for_focus() {
+        WANT_FOCUS.with(|w| w.set(Some(4)));
+        forget_focus(Some(5));
+        assert_eq!(WANT_FOCUS.with(|w| w.get()), Some(4));
+        forget_focus(Some(4));
+        assert_eq!(WANT_FOCUS.with(|w| w.get()), None);
+        // `blur`: el teclado es de la interfaz, nadie espera.
+        WANT_FOCUS.with(|w| w.set(Some(4)));
+        forget_focus(None);
+        assert_eq!(WANT_FOCUS.with(|w| w.get()), None);
     }
 
     #[test]

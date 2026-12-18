@@ -752,6 +752,9 @@ pub fn etherm_pane_open(
     let st = app.state::<Embeds>();
     let parent = hwnd_of(&window).map_err(err)?;
     let host = ensure(&app, &st, parent).map_err(err)?;
+    crate::etherm_focus::track(&window);
+    // El foco solo con la ventana adelante: nunca se le saca el teclado a otra app.
+    let focus = focus && crate::etherm_focus::window_active(parent);
     let id = st.next.fetch_add(1, Ordering::SeqCst) + 1;
     let gen = host.as_ref().map(|h| h.gen).unwrap_or_default();
     st.panes.lock().unwrap().insert(id, Pane { label: window.label().to_string(), gen });
@@ -769,6 +772,7 @@ pub fn etherm_pane_open(
 pub fn etherm_pane_attach(app: AppHandle, window: tauri::WebviewWindow, id: u64, rect: Rect, visible: bool) -> Result<(), ethereon_core::Error> {
     let st = app.state::<Embeds>();
     let parent = hwnd_of(&window).map_err(err)?;
+    crate::etherm_focus::track(&window);
     let gen = {
         let mut panes = st.panes.lock().unwrap();
         let Some(p) = panes.get_mut(&id) else { return Err(err("that Etherm pane is gone".into())) };
@@ -838,9 +842,15 @@ pub fn etherm_pane_holes(app: AppHandle, window: tauri::WebviewWindow, id: u64, 
     app.state::<Embeds>().send_owned(window.label(), id, &Op::Holes { id, rects });
 }
 
+/// El teclado al panel, solo si esta ventana es la activa (nunca se lo saca a otra app). Se
+/// pregunta a Windows y no a `isFocused` de Tauri, que da `false` apenas el WebView o un panel
+/// tienen el foco (ver etherm_focus.rs). Etherm lo vuelve a mirar al recibirlo y, si el panel
+/// todavia esta oculto, espera a mostrarlo.
 #[tauri::command]
 pub fn etherm_pane_focus(app: AppHandle, window: tauri::WebviewWindow, id: u64) {
-    app.state::<Embeds>().send_owned(window.label(), id, &Op::Focus { id });
+    if hwnd_of(&window).is_ok_and(crate::etherm_focus::window_active) {
+        app.state::<Embeds>().send_owned(window.label(), id, &Op::Focus { id });
+    }
 }
 
 #[tauri::command]
