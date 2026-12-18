@@ -54,6 +54,13 @@ pub struct Settings {
     /// pasar lo que solo mira en un host por un rato). Se recuerda para la proxima.
     #[serde(alias = "read_window_minutes")]
     pub inspect_window_minutes: u32,
+    /// Taint guard (see `taint.rs`): a command that uses an address or an SSH key that first
+    /// showed up in a server's output waits for a person, whatever the host's mode (Free
+    /// excepted). Here and not in the UI: the agent must not be able to switch it off.
+    pub taint_guard: bool,
+    /// Commit confirmed (see `capsule.rs`): seconds after which the server reverts a command
+    /// that can cut access (firewall, network, sshd config) unless Ethereon logs in again.
+    pub confirm_revert_secs: u64,
 }
 
 impl Default for Settings {
@@ -66,6 +73,8 @@ impl Default for Settings {
             keep_alive_minutes: 5,
             sound_volume: 70,
             inspect_window_minutes: 15,
+            taint_guard: true,
+            confirm_revert_secs: 120,
         }
     }
 }
@@ -372,6 +381,11 @@ pub struct Policy {
     /// Prohibidos ademas de la lista global.
     #[serde(default)]
     pub deny: Vec<String>,
+    /// Approval mode only: commands that run without asking when every part matches one of
+    /// these rules or only looks (see `policy::evaluate_with`). Never with sudo. Usually
+    /// proposed by `learn.rs` from what the person approved before.
+    #[serde(default)]
+    pub auto_approve: Vec<String>,
     #[serde(default = "d_timeout")]
     pub timeout_secs: u64,
     #[serde(default = "d_output")]
@@ -396,6 +410,7 @@ impl Default for Policy {
             mode: Mode::Approval,
             allow: vec![],
             deny: vec![],
+            auto_approve: vec![],
             timeout_secs: d_timeout(),
             max_output_kb: d_output(),
             max_per_minute: d_rate(),
