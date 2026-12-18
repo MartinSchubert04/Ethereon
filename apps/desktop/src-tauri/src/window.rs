@@ -105,7 +105,9 @@ pub fn show_main(app: &AppHandle) {
         .transparent(true)
         .shadow(true)
         .focused(!test)
-        .visible(false);
+        // La de prueba nace visible: tao solo respeta `focused(false)` al crearla, y despues su
+        // `show` (SW_SHOW desde oculta) la activa cuando Windows lo deja.
+        .visible(test);
     if !place {
         b = b.center();
     }
@@ -132,7 +134,8 @@ pub fn show_main(app: &AppHandle) {
         if !place {
             let _ = w.center();
         }
-        if s.maximized {
+        // SW_MAXIMIZE tambien la activa: la de prueba no se maximiza.
+        if s.maximized && !test {
             let _ = w.maximize();
         }
     }
@@ -288,8 +291,9 @@ pub async fn term_window_open(
         (Some(x), Some(y)) => b.position((x - 120.0).max(0.0), (y - 20.0).max(0.0)),
         _ => b.center(),
     };
-    // Vuelve a donde estaba (despues de actualizar): oculta hasta acomodarla.
-    if place.is_some() {
+    // Vuelve a donde estaba (despues de actualizar): oculta hasta acomodarla. La de prueba no:
+    // mostrarla despues la activaria (ver `show_main`).
+    if place.is_some() && !test_mode() {
         b = b.visible(false);
     }
     let w = b.build().map_err(|e| ethereon_core::Error::Invalid(format!("could not open the window: {e}")))?;
@@ -298,7 +302,7 @@ pub async fn term_window_open(
             place_outer(&w, Some((p.x, p.y)), None);
         }
         place_outer(&w, None, Some(at_least(&w, (p.width, p.height), TERM_MIN)));
-        if p.maximized {
+        if p.maximized && !test_mode() {
             let _ = w.maximize();
         }
     }
