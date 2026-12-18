@@ -1155,12 +1155,33 @@ fn draw_inline(p: &mut Pen, r: &mut Renderer, th: &Theme, x: f32, y: f32, w: f32
 /// La lista desplegable o el selector de color, debajo (o encima) del control.
 fn draw_popup(d: &mut Drawer, p: &mut Pen, r: &mut Renderer, th: &Theme, cx: &Ctx, anchor: [f32; 4], win_h: f32) {
     let s = p.s;
+    // La lista: cuantas filas entran en la ventana (debajo del control, o encima si abajo no da) y
+    // desde cual se ve, siempre dentro de la lista (ver `scroll.rs`). Se hace al dibujar porque
+    // depende del alto de la ventana, que puede cambiar con la lista abierta.
+    let ih = 28.0;
+    if let Some(Popup::List { items, sel, scroll, rows, filter, .. }) = d.popup.as_mut() {
+        let vis_idx = crate::App::filtered(items, &filter.text);
+        let fh = if super::scroll::has_filter(items.len()) { 34.0 } else { 0.0 };
+        let room_below = win_h - 8.0 - (anchor[3] + 4.0);
+        let room_above = anchor[1] - 4.0 - 8.0;
+        let want = fh + vis_idx.len().clamp(1, super::scroll::ROWS) as f32 * ih + 8.0;
+        let room = if want <= room_below { room_below } else { room_above.max(room_below) };
+        let fit = super::scroll::fit(vis_idx.len(), room - fh - 8.0, ih);
+        let pos = vis_idx.iter().position(|i| i == sel);
+        if fit != *rows {
+            // Cambio el alto (la ventana o el filtro): la elegida sigue a la vista.
+            *rows = fit;
+            if let Some(p) = pos {
+                *scroll = super::scroll::reveal(*scroll, p, vis_idx.len(), fit);
+            }
+        }
+        *scroll = super::scroll::clamp(*scroll, vis_idx.len(), fit);
+    }
     match d.popup.as_ref().unwrap() {
-        Popup::List { items, sel, scroll, filter, row, .. } => {
+        Popup::List { items, sel, scroll, rows, filter, row, .. } => {
             let vis_idx = crate::App::filtered(items, &filter.text);
-            let with_filter = items.len() > 7;
-            let shown = vis_idx.len().min(10);
-            let ih = 28.0;
+            let with_filter = super::scroll::has_filter(items.len());
+            let shown = (*rows).min(vis_idx.len());
             let fh = if with_filter { 34.0 } else { 0.0 };
             let ph = fh + shown.max(1) as f32 * ih + 8.0;
             let pw = (anchor[2] - anchor[0]).max(260.0);
@@ -1186,7 +1207,7 @@ fn draw_popup(d: &mut Drawer, p: &mut Pen, r: &mut Renderer, th: &Theme, cx: &Ct
                 _ => None,
             };
             let features = matches!(d.rows.get(*row).map(|r| &r.kind), Some(RowKind::Edit { kind: Kind::Features, .. }));
-            for &k in vis_idx.iter().skip(*scroll).take(10) {
+            for &k in vis_idx.iter().skip(*scroll).take(shown) {
                 let it = &items[k];
                 let on = k == *sel;
                 let hv = d.hover == Some(Hit::Pop(k));
@@ -1213,10 +1234,10 @@ fn draw_popup(d: &mut Drawer, p: &mut Pen, r: &mut Renderer, th: &Theme, cx: &Ct
                 }
                 y += ih;
             }
-            if vis_idx.len() > 10 {
+            if vis_idx.len() > shown {
                 let track = shown as f32 * ih - 4.0;
-                let len = (10.0 / vis_idx.len() as f32 * track).max(16.0);
-                let ty = py + 4.0 + fh + 2.0 + *scroll as f32 / (vis_idx.len() - 10) as f32 * (track - len);
+                let len = (shown as f32 / vis_idx.len() as f32 * track).max(16.0).min(track);
+                let ty = py + 4.0 + fh + 2.0 + *scroll as f32 / (vis_idx.len() - shown) as f32 * (track - len);
                 p.rect(px + pw - 5.0, ty, 2.5, len, alpha(th.c.text3, 0.6), 1.25);
             }
         }

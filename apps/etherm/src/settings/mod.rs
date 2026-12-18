@@ -18,7 +18,9 @@ pub mod draw;
 pub mod fontpick;
 pub mod rows;
 pub mod sample;
+pub mod scroll;
 pub mod textfield;
+pub mod winplace;
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -146,10 +148,28 @@ pub struct PopItem {
 
 pub enum Popup {
     /// Lista (opciones, esquemas, fuentes, perfiles). `preview`: recorrerla con flechas muestra
-    /// cada una sin guardarla.
-    List { row: usize, items: Vec<PopItem>, sel: usize, scroll: usize, filter: TextField, preview: bool, before: Config },
+    /// cada una sin guardarla. `scroll` y `rows`: la primera fila visible y cuantas se ven (las
+    /// fija el dibujo segun la ventana; ver `scroll.rs`).
+    List { row: usize, items: Vec<PopItem>, sel: usize, scroll: usize, rows: usize, filter: TextField, preview: bool, before: Config },
     /// Color: referencias del esquema, hexadecimal y H/S/L.
     Color { row: usize, text: TextField, hsl: [f32; 3], before: Config },
+}
+
+impl Popup {
+    /// Una lista recien abierta, con `sel` elegida y a la vista.
+    fn list(row: usize, items: Vec<PopItem>, sel: usize, preview: bool, before: Config) -> Self {
+        let scroll = scroll::open(sel, items.len(), scroll::ROWS);
+        Popup::List { row, items, sel, scroll, rows: scroll::ROWS, filter: TextField::default(), preview, before }
+    }
+}
+
+/// La lista abierta: que se vea la opcion elegida (si el filtro la deja), sin pasar del final.
+fn list_reveal(items: &[PopItem], filter: &str, sel: usize, scroll: &mut usize, rows: usize) {
+    let vis = App::filtered(items, filter);
+    *scroll = match vis.iter().position(|i| *i == sel) {
+        Some(p) => scroll::reveal(*scroll, p, vis.len(), rows),
+        None => scroll::clamp(*scroll, vis.len(), rows),
+    };
 }
 
 /// Grabando una combinacion de teclas.
@@ -658,6 +678,7 @@ impl App {
         drop(d);
         // `etherm --settings`: la ventana era solo para esto.
         if self.settings_only {
+            winplace::remember(self.hwnd);
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
             }
@@ -1209,7 +1230,7 @@ impl App {
         items.push(PopItem { value: Some(Value::Str("text".into())), label: "Text".into(), hint: "text".into(), face: Face::Regular, swatch: None });
         let before = self.cfg.clone();
         if let Some(d) = self.drawer.as_mut() {
-            d.popup = Some(Popup::List { row, sel: 0, scroll: 0, items, filter: TextField::default(), preview: false, before });
+            d.popup = Some(Popup::list(row, items, 0, false, before));
         }
     }
 
@@ -1756,7 +1777,7 @@ impl App {
         // Las del splash se ven en su vista previa.
         let preview = matches!(kind, Kind::Scheme | Kind::Font) || (matches!(kind, Kind::Choice(_)) || picks(target.setting().key)) && target.setting().section == Section::Splash;
         let d = self.drawer.as_mut().unwrap();
-        d.popup = Some(Popup::List { row, sel, scroll: sel.saturating_sub(4), items, filter: TextField::default(), preview, before });
+        d.popup = Some(Popup::list(row, items, sel, preview, before));
         self.render();
     }
 
@@ -1770,10 +1791,11 @@ impl App {
             return;
         };
         let fresh = self.list_items(row);
-        if let Some(Popup::List { items, sel, .. }) = self.drawer.as_mut().and_then(|d| d.popup.as_mut()) {
+        if let Some(Popup::List { items, sel, scroll, rows, filter, .. }) = self.drawer.as_mut().and_then(|d| d.popup.as_mut()) {
             let cur = items.get(*sel).map(|i| i.value.clone());
             *items = fresh;
             *sel = cur.and_then(|v| items.iter().position(|i| i.value == v)).unwrap_or(0);
+            list_reveal(items, &filter.text, *sel, scroll, *rows);
         }
     }
 
@@ -1830,7 +1852,7 @@ impl App {
                     }
                 }
                 let d = self.drawer.as_mut().unwrap();
-                let Some(Popup::List { row, items, sel, scroll, filter, before, .. }) = d.popup.as_mut() else { return true };
+                let Some(Popup::List { row, items, sel, scroll, rows, filter, before, .. }) = d.popup.as_mut() else { return true };
                 let vis = Self::filtered(items, &filter.text);
                 let pos = vis.iter().position(|i| i == sel).unwrap_or(0);
                 let n = vis.len();
@@ -1839,7 +1861,9 @@ impl App {
                         let b = before.clone();
                         let had_filter = !filter.text.is_empty();
                         if had_filter {
+                            // Vuelve la lista entera, con la elegida a la vista.
                             filter.clear();
+                            list_reveal(items, "", *sel, scroll, *rows);
                         } else {
                             d.popup = None;
                             self.show_cfg(b);
@@ -1859,27 +1883,25 @@ impl App {
                         return true;
                     }
                     input::VK_UP | input::VK_DOWN | input::VK_PRIOR | input::VK_NEXT | input::VK_HOME | input::VK_END if n > 0 => {
+                        let page = scroll::page(*rows);
                         let p = match vk {
                             input::VK_UP => pos.saturating_sub(1),
                             input::VK_DOWN => (pos + 1).min(n - 1),
-                            input::VK_PRIOR => pos.saturating_sub(8),
-                            input::VK_NEXT => (pos + 8).min(n - 1),
+                            input::VK_PRIOR => pos.saturating_sub(page),
+                            input::VK_NEXT => (pos + page).min(n - 1),
                             input::VK_HOME => 0,
                             _ => n - 1,
                         };
                         *sel = vis[p];
-                        if p < *scroll {
-                            *scroll = p;
-                        } else if p >= *scroll + 10 {
-                            *scroll = p + 1 - 10;
-                        }
+                        *scroll = scroll::reveal(*scroll, p, n, *rows);
                         self.preview_list();
                         self.render();
                         return true;
                     }
                     _ => {}
                 }
-                if filter.key(vk, m, &mut |c| clip(hwnd, c)) == Edit::Changed {
+                // Las listas cortas no tienen campo: escribir no filtra a ciegas.
+                if scroll::has_filter(items.len()) && filter.key(vk, m, &mut |c| clip(hwnd, c)) == Edit::Changed {
                     let vis = Self::filtered(items, &filter.text);
                     if let Some(f) = vis.first() {
                         *sel = *f;
@@ -1975,7 +1997,7 @@ impl App {
         if let Some(p) = d.popup.as_mut() {
             match p {
                 Popup::List { items, sel, scroll, filter, .. } => {
-                    if filter.char(c) {
+                    if scroll::has_filter(items.len()) && filter.char(c) {
                         let vis = Self::filtered(items, &filter.text);
                         if let Some(f) = vis.first() {
                             *sel = *f;
@@ -2157,10 +2179,9 @@ impl App {
         }
         let d = self.drawer.as_mut().unwrap();
         let in_pop = matches!(d.hit(x, y), Some(Hit::Pop(_) | Hit::PopPanel));
-        if let (true, Some(Popup::List { items, filter, scroll, .. })) = (in_pop, d.popup.as_mut()) {
+        if let (true, Some(Popup::List { items, filter, scroll, rows, .. })) = (in_pop, d.popup.as_mut()) {
             let n = Self::filtered(items, &filter.text).len();
-            let s = *scroll as i32 - delta.signum() * 3;
-            *scroll = s.clamp(0, n.saturating_sub(10) as i32) as usize;
+            *scroll = scroll::wheel(*scroll, delta.signum(), n, *rows);
         } else if matches!(d.hit(x, y), Some(Hit::Slider(_))) {
             let Some(Hit::Slider(i)) = d.hit(x, y) else { return true };
             if let Some(RowKind::Edit { kind, target }) = d.rows.get(i).map(|r| r.kind.clone()) {

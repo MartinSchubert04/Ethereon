@@ -2075,6 +2075,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_EXITSIZEMOVE => with_app_for(hwnd, |a| {
             a.in_modal = false;
             a.interval = refresh_interval(hwnd);
+            // La de `--settings` abre la proxima vez como quedo.
+            if a.settings_only {
+                settings::winplace::remember(hwnd);
+            }
         }),
         WM_EXIT => with_app_for(hwnd, |a| a.on_exit(lp.0 as usize, wp.0 as u32)),
         WM_RESIZE_LATER => with_app_for(hwnd, |a| a.on_size()),
@@ -2249,10 +2253,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_GETMINMAXINFO => {
             let info = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
             info.ptMinTrackSize = POINT { x: 360, y: 180 };
+            // La de `--settings`: que entre el cajon entero.
+            if SETTINGS_ONLY.load(Ordering::Relaxed) {
+                let s = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+                info.ptMinTrackSize = POINT { x: (settings::winplace::MIN_W * s).round() as i32, y: (settings::winplace::MIN_H * s).round() as i32 };
+            }
             Some(())
         }
         WM_CLOSE => {
             trace::mark("close");
+            if SETTINGS_ONLY.load(Ordering::Relaxed) {
+                settings::winplace::remember(hwnd);
+            }
             with_app_for(hwnd, |a| {
                 // Lo que settings no guardo todavia.
                 if a.edits.as_ref().is_some_and(|e| e.save_due.is_some()) {
@@ -2317,6 +2329,9 @@ fn ask_hotkey(me: HWND) {
         }
     }
 }
+
+/// La ventana es la de `etherm --settings` (para lo que se mira antes de que exista `App`).
+static SETTINGS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 0 = segun ETHERM_TEST, 1 = no, 2 = si (lo fija el pedido al repuesto).
 static TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -2601,7 +2616,10 @@ fn run() -> Result<(), String> {
     let (hl_shell, hl_cfg) = (shell.name.clone(), own.unwrap_or_else(|| loaded.cfg.clone()));
     let hl = std::thread::spawn(move || highlight::for_shell(&hl_shell, &hl_cfg));
 
-    let hwnd = unsafe { create_window(&style)? };
+    // `--settings`: donde y del tamaño en que se dejo la ultima vez (settings/winplace.rs).
+    SETTINGS_ONLY.store(settings_only, Ordering::Relaxed);
+    let place = if settings_only { settings::winplace::restore() } else { None };
+    let hwnd = unsafe { create_window(&style, place.map(|p| p.0))? };
     trace::mark("window-created");
     let dpi = unsafe { window_dpi(hwnd) };
     let mut renderer = prep.join().map_err(|_| "Could not start Direct3D.".to_string())?.and_then(|p| p.attach(hwnd)).map_err(|e| format!("Could not start Direct3D: {e}"))?;
@@ -2615,8 +2633,16 @@ fn run() -> Result<(), String> {
     // Terminal), con la barra y el panel alrededor. Sin marco: el tamaño de la ventana es el del
     // area de cliente.
     unsafe {
-        let (w, h) = Geom { s: dpi as f32 / 96.0, w: 0, h: 0, bare: false }.window_for(cols as u32, rows as u32, m.cell_w, m.cell_h);
-        let _ = SetWindowPos(hwnd, None, 0, 0, w as i32, h as i32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        match place {
+            // Ya se creo ahi (en el monitor de ese lugar, con su escala): solo sacar el marco.
+            Some(([l, t, r, b], _)) => {
+                let _ = SetWindowPos(hwnd, None, l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+            None => {
+                let (w, h) = Geom { s: dpi as f32 / 96.0, w: 0, h: 0, bare: false }.window_for(cols as u32, rows as u32, m.cell_w, m.cell_h);
+                let _ = SetWindowPos(hwnd, None, 0, 0, w as i32, h as i32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+        }
         // La sombra de Windows alrededor de la ventana sin marco.
         let margins = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
@@ -2701,6 +2727,10 @@ fn run() -> Result<(), String> {
             spare_timer(hwnd);
         } else {
             show_window(hwnd);
+            // Maximizada si asi se cerro (en las pruebas no: activaria la ventana).
+            if place.is_some_and(|p| p.1) && !test_mode() {
+                let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            }
         }
         // El repuesto oculto se dibuja como va a quedar al mostrarse: con foco (salvo en modo prueba,
         // que se muestra sin activarse).
@@ -2874,7 +2904,8 @@ fn primary_dpi() -> u32 {
     }
 }
 
-unsafe fn create_window(style: &Style) -> Result<HWND, String> {
+/// `at`: el rectangulo donde crearla (izquierda, arriba, derecha, abajo); `None`, donde diga Windows.
+unsafe fn create_window(style: &Style, at: Option<[i32; 4]>) -> Result<HWND, String> {
     let module = GetModuleHandleW(None).map_err(|e| e.to_string())?;
     let hinst = HINSTANCE(module.0);
     let icon = LoadIconW(Some(hinst), PCWSTR(1 as *const u16)).ok();
@@ -2896,6 +2927,7 @@ unsafe fn create_window(style: &Style) -> Result<HWND, String> {
     // En modo prueba, WS_EX_NOACTIVATE: Windows tampoco la pasa al frente cuando se cierra la
     // ventana que tenia el foco (sin esto, una ventana de prueba al fondo podia quedar activa).
     let ex = if test_mode() { WS_EX_NOACTIVATE } else { WINDOW_EX_STYLE(0) };
-    CreateWindowExW(ex, w!("EthermWindow"), w!("Etherm"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, None, None, Some(hinst), None)
+    let [x, y, w, h] = at.map(|[l, t, r, b]| [l, t, r - l, b - t]).unwrap_or([CW_USEDEFAULT, CW_USEDEFAULT, 800, 600]);
+    CreateWindowExW(ex, w!("EthermWindow"), w!("Etherm"), WS_OVERLAPPEDWINDOW, x, y, w, h, None, None, Some(hinst), None)
         .map_err(|e| format!("Could not create the window: {e}"))
 }

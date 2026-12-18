@@ -61,6 +61,10 @@ etherm --export-config [file]   the settings as JSON (see "Settings as JSON"), t
 etherm --import-config <file>   replace the settings with a JSON file's (open windows pick it up)
 ```
 
+The `--settings` window reopens where and at the size it was left (maximized too), at least
+640×420 px CSS. It's kept in `%LOCALAPPDATA%\Etherm\settings-window.txt` (`<ETHERM_CONFIG_DIR>` when
+set), not in `etherm.toml`. If that place is no longer on any monitor, it opens at the default size.
+
 ### Hotkey
 
 The resident Etherm registers a global hotkey, **Ctrl+Alt+T** by default (Ethereon uses
