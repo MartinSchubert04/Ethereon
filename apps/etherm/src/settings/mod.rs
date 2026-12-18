@@ -658,8 +658,9 @@ impl App {
         if self.drawer.is_none() {
             // Las fuentes del sistema se buscan ya, en otro hilo: la lista de Font sale completa.
             let _ = fontpick::families(self.hwnd, crate::WM_SETTINGS_WAKE);
-            // Los diseños se compilan ya, de a uno: al elegirlos en Cover la vista previa sale en el acto.
-            crate::cover::overlay::warm(self.style.palette.clone());
+            // Los diseños se compilan ya, de fondo y de a uno: al elegirlos en Cover la vista previa sale
+            // en el acto (cover/warm.rs).
+            crate::cover::warm::kick(crate::cover::warm::picks(&self.cfg), self.style.palette.clone(), true);
             let first = rows::visible_sections().first().copied().unwrap_or(Section::Appearance);
             self.drawer = Some(Box::new(Drawer::new(section.unwrap_or(first))));
             self.renderer.ui_grow(true);

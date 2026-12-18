@@ -32,6 +32,7 @@ use super::audio::{self, Ear, Tap};
 use super::design::{self, Design, OverlayLayer};
 use super::fx::{self, Globals};
 use super::media;
+use super::shader_cache::Ctx;
 use super::style::Img;
 use crate::config::schema::Auto;
 use crate::config::sections::cover as cs;
@@ -73,11 +74,14 @@ pub fn with_cover(cfg: &Config) -> bool {
         }
 }
 
+/// El `main` del shader de pantalla de una capa (warm.rs compila lo mismo, para la misma clave).
+pub(crate) const MAIN: &str = "float4 etherm_main(float4 p : SV_Position) : SV_Target { return overlay(p.xy); }";
+
 /// El shader de pantalla y el de `update`, a la vez (sin cache, cada uno tarda segundos).
 pub fn compile(l: &OverlayLayer) -> std::result::Result<(Vec<u8>, Option<Vec<u8>>), String> {
-    const MAIN: &str = "float4 etherm_main(float4 p : SV_Position) : SV_Target { return overlay(p.xy); }";
+    let ctx = Ctx::current();
     std::thread::scope(|s| {
-        let cs = l.code.has("update").then(|| s.spawn(|| l.code.compile("update", "cs_5_0", "")));
+        let cs = l.code.has("update").then(|| s.spawn(|| ctx.clone().run(|| l.code.compile("update", "cs_5_0", ""))));
         let ps = l.code.compile("etherm_main", "ps_5_0", MAIN)?;
         let cs = match cs {
             Some(h) => Some(h.join().map_err(|_| "update: the compiler stopped".to_string())??),
@@ -85,42 +89,6 @@ pub fn compile(l: &OverlayLayer) -> std::result::Result<(Vec<u8>, Option<Vec<u8>
         };
         Ok((ps, cs))
     })
-}
-
-/// Compila de a uno, en un hilo de baja prioridad, los overlays de todos los diseños que hay, para que
-/// al elegirlos en settings (o al abrir una pestaña) salgan de la cache (shader_cache.rs) y no tarden
-/// segundos. Uno a la vez por proceso; lo ya compilado no cuesta nada.
-pub fn warm(pal: Palette) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static RUNNING: AtomicBool = AtomicBool::new(false);
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let started = std::thread::Builder::new().name("overlay-warm".into()).spawn(move || {
-        unsafe {
-            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        }
-        for name in design::list() {
-            let Some(dir) = design::find(&name) else { continue };
-            // Cada uno de sus modos (sin modos: el unico) y los genericos que no tiene (su pasada lleva
-            // donde esta el dibujo de ese diseño).
-            let (modes, _) = design::modes_of(&dir);
-            let mut modes: Vec<String> = if modes.is_empty() { vec![String::new()] } else { modes.into_iter().map(|m| m.0).collect() };
-            let more: Vec<String> = design::GENERIC.iter().map(|g| g.0.to_string()).filter(|g| g != "original" && !modes.contains(g)).collect();
-            modes.extend(more);
-            for m in modes {
-                let Ok((d, _)) = Design::load_mode(&dir, &pal, &m) else { continue };
-                for layer in design::overlays(&d).0 {
-                    let _ = compile(&layer);
-                }
-            }
-        }
-        RUNNING.store(false, Ordering::SeqCst);
-    });
-    if started.is_err() {
-        RUNNING.store(false, Ordering::SeqCst);
-    }
 }
 
 /// Un shader compilado con sus imagenes, sin placa de video todavia.
@@ -141,6 +109,7 @@ pub fn build(d: &Design) -> std::result::Result<Vec<Built>, String> {
     type Parts = (Vec<u8>, Option<Vec<u8>>, Vec<Img>);
     // Cada capa y cada imagen en su hilo: lo que tarda es compilar (sin cache) y abrir PNG grandes
     // (uno de 4000x3500 tarda ~0,4 s; de a uno, los del paladin sumaban mas de medio segundo).
+    let ctx = Ctx::current();
     let parts: Vec<std::result::Result<Parts, String>> = std::thread::scope(|s| {
         let hs: Vec<_> = layers
             .iter()
@@ -155,7 +124,8 @@ pub fn build(d: &Design) -> std::result::Result<Vec<Built>, String> {
                         })
                     })
                     .collect();
-                (s.spawn(move || compile(layer)), imgs)
+                let ctx = ctx.clone();
+                (s.spawn(move || ctx.run(|| compile(layer))), imgs)
             })
             .collect();
         hs.into_iter()
@@ -250,6 +220,27 @@ struct Entry {
     dev: usize,
     key: Key,
     ready: Option<Ready>,
+    /// Las pestañas que lo esperan (`Overlay::start`); None: alguien que lo quiere si o si (`prewarm`).
+    /// Si ya no lo quiere ninguna (settings paso a otro diseño), shader_cache.rs no lo compila o lo
+    /// compila despacio.
+    wants: Option<Vec<Want>>,
+}
+
+/// Una pestaña que espera un overlay: su `Slot`, que tiene ella y el hilo que lo lee. Si queda solo el
+/// del hilo, la pestaña ya pidio otro.
+type Want = std::sync::Weak<SlotIn>;
+
+fn alive(w: &Want) -> bool {
+    w.strong_count() > 1
+}
+
+/// Si alguna pestaña todavia espera lo que esta armando un hilo.
+fn wanted(id: usize, key: &Key) -> bool {
+    let c = cache().0.lock().unwrap_or_else(|e| e.into_inner());
+    match c.iter().find(|e| e.dev == id && e.key == *key && e.ready.is_none()) {
+        Some(Entry { wants: Some(w), .. }) => w.iter().any(alive),
+        _ => true,
+    }
 }
 
 /// Cuantos quedan guardados sin que nadie los use (las imagenes de uno grande pesan cientos de MB en
@@ -300,11 +291,13 @@ fn load(key: &Key) -> std::result::Result<Vec<Built>, String> {
 /// El overlay de `key` listo en `dev`: de lo guardado, esperando al hilo que ya lo esta armando, o
 /// armandolo aca (leer, compilar o sacar de shader_cache.rs, abrir las imagenes, subir). Tarda: solo
 /// en hilos aparte. Los errores no se guardan.
-fn obtain(dev: &ID3D11Device, key: &Key) -> std::result::Result<Ready, Fail> {
+/// `want`: la pestaña que lo pide (None: `prewarm`).
+fn obtain(dev: &ID3D11Device, key: &Key, want: Option<Want>) -> std::result::Result<Ready, Fail> {
     let id = dev_id(dev);
     let (lock, cv) = cache();
     {
         let mut c = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut joined = false;
         loop {
             let Some(i) = c.iter().position(|e| e.dev == id && e.key == *key) else { break };
             if let Some(r) = c[i].ready.clone() {
@@ -313,12 +306,21 @@ fn obtain(dev: &ID3D11Device, key: &Key) -> std::result::Result<Ready, Fail> {
                 c.push(e);
                 return Ok(r);
             }
+            if !std::mem::replace(&mut joined, true) {
+                // Lo arma otro hilo: que sepa que esta tambien lo quiere.
+                match (&mut c[i].wants, &want) {
+                    (Some(v), Some(w)) => v.push(w.clone()),
+                    (wants, _) => *wants = None,
+                }
+            }
             c = cv.wait(c).unwrap_or_else(|e| e.into_inner());
         }
-        c.push(Entry { dev: id, key: key.clone(), ready: None });
+        c.push(Entry { dev: id, key: key.clone(), ready: None, wants: want.map(|w| vec![w]) });
     }
     crate::trace::mark("overlay-load");
-    let r = load(key).map_err(|msg| Fail { msg, gpu: false }).and_then(|b| {
+    let k = key.clone();
+    let ctx = Ctx::wanted(move || wanted(id, &k));
+    let r = ctx.run(|| load(key)).map_err(|msg| Fail { msg, gpu: false }).and_then(|b| {
         crate::trace::mark("overlay-read");
         unsafe { upload(dev, &b) }.map(Arc::new).map_err(|e| Fail::gpu(dev, e))
     });
@@ -342,6 +344,8 @@ fn obtain(dev: &ID3D11Device, key: &Key) -> std::result::Result<Ready, Fail> {
 /// Deja listo en otro hilo el overlay de `dir` en este dispositivo, antes de que lo pida una pestaña:
 /// al arrancar el host de embed (o la ventana), la primera pestaña lo pone en su primer cuadro.
 pub fn prewarm(dev: &ID3D11Device, pick: Pick, pal: Palette) {
+    // Y despues, de fondo, los demas diseños (warm.rs), para que ninguno tarde la primera vez.
+    super::warm::kick(vec![pick.clone()], pal.clone(), false);
     let dev = Dev(dev.clone());
     let _ = std::thread::Builder::new().name("overlay-prewarm".into()).spawn(move || {
         unsafe {
@@ -349,13 +353,14 @@ pub fn prewarm(dev: &ID3D11Device, pick: Pick, pal: Palette) {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
         let key = Key::of(pick, &pal);
-        if let Err(f) = obtain(dev.get(), &key) {
+        if let Err(f) = obtain(dev.get(), &key, None) {
             crate::events::note(&format!("overlay {}: prewarm failed: {}", key.name(), f.msg));
         }
     });
 }
 
-type Slot = Arc<Mutex<Option<std::result::Result<Ready, Fail>>>>;
+type SlotIn = Mutex<Option<std::result::Result<Ready, Fail>>>;
+type Slot = Arc<SlotIn>;
 
 /// Un overlay que falto: cuantas veces se probo, cuando toca otra vez (None: no se prueba mas hasta
 /// que cambien los archivos del diseño) y el ultimo error.
@@ -587,8 +592,9 @@ impl Overlay {
         let slot = Slot::default();
         self.loading = Some(slot.clone());
         let dev = Dev(dev.clone());
+        let want = Arc::downgrade(&slot);
         let spawned = std::thread::Builder::new().name("overlay".into()).spawn(move || {
-            let r = obtain(dev.get(), &key);
+            let r = obtain(dev.get(), &key, Some(want));
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             wake();
         });

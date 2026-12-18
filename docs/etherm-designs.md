@@ -47,10 +47,14 @@ Use times inside a transition (`hold` to `hold + move`) to see it, and several f
 days (172800): to reach one more than an hour after the previous, the clock jumps to a minute before it and runs
 from there, so a tab that has been open for hours (and the daily restart of `Time`) can be looked at.
 
-Compiled shaders are kept in `%LOCALAPPDATA%\Etherm\shader-cache` (the newest 256), so `--check-design` also
-leaves the design ready: its tab opens with the drawing at once. A shader that was never compiled takes from
-one to twenty seconds the first time it is shown, and the tab shows the cover without its drawing meanwhile;
-the drawing fades in when it is ready. Opening Settings compiles every design in the background, one at a time.
+Compiled shaders are kept in `%LOCALAPPDATA%\Etherm\shader-cache` (up to 64 MB, least recently used first out,
+never the chosen design's), so `--check-design` also leaves the design ready: its tab opens with the drawing at
+once. A shader that was never compiled takes from one to twenty-five seconds the first time it is shown, and the
+tab shows the cover without its drawing meanwhile; the drawing fades in when it is ready. To keep that from
+happening, Etherm compiles every design in every render mode in the background, one shader at a time on an
+efficiency core: a few seconds after it starts, when Settings opens, and two seconds after a file in `designs`
+changes (so a design you are editing is ready in the other tabs too). It waits while the PC is busy, while a
+game is full screen and in battery saver. See [etherm-perf.md](etherm-perf.md#shader-warm-up).
 
 Etherm (and Ethereon's tabs, when Etherm starts with Ethereon) prepares the chosen design's overlay as soon as
 it starts: shaders from that cache, images opened and on the graphics card. Every tab after that takes the same

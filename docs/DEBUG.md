@@ -74,10 +74,37 @@ What it records:
 | `overlay <design>: on after N failed tries` | a later try worked |
 | `overlay <design>: prewarm failed: ...` | the host's early load at startup failed (the tab tries on its own) |
 | `graphics device lost: Present 0x..., reason 0x...` | the GPU device was removed or reset (TDR, driver update). Not recovered: reopen the tab |
+| `shader warm-up: N shader(s) compiled in the background in S s` | the background pass (`cover/warm.rs`) compiled N shaders that were not in the cache. Not logged when everything was already there |
 
 A tab whose overlay is missing tries again by itself while the cover is on screen: GPU failures
 (no video memory with a game open, a lost device) every 1, 2, 4... up to 60 s; read or compile
 errors three times (1, 2, 4 s), then not until the design's files change.
+
+## Etherm: the shader cache and the background warm-up
+
+Compiled design shaders live in `%LOCALAPPDATA%\Etherm\shader-cache` (`cover/shader_cache.rs`), one
+`<sha256>.dxbc` per shader, up to 64 MB, least recently used out first, never what the running process uses
+or the chosen design's. Deleting the folder is always safe: shaders compile again.
+
+To test anything that compiles designs without touching the user's cache or designs, point
+`ETHERM_CONFIG_DIR` at a scratch folder with **copies** of `designs\` and `etherm.toml`: the cache then goes
+to `<ETHERM_CONFIG_DIR>\shader-cache` and the events log next to it. Unit tests use a temp folder per
+process. Delete `<ETHERM_CONFIG_DIR>\shader-cache` for a cold start.
+
+- `cover/warm.rs` compiles every design in every render mode in the background: 5 s after the overlay
+  starts loading at startup, at once when Settings opens, and 2 s after anything changes in `designs\`.
+  One shader at a time, lowest thread priority and EcoQoS, and it waits while a tab is compiling, while the
+  CPU is over 50% busy, while a full-screen app runs and in battery saver. One process at a time (a named
+  mutex per cache folder), so Ethereon's host, a standalone window and the spare don't repeat the work.
+- When a tab needs a shader the background is compiling, it waits for that compile instead of starting
+  another, and the background thread is raised to normal priority for it.
+- A tab's compile waits 0.3 s before starting; if by then no tab wants that design any more (Settings moved
+  on to the next one), it doesn't start. One that already started goes on at the lowest priority.
+- `ETHERM_STARTUP_TRACE=<file>` marks `overlay-load`, `overlay-read`, `overlay-uploaded` and
+  `overlay-installed` (`-late` when it fades in), which is how the timings in
+  [etherm-perf.md](etherm-perf.md#shader-warm-up) were taken.
+- How long each design's shaders take to compile, with each D3DCompile flag:
+  `$env:ETHERM_CONFIG_DIR = "<scratch>"; cargo test -p etherm compile_bench -- --ignored --nocapture`.
 
 ## Solved case: the cover without its drawing in an old tab
 
