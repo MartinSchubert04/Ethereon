@@ -411,6 +411,11 @@ Why not the alternatives:
 
 - **Open/close**: Ctrl+, , "Settings  Ctrl+," in the ≡ menu, Esc (first closes a popover, then clears
   the search, then closes the drawer). Focus starts in the search field: typing filters immediately.
+- **Live edit** (December 2026): Ctrl+Shift+S (`settings_live` in `[keys]`) opens the
+  drawer in "This tab" on every page, Cover included, so nothing replaces the real terminal; pressing
+  it again closes the drawer (whichever way it was opened). It does nothing in a settings-only window
+  or pane. Taking Ctrl+Shift+S costs the shell nothing: Etherm has neither the kitty keyboard
+  protocol nor win32-input mode, so apps would get the same 0x13 as Ctrl+S, which stays theirs.
 - **Search**: across label, key, help, choice labels and scheme names; results grouped by section with
   the match highlighted; Enter jumps to the first. Fuzzy (subsequence, like the command palette).
 - **Navigation**: ↑↓ rows, Tab/Shift Tab between rail, list and footer, Ctrl+↑↓ sections.
