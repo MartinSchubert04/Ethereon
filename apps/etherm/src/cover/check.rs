@@ -81,6 +81,13 @@ impl Source for Still {
     }
 }
 
+/// Hasta donde llega `--at`: dos dias, para ver un overlay con `Time` grande y su vuelta (overlay.rs).
+const MAX_AT: f64 = 2.0 * 86_400.0;
+/// Mas que esto entre un segundo pedido y el anterior no se anda cuadro por cuadro: el reloj salta a
+/// `RUN_UP` segundos antes y anda desde ahi (lo que recuerda el overlay es el de ese ultimo tramo).
+const JUMP: f64 = 3600.0;
+const RUN_UP: f64 = 60.0;
+
 struct Args {
     design: String,
     /// El modo de render (vacio: el de fabrica del diseño).
@@ -105,7 +112,7 @@ fn parse(args: &[String]) -> std::result::Result<Args, String> {
             }
             "--at" => {
                 let v = val()?;
-                a.at = v.split(',').map(|s| s.trim().parse::<f64>().ok().filter(|n| (0.0..=3600.0).contains(n))).collect::<Option<_>>().ok_or_else(|| format!("--at {v}: seconds, like 0,14.5"))?;
+                a.at = v.split(',').map(|s| s.trim().parse::<f64>().ok().filter(|n| (0.0..=MAX_AT).contains(n))).collect::<Option<_>>().ok_or_else(|| format!("--at {v}: seconds, like 0,14.5"))?;
                 a.at.sort_by(f64::total_cmp);
             }
             "--out" => a.out = Some(PathBuf::from(val()?)),
@@ -269,6 +276,9 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
         };
         r.place_over(&consts, 1.0, emu.cover_shift);
         // El overlay, cuadro por cuadro hasta ese segundo (lo que recuerda depende de eso).
+        if t - clock > JUMP {
+            clock = t - RUN_UP;
+        }
         while r.over.active() && clock + 1.0 / 30.0 < t {
             clock += 1.0 / 30.0;
             r.over.clock = Some(clock);
@@ -323,6 +333,9 @@ mod tests {
         let p = |s: &str| parse(&s.split(' ').map(str::to_string).collect::<Vec<_>>());
         let a = p("cat --size 120x30 --at 3,1.5 --out x --render ASCII").unwrap();
         assert_eq!((a.design.as_str(), a.cols, a.rows, a.at, a.render.as_str()), ("cat", 120, 30, vec![1.5, 3.0], "ascii"));
+        // Hasta dos dias (Time grande y su vuelta); mas, no.
+        assert_eq!(p("cat --at 86400.5").unwrap().at, vec![86400.5]);
+        assert!(p("cat --at 200000").is_err());
         assert!(p("cat --size 120").is_err() && p("--out").is_err() && p("cat --nope").is_err() && p("cat --size 2x2").is_err());
     }
 }

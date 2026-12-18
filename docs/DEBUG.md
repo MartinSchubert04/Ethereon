@@ -48,3 +48,47 @@ copying and pasting. Playwright tests against the same vite also write there.
   drew on a `desynchronized` canvas and WebView2 left the terminal black. Fixed in
   `vite.config.ts` (`imageCanvasSynchronized`). What revealed it: the `focus` switch, and that the
   draw counter didn't go up on losing focus only when there was an image.
+
+# Etherm: the events log
+
+Something that goes wrong hours into a long-running Etherm host (a design's overlay that stops
+showing, a lost graphics device) usually can't be reproduced from a fresh process. Etherm keeps a small
+log of those events in `%LOCALAPPDATA%\Etherm\events.log` (`<ETHERM_CONFIG_DIR>\events.log` when that
+is set, so tests never touch the user's). It lives in `apps/etherm/src/events.rs`.
+
+- One line per event: local time, pid, Etherm version, what happened. Every Etherm process (each
+  `--embed` host, standalone windows) appends to the same file, so old and new hosts show side by side.
+- At 256 KB it moves to `events.old.log` and starts again (two files at most).
+- No secrets: design names, compiler errors, file paths of designs, Direct3D codes and unknown config
+  key names. Never terminal text or commands.
+- With `ETHERM_TEST=1` each line also goes to stderr.
+
+What it records:
+
+| Line | Meaning |
+|---|---|
+| `embed host started` / `embed host adopted by a new Ethereon, N pane(s)` | which version each host runs. An adopted host keeps the code of the version that started it, for as long as one of its panes lives |
+| `config: N key(s) this version does not know: ...` | `etherm.toml` / `etherm.json` have keys this version can't read: typos, or a newer Etherm saved the file. Those settings fall back to their defaults in this process |
+| `overlay <design>: off, the config no longer asks for it` | a tab that was showing a design's overlay dropped it because of a config change. The cover text already in the grid stays, without its drawing |
+| `overlay <design>: failed (try N, tries again in S s): ...` | the overlay could not be loaded, compiled or put on the GPU. Logged the first time and whenever the error changes |
+| `overlay <design>: on after N failed tries` | a later try worked |
+| `overlay <design>: prewarm failed: ...` | the host's early load at startup failed (the tab tries on its own) |
+| `graphics device lost: Present 0x..., reason 0x...` | the GPU device was removed or reset (TDR, driver update). Not recovered: reopen the tab |
+
+A tab whose overlay is missing tries again by itself while the cover is on screen: GPU failures
+(no video memory with a game open, a lost device) every 1, 2, 4... up to 60 s; read or compile
+errors three times (1, 2, 4 s), then not until the design's files change.
+
+## Solved case: the cover without its drawing in an old tab
+
+A tab showed the panel text of the `gargantua` cover but nothing from its overlay (no black hole, no
+Earth counter, only the faint column of marker cells at the left of the art), and the Settings cover
+preview in that tab said there was no cover. Fresh processes worked. The tab lived in an embed host
+started at 06:00 with Etherm 0.13, adopted across the updates since then (`detach`, see
+`docs/etherm-embed.md`). 0.16 renamed `[splash]` to `[cover]` and rewrites the file with the new name
+on save; 0.13 doesn't know `[cover]`, so on the next config reload its cover settings went back to
+the defaults (no design) and the overlay was dropped. Reproduced with a 0.13 build, an `[splash]` config
+and a swap to `[cover]`. Fix: reopen the tab (the new pane goes to the current host; the old host
+quits with its last pane). The events log now shows this as `config: ... does not know: cover`
+followed by `overlay gargantua: off`.
+

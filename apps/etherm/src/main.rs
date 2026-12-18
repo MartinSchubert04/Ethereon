@@ -25,6 +25,7 @@ mod config;
 mod detach;
 mod embed;
 mod emu;
+mod events;
 mod glyphs;
 mod highlight;
 mod hints;
@@ -74,7 +75,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use chrome::{Chrome, Geom, Hit};
 use config::{Apply, Config, Style};
-use emu::Size;
 use render::{Consts, GpuCell, Renderer};
 use session::{Session, Target};
 use ui::Quad;
@@ -673,7 +673,7 @@ impl App {
         self.cols = cols;
         self.rows = rows;
         for t in &self.tabs {
-            t.emu.lock().unwrap().term.resize(Size { cols, rows });
+            t.emu.lock().unwrap().resize(cols, rows);
             t.pty.resize(cols as u16, rows as u16);
             // El cover que vuelve con un clear, rehecho para este tamaño.
             emu::refit_cover(&t.emu, cols, rows);
@@ -696,6 +696,20 @@ impl App {
         self.stamp = if l.watch == self.watch { stamp } else { l.watch.stamp() };
         self.watch = l.watch.clone();
         let notice = l.message();
+        // Claves que esta version no conoce: las escribio un Etherm mas nuevo (este es un host de embed
+        // que siguio andando despues de una actualizacion) o es un error de tipeo. Lo de esas tablas
+        // queda de fabrica (en 0.13–0.15, `[cover]` apagaba el diseño): al registro, una vez por
+        // proceso cada lista distinta (todos los paneles de un host leen el mismo archivo).
+        let unknown: Vec<&str> = l.issues.iter().filter_map(|i| i.message.strip_prefix("unknown key ")).collect();
+        if !unknown.is_empty() {
+            static TOLD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+            let what = format!("config: {} key(s) this version does not know: {}", unknown.len(), unknown.iter().take(5).copied().collect::<Vec<_>>().join(", "));
+            let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+            if *told != what {
+                events::note(&what);
+                *told = what;
+            }
+        }
         let old = std::mem::replace(&mut self.cfg, l.cfg);
         self.apply(&old, l.style);
         // Con `[prompt] engine = "file"` lo que cambio puede ser ese archivo: si el prompt que sale
@@ -975,10 +989,7 @@ impl App {
         } else {
             None
         };
-        let pre: Option<pty::Pre> = recipe.as_ref().map(|r| {
-            let sp = r.start(self.cols as u16, self.rows as u16);
-            Box::new(move || sp.wait()) as pty::Pre
-        });
+        let pre = recipe.as_ref().map(|r| pty::Pre::new(r, r.start(self.cols as u16, self.rows as u16)));
         let pal = look.palette;
         match Session::spawn(self.next_id, shell, cwd.as_deref(), self.cols, self.rows, pal, v, Target::new(self.hwnd), WM_WAKE, WM_EXIT, pre) {
             Ok(t) => {
@@ -1521,6 +1532,11 @@ impl App {
                     self.render();
                 }
                 self.sync_overlay();
+                // Un overlay que se quedo sin su proximo cuadro (cuando tocaba armarlo la ventana no
+                // se veia: Ethereon minimizado o en la bandeja) sigue andando.
+                if !self.frame_pending {
+                    self.arm_live();
+                }
                 // etherm.toml y lo que nombra (athanor, un esquema): ~15 µs por archivo.
                 let st = self.watch.stamp();
                 if st != self.stamp {
@@ -1829,18 +1845,20 @@ impl App {
         // bloque etherm-perf del perfil); sin ese bloque la tecla no hace nada.
         t.pty.write(b"\x1b[24;8~");
         let (emu, id, shell, cwd) = (t.emu.clone(), t.id, t.shell.clone(), start_dir(&self.cfg, &t.shell, None));
-        let (cols, rows) = (self.style.cols, self.style.rows);
+        // Para la grilla como esta (la del cover que ya esta en pantalla), no la de la config.
+        let (cols, rows) = (self.cols.min(u16::MAX as usize) as u16, self.rows.min(u16::MAX as usize) as u16);
         let hwnd = self.hwnd.0 as isize;
         let cfg = self.tab_cfg(&shell.profile).into_owned();
         let look = self.style_for(&shell.profile);
         std::thread::spawn(move || {
             if let Some(bytes) = cover::start(&cfg, &look, &shell, cwd.as_deref(), cols, rows).wait() {
-                // En el mismo lugar, sin mover el cursor de la shell.
-                let mut wrapped = b"\x1b7".to_vec();
-                wrapped.extend_from_slice(&bytes);
-                wrapped.extend_from_slice(b"\x1b8");
+                // En el mismo lugar, sin mover el cursor de la shell. Las filas que vuelve a escribir
+                // pierden su numero de fila del cover (`Emu::resize`): se lo vuelve a poner.
                 let mut e = emu.lock().unwrap();
-                e.feed(&wrapped);
+                e.feed(b"\x1b7");
+                e.feed(&bytes);
+                e.mark_cover();
+                e.feed(b"\x1b8");
                 e.keep_cover(bytes, cols as usize, rows as usize);
                 drop(e);
                 unsafe {
@@ -2222,6 +2240,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_NCMOUSELEAVE | WM_MOUSELEAVE_ => with_app_for(hwnd, |a| {
             a.chrome.pressed = None;
+            if msg == WM_MOUSELEAVE_ {
+                // Para el overlay el mouse ya no esta: si no, un diseño seguia mirando el ultimo lugar.
+                a.renderer.over.mouse_left();
+            }
             a.set_hover(None);
         }),
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wp.0 as u32 == HTMAXBUTTON => with_app_for(hwnd, |a| a.chrome.pressed = Some(Hit::Max)),
@@ -2622,15 +2644,11 @@ fn run() -> Result<(), String> {
     let cover_on = loaded.cfg.startup.cover != config::sections::window::Cover::Off && !settings_only;
     // La receta queda en la pestaña: un clear vuelve a dibujar el cover (`[cover] keep_on_clear`).
     let recipe = if cover_on { cover::fetch::recipe(own.as_ref().unwrap_or(&loaded.cfg), &style, &shell, cwd.as_deref()) } else { None };
-    let cover = recipe.as_ref().map(|r| r.start(style.cols, style.rows));
+    let pre = recipe.as_ref().map(|r| pty::Pre::new(r, r.start(style.cols, style.rows)));
     // 2. La shell de la primera pestaña: avisa a la ventana cuando exista (Target).
     let target = Target::later();
     let notice = loaded.message();
     let v = ViewState { focused: true, cursor_on: true, link: None, search: None, highlighter: None, hud: None, message: None, notice: notice.clone(), hints: None };
-    let pre: Option<pty::Pre> = match cover {
-        Some(sp) => Some(Box::new(move || sp.wait())),
-        None => None,
-    };
     // Un perfil con su esquema o su fuente arranca con ellos.
     let (style, first_pal) = if let Some(c) = &own {
         let l = config::resolve_with(&config::presets::Env::from_env(), c.clone());

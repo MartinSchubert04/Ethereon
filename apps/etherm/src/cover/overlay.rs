@@ -15,6 +15,10 @@
 //! (`obtain`, `peek`). El host de embed y la ventana suelta lo empiezan a preparar al arrancar
 //! (`prewarm`), asi la pestaña lo pone antes de su primer cuadro. Si igual llega tarde (un shader
 //! nuevo que se compila), aparece de a poco en vez de saltar (`FADE`).
+//!
+//! Si no se pudo poner (la placa de video sin memoria con un juego abierto, un archivo leido a medio
+//! guardar), la pestaña lo vuelve a pedir cada vez mas espaciado mientras le falte (`Retry`), y cada
+//! falla, lo que se recupera y lo que lo apaga queda en el registro de events.rs.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -268,6 +272,23 @@ fn peek(dev: &ID3D11Device, key: &Key) -> Option<Ready> {
     c.iter().find(|e| e.dev == id && e.key == *key).and_then(|e| e.ready.clone())
 }
 
+/// Por que no se pudo poner un overlay. `gpu`: fallo la placa de video (sin memoria con un juego
+/// abierto, el dispositivo que se perdio), que puede andar de nuevo sin que cambie nada; si no, leer
+/// o compilar el diseño, que da lo mismo hasta que cambien sus archivos (otra `Key`).
+#[derive(Clone, Debug, PartialEq)]
+struct Fail {
+    msg: String,
+    gpu: bool,
+}
+
+impl Fail {
+    /// Un error de Direct3D en `dev`, con el motivo si el dispositivo se perdio.
+    fn gpu(dev: &ID3D11Device, e: Error) -> Self {
+        let removed = unsafe { dev.GetDeviceRemovedReason() }.err().map(|r| format!(" (graphics device removed: {:#010x})", r.code().0 as u32));
+        Fail { msg: format!("Overlay: {}{}", e.message().trim(), removed.unwrap_or_default()), gpu: true }
+    }
+}
+
 fn load(key: &Key) -> std::result::Result<Vec<Built>, String> {
     let (d, issues) = Design::load_mode(&key.dir, &key.pal, &key.mode).map_err(|e| e.to_string())?;
     match issues.iter().find(|i| i.error) {
@@ -279,7 +300,7 @@ fn load(key: &Key) -> std::result::Result<Vec<Built>, String> {
 /// El overlay de `key` listo en `dev`: de lo guardado, esperando al hilo que ya lo esta armando, o
 /// armandolo aca (leer, compilar o sacar de shader_cache.rs, abrir las imagenes, subir). Tarda: solo
 /// en hilos aparte. Los errores no se guardan.
-fn obtain(dev: &ID3D11Device, key: &Key) -> std::result::Result<Ready, String> {
+fn obtain(dev: &ID3D11Device, key: &Key) -> std::result::Result<Ready, Fail> {
     let id = dev_id(dev);
     let (lock, cv) = cache();
     {
@@ -297,9 +318,9 @@ fn obtain(dev: &ID3D11Device, key: &Key) -> std::result::Result<Ready, String> {
         c.push(Entry { dev: id, key: key.clone(), ready: None });
     }
     crate::trace::mark("overlay-load");
-    let r = load(key).and_then(|b| {
+    let r = load(key).map_err(|msg| Fail { msg, gpu: false }).and_then(|b| {
         crate::trace::mark("overlay-read");
-        unsafe { upload(dev, &b) }.map(Arc::new).map_err(|e| e.message())
+        unsafe { upload(dev, &b) }.map(Arc::new).map_err(|e| Fail::gpu(dev, e))
     });
     crate::trace::mark(if r.is_ok() { "overlay-uploaded" } else { "overlay-failed" });
     let mut c = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -328,16 +349,63 @@ pub fn prewarm(dev: &ID3D11Device, pick: Pick, pal: Palette) {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
         let key = Key::of(pick, &pal);
-        let _ = obtain(dev.get(), &key);
+        if let Err(f) = obtain(dev.get(), &key) {
+            crate::events::note(&format!("overlay {}: prewarm failed: {}", key.name(), f.msg));
+        }
     });
 }
 
-type Slot = Arc<Mutex<Option<std::result::Result<Ready, String>>>>;
+type Slot = Arc<Mutex<Option<std::result::Result<Ready, Fail>>>>;
+
+/// Un overlay que falto: cuantas veces se probo, cuando toca otra vez (None: no se prueba mas hasta
+/// que cambien los archivos del diseño) y el ultimo error.
+struct Retry {
+    tries: u32,
+    at: Option<f64>,
+    fail: Fail,
+}
+
+/// Cuantas veces se vuelve a leer un diseño que no se pudo leer o compilar sin que cambie nada (un
+/// archivo leido a medio guardar). Lo de la placa de video se prueba siempre, cada vez mas espaciado.
+const LOAD_TRIES: u32 = 3;
+/// Lo mas que se espera entre un intento y otro, en segundos.
+const RETRY_MAX: f64 = 60.0;
+
+/// Segundos hasta el intento `n` (1, 2, 4... hasta `RETRY_MAX`).
+fn backoff(n: u32) -> f64 {
+    ((1u64 << n.min(10)) as f64).min(RETRY_MAX)
+}
+
+impl Key {
+    /// El nombre del diseño, para el registro (events.rs).
+    fn name(&self) -> String {
+        let n = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if self.mode.is_empty() {
+            n
+        } else {
+            format!("{n} ({})", self.mode)
+        }
+    }
+}
 
 /// Una pestaña que ya se vio sin el dibujo mas de esto lo recibe de a poco (`FADE`); antes, de una.
 const LATE: f64 = 0.1;
 /// Segundos en que aparece un overlay que llego tarde.
 const FADE: f64 = 0.35;
+/// Cada cuanto vuelve `Time` a 0 (ver `shader_time`).
+const DAY: f64 = 86_400.0;
+/// Lo que todavia no paso (una tecla, el mouse): hace mucho, no recien.
+const NEVER: f64 = -DAY;
+
+/// `Time` del shader y su vuelta: segundos desde que se puso el overlay, de 0 a un dia. Un f32 no llega
+/// a los milisegundos con numeros mas grandes (a las 24 h ya salta de a 8 ms). En cada vuelta el diseño
+/// empieza de nuevo (`Frame` 0 y `State` en 0, como recien puesto): lo que guardo como "a tal segundo"
+/// (la proxima gota, cuando exploto) si no quedaria un dia entero delante de `Time`.
+fn shader_time(since: f64) -> (f32, u64) {
+    let since = since.max(0.0);
+    let lap = (since / DAY).floor();
+    ((since - lap * DAY) as f32, lap as u64)
+}
 
 struct Pass {
     ps: ID3D11PixelShader,
@@ -370,6 +438,9 @@ struct Gpu {
     /// Llego tarde: desde cuando aparece de a poco (`FADE`), y la mezcla que lo hace.
     fade: Option<f64>,
     blend: Option<ID3D11BlendState>,
+    /// Cuando se puso (el 0 de `Time`) y en que vuelta de `shader_time` va.
+    start: f64,
+    lap: u64,
 }
 
 /// Lo que pasa en la terminal, en segundos del reloj del overlay.
@@ -377,6 +448,8 @@ pub struct Overlay {
     key: Option<Key>,
     loading: Option<Slot>,
     gpu: Option<Gpu>,
+    /// El de `key` no se pudo poner: se vuelve a probar (`sync`) mientras falte.
+    retry: Option<Retry>,
     /// Desde cuando se dibuja la terminal sin el overlay que se pidio (se esta leyendo, o no anda).
     plain: Option<f64>,
     born: Instant,
@@ -411,6 +484,7 @@ impl Default for Overlay {
             key: None,
             loading: None,
             gpu: None,
+            retry: None,
             plain: None,
             born: Instant::now(),
             clock: None,
@@ -419,9 +493,9 @@ impl Default for Overlay {
             cursor: [0.0; 4],
             cursor_prev: [0.0; 4],
             cursor_at: 0.0,
-            key_at: 0.0,
+            key_at: NEVER,
             mouse: [-1.0; 2],
-            mouse_at: 0.0,
+            mouse_at: NEVER,
             mouse_down: false,
             knows: false,
             busy: false,
@@ -471,8 +545,14 @@ impl Overlay {
             self.loading = None;
             self.tap = None;
             self.plain = None;
-            let had = self.key.take().is_some();
-            return (self.gpu.take().is_some() || had).then_some(Ok(()));
+            self.retry = None;
+            let had = self.key.take();
+            let shown = self.gpu.take().is_some();
+            if let (true, Some(k)) = (shown, &had) {
+                // Lo que ya esta en la grilla (el cover) queda sin su dibujo: que se sepa por que.
+                crate::events::note(&format!("overlay {}: off, the config no longer asks for it", k.name()));
+            }
+            return (shown || had.is_some()).then_some(Ok(()));
         };
         let key = Key::of(pick, pal);
         if self.key.as_ref() != Some(&key) {
@@ -481,23 +561,73 @@ impl Overlay {
                 self.tap = None;
             }
             self.key = Some(key.clone());
+            self.retry = None;
             if let Some(r) = peek(dev, &key) {
                 self.loading = None;
-                return Some(self.install_ready(dev, &r, pal).map_err(|e| e.message()));
+                return Some(self.installed(dev, Ok(r), pal));
             }
-            let slot = Slot::default();
-            self.loading = Some(slot.clone());
-            let dev = Dev(dev.clone());
-            let _ = std::thread::Builder::new().name("overlay".into()).spawn(move || {
-                let r = obtain(dev.get(), &key);
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-                wake();
-            });
+            self.start(dev, key, wake);
             return None;
         }
-        let r = self.loading.as_ref()?.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let Some(slot) = &self.loading else {
+            // Falta porque no anduvo: otra vez cuando toque (`Retry`).
+            if self.gpu.is_none() && self.retry.as_ref().and_then(|r| r.at).is_some_and(|at| self.now() >= at) {
+                self.start(dev, key, wake);
+            }
+            return None;
+        };
+        let r = slot.lock().unwrap_or_else(|e| e.into_inner()).take()?;
         self.loading = None;
-        Some(r.and_then(|b| self.install_ready(dev, &b, pal).map_err(|e| e.message())))
+        Some(self.installed(dev, r, pal))
+    }
+
+    /// Lee y compila (o saca de lo guardado) el overlay de `key` en un hilo, que llama a `wake` al
+    /// terminar.
+    fn start(&mut self, dev: &ID3D11Device, key: Key, wake: impl Fn() + Send + 'static) {
+        let slot = Slot::default();
+        self.loading = Some(slot.clone());
+        let dev = Dev(dev.clone());
+        let spawned = std::thread::Builder::new().name("overlay".into()).spawn(move || {
+            let r = obtain(dev.get(), &key);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+            wake();
+        });
+        if let Err(e) = spawned {
+            // Sin hilo no llega nunca: se prueba de nuevo despues.
+            self.loading = None;
+            self.failed(Fail { msg: format!("Overlay: {e}"), gpu: true });
+        }
+    }
+
+    /// Pone lo que llego o anota que fallo (para volver a probar), y lo cuenta en events.rs.
+    fn installed(&mut self, dev: &ID3D11Device, r: std::result::Result<Ready, Fail>, pal: &Palette) -> std::result::Result<(), String> {
+        match r.and_then(|b| self.install_ready(dev, &b, pal).map_err(|e| Fail::gpu(dev, e))) {
+            Ok(()) => {
+                if let (Some(p), Some(k)) = (self.retry.take(), &self.key) {
+                    crate::events::note(&format!("overlay {}: on after {} failed tries", k.name(), p.tries));
+                }
+                Ok(())
+            }
+            Err(f) => Err(self.failed(f)),
+        }
+    }
+
+    /// Otro intento que fallo: cuando se prueba de nuevo. Devuelve el error, para el aviso.
+    fn failed(&mut self, fail: Fail) -> String {
+        let tries = self.retry.as_ref().map_or(0, |r| r.tries) + 1;
+        let at = (fail.gpu || tries <= LOAD_TRIES).then(|| self.now() + backoff(tries - 1));
+        // Al registro la primera vez y cuando cambia lo que dice (no cada intento).
+        if self.retry.as_ref().is_none_or(|r| r.fail != fail) || at.is_none() {
+            let name = self.key.as_ref().map(Key::name).unwrap_or_default();
+            let next = match at {
+                Some(_) => format!("tries again in {} s", backoff(tries - 1)),
+                None => "not again until its files change".into(),
+            };
+            crate::events::note(&format!("overlay {name}: failed (try {tries}, {next}): {}", fail.msg));
+        }
+        let msg = fail.msg.clone();
+        self.retry = Some(Retry { tries, at, fail });
+        msg
     }
 
     /// Pone estos shaders (ninguno: no hay overlay). `--check-design`, sin cache.
@@ -534,7 +664,7 @@ impl Overlay {
         crate::trace::mark(if fade.is_some() { "overlay-installed-late" } else { "overlay-installed" });
         let blend = if fade.is_some() { unsafe { fade_blend(dev) } } else { None };
         let sampler = unsafe { linear(dev) };
-        self.gpu = Some(Gpu { passes, consts: unsafe { fx::constants(dev)? }, sampler, globals, targets: Vec::new(), size: (0, 0), fresh: false, fade, blend });
+        self.gpu = Some(Gpu { passes, consts: unsafe { fx::constants(dev)? }, sampler, globals, targets: Vec::new(), size: (0, 0), fresh: false, fade, blend, start: now, lap: 0 });
         self.frame = 0;
         self.last = now;
         let hears = ready.iter().any(|r| r.audio);
@@ -554,6 +684,13 @@ impl Overlay {
         self.mouse = [x as f32, y as f32];
         self.mouse_at = self.now();
         self.mouse_down = down.unwrap_or(self.mouse_down);
+    }
+
+    /// El mouse se fue de la ventana: como antes de que se moviera por primera vez (ni lugar ni hace
+    /// cuanto), asi lo que lo sigue vuelve solo a su lugar.
+    pub fn mouse_left(&mut self) {
+        self.mouse = [-1.0; 2];
+        self.mouse_at = NEVER;
     }
 
     /// Si la shell esta esperando un comando.
@@ -593,7 +730,9 @@ impl Overlay {
     /// En cuanto toca el proximo cuadro. None: no hay overlay, o esta en pausa.
     pub fn due(&self) -> Option<Duration> {
         let g = self.gpu.as_ref()?;
-        let fps = g.passes.iter().filter(|p| self.focused || !p.pause).map(|p| p.fps).max()?;
+        // Mientras aparece (`FADE`) sigue aunque pida pausa sin el foco: si no, quedaba quieto en el
+        // primer cuadro de la mezcla, la terminal sola sin el dibujo.
+        let fps = g.passes.iter().filter(|p| self.focused || !p.pause || g.fade.is_some()).map(|p| p.fps).max()?;
         if self.hidden {
             return Some(Duration::from_millis(500));
         }
@@ -622,9 +761,12 @@ impl Overlay {
             for _ in 0..want {
                 match target(dev, w.max(1), h.max(1)) {
                     Ok(t) => g.targets.push(t),
-                    Err(_) => {
-                        // Sin memoria de video: la terminal sola.
+                    Err(e) => {
+                        // Sin memoria de video (un juego abierto): la terminal sola, y se vuelve a
+                        // probar en un rato (`sync`).
                         self.gpu = None;
+                        self.tap = None;
+                        self.failed(Fail::gpu(dev, e));
                         return None;
                     }
                 }
@@ -645,8 +787,16 @@ impl Overlay {
         let Some(g) = &mut self.gpu else { return };
         let u = &mut g.globals;
         u.size = [g.size.0 as f32, g.size.1 as f32];
-        // Por dia: un f32 no llega a los milisegundos con numeros mas grandes.
-        u.time = (now % 86_400.0) as f32;
+        let (time, lap) = shader_time(now - g.start);
+        if lap != g.lap {
+            // Otra vuelta: el diseño empieza de nuevo (ver `shader_time`).
+            g.lap = lap;
+            self.frame = 0;
+            for p in &g.passes {
+                ctx.ClearUnorderedAccessViewUint(&p.state.0, &[0; 4]);
+            }
+        }
+        u.time = time;
         u.delta = (now - self.last).clamp(0.0, 0.1) as f32;
         u.frame = self.frame;
         u.cursor = self.cursor;
@@ -800,6 +950,26 @@ mod tests {
         assert!(chosen(&cfg(cs::Preset::Fetch, "", Auto::Set("no-such-design".into()))).is_err());
     }
 
+    /// `Time` va de 0 a un dia y vuelve; lo que no paso nunca es de hace mucho.
+    #[test]
+    fn time_laps_and_what_never_happened() {
+        assert_eq!(shader_time(0.0), (0.0, 0));
+        assert_eq!(shader_time(-3.0), (0.0, 0));
+        assert_eq!(shader_time(30.5), (30.5, 0));
+        let (t, lap) = shader_time(DAY + 12.25);
+        assert_eq!((t, lap), (12.25, 1));
+        let (t, lap) = shader_time(3.0 * DAY - 0.5);
+        assert_eq!(lap, 2);
+        assert!((t - (DAY as f32 - 0.5)).abs() < 0.01);
+        let mut o = Overlay { clock: Some(2.0), ..Default::default() };
+        assert!(o.now() - o.key_at > 3600.0 && o.now() - o.mouse_at > 3600.0);
+        // El mouse que se va de la ventana queda como si nunca hubiera venido.
+        o.mouse(40, 30, Some(true));
+        assert_eq!((o.mouse, o.mouse_at), ([40.0, 30.0], 2.0));
+        o.mouse_left();
+        assert!(o.mouse == [-1.0; 2] && o.now() - o.mouse_at > 3600.0);
+    }
+
     #[test]
     fn remembers_where_the_cursor_came_from() {
         let mut o = Overlay { clock: Some(1.0), ..Default::default() };
@@ -810,5 +980,97 @@ mod tests {
         assert_eq!((o.cursor_prev[0], o.cursor[0], o.cursor_at), (8.0, 80.0, 2.0));
         o.place([0.0; 4], [8.0, 16.0], 1.0, None);
         assert_eq!(o.cursor, [80.0, 16.0, 0.0, 0.0]);
+    }
+
+    fn pal() -> Palette {
+        crate::config::resolve_with(&Default::default(), Config::default()).style.palette
+    }
+
+    /// WARP: anda en cualquier PC y no le toca la placa de video al usuario.
+    fn warp() -> ID3D11Device {
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::*;
+        let mut d = None;
+        unsafe { D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut d), None, None) }.unwrap();
+        d.unwrap()
+    }
+
+    /// Un diseño que es solo un overlay, en una carpeta propia.
+    fn folder(tag: &str, overlay: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("etherm-overlay-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(design::FILE), format!(r#"{{"name": "x", "overlay": {overlay}}}"#)).unwrap();
+        std::fs::write(d.join("a.hlsl"), "float4 overlay(float2 px) { return term(px) * 0.5; }").unwrap();
+        d
+    }
+
+    /// Lo de leer o compilar el diseño se prueba unas pocas veces; lo de la placa de video, siempre,
+    /// cada vez mas espaciado.
+    #[test]
+    fn how_often_it_tries_again() {
+        let mut o = Overlay { clock: Some(0.0), ..Default::default() };
+        let bad = Fail { msg: "a.hlsl: error".into(), gpu: false };
+        for n in 1..=LOAD_TRIES {
+            o.failed(bad.clone());
+            assert_eq!(o.retry.as_ref().map(|r| (r.tries, r.at)), Some((n, Some(backoff(n - 1)))));
+        }
+        o.failed(bad);
+        assert_eq!(o.retry.as_ref().unwrap().at, None);
+        o.retry = None;
+        for _ in 0..20 {
+            o.failed(Fail { msg: "Overlay: out of memory".into(), gpu: true });
+        }
+        assert_eq!(o.retry.as_ref().unwrap().at, Some(RETRY_MAX));
+    }
+
+    /// Una pestaña a la que le falto el overlay (la placa sin memoria con un juego abierto) lo vuelve
+    /// a pedir cuando toca, sin que cambie nada del diseño, y al llegar se pone.
+    #[test]
+    fn a_missing_overlay_comes_back() {
+        let dir = folder("retry", r#"{"shader": "a.hlsl"}"#);
+        let (dev, pal) = (warp(), pal());
+        let pick = Pick { dir: dir.clone(), mode: String::new() };
+        let mut o = Overlay { clock: Some(10.0), ..Default::default() };
+        o.key = Some(Key::of(pick.clone(), &pal));
+        o.retry = Some(Retry { tries: 1, at: Some(11.0), fail: Fail { msg: "Overlay: out of memory".into(), gpu: true } });
+        // Todavia no toca.
+        assert_eq!(o.sync(&dev, Some(pick.clone()), &pal, || {}), None);
+        assert!(!o.loading() && !o.active());
+        o.clock = Some(11.0);
+        assert_eq!(o.sync(&dev, Some(pick.clone()), &pal, || {}), None);
+        assert!(o.loading());
+        let t0 = Instant::now();
+        let r = loop {
+            if let Some(r) = o.sync(&dev, Some(pick.clone()), &pal, || {}) {
+                break r;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(60), "the overlay never arrived");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(r, Ok(()));
+        assert!(o.active() && o.retry.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Uno que pide pausa sin el foco y llego tarde sigue hasta aparecer entero: antes quedaba quieto en
+    /// el primer cuadro de la mezcla (la terminal sola, sin el dibujo) hasta que algo dibujara.
+    #[test]
+    fn fades_in_even_when_paused() {
+        let dir = folder("pause", r#"{"shader": "a.hlsl", "unfocused": "pause"}"#);
+        let (dev, pal) = (warp(), pal());
+        let (d, _) = Design::load_mode(&dir, &pal, "").unwrap();
+        let built = build(&d).unwrap();
+        let mut o = Overlay { clock: Some(0.0), focused: false, ..Default::default() };
+        // Se vio sin el dibujo (`target` sin overlay) y llega un segundo despues.
+        o.key = Some(Key::of(Pick { dir: dir.clone(), mode: String::new() }, &pal));
+        assert!(unsafe { o.target(&dev, 8, 8) }.is_none());
+        o.clock = Some(1.0);
+        o.install(&dev, &built, &pal).unwrap();
+        assert!(o.gpu.as_ref().unwrap().fade.is_some());
+        assert!(o.due().is_some());
+        // Ya aparecido, la pausa vale.
+        o.gpu.as_mut().unwrap().fade = None;
+        assert!(o.due().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

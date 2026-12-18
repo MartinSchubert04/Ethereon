@@ -485,6 +485,8 @@ fn adopted() {
         })
         .collect();
     panes.sort_by_key(|p| p.id);
+    // Sus paneles siguen con el codigo de esta version aunque se haya instalado otra (events.rs).
+    crate::events::note(&format!("embed host adopted by a new Ethereon, {} pane(s)", panes.len()));
     emit(Ev::Hello { version: env!("CARGO_PKG_VERSION").to_string() });
     emit(Ev::Panes { panes });
 }
@@ -688,10 +690,7 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
     let cover_on = tab_cfg.startup.cover != config::sections::window::Cover::Off && !settings;
     // La receta queda en el panel: un clear vuelve a dibujar el cover (`[cover] keep_on_clear`).
     let recipe = if cover_on { crate::cover::fetch::recipe(&tab_cfg, &style, &shell, dir.as_deref()) } else { None };
-    let pre: Option<crate::pty::Pre> = recipe.as_ref().map(|r| {
-        let sp = r.start(cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16);
-        Box::new(move || sp.wait()) as crate::pty::Pre
-    });
+    let pre = recipe.as_ref().map(|r| crate::pty::Pre::new(r, r.start(cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16)));
     // La sesion avisa al host (por id), no a la ventana del panel: ver el comentario de arriba.
     let session = Session::spawn(id as usize, shell.clone(), dir.as_deref(), cols, rows, style.palette.clone(), v, Target::new(host), crate::WM_WAKE, crate::WM_EXIT, pre);
     let session = match session {
@@ -1244,6 +1243,7 @@ pub fn run(parent: u64, loading: Option<std::thread::JoinHandle<config::Loaded>>
         HOST.with(|h| *h.borrow_mut() = Some(Host { hwnd: host, parent, base: None, prep: Some(prep), panes: HashMap::new() }));
     }
     start_io();
+    crate::events::note("embed host started");
     emit(Ev::Hello { version: env!("CARGO_PKG_VERSION").to_string() });
     if !unsafe { IsWindow(Some(parent)) }.as_bool() {
         error(None, "The parent window does not exist.");

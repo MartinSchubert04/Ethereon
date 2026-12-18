@@ -20,7 +20,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor}
 
 use crate::config::sections::appearance::{self, Unfocused};
 use crate::config::{resolve_color, Config, Palette};
-use crate::emu::{cell_mark, image_cell, is_mark_char, xterm256, Emu, Mark, IMAGE_CELL};
+use crate::emu::{cell_mark, image_cell, is_mark_char, is_mark_color, xterm256, Emu, Mark, IMAGE_CELL};
 use crate::highlight::Highlighter;
 use crate::links::Link;
 use crate::overlay;
@@ -278,6 +278,9 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
     emu.set_cursor_default(cursor_style(look.cursor.shape));
     let cursor_color = resolve_color(&look.cursor.color, pal);
     r.fx = crate::render::Fx { cursor: Some(cursor_color), opacity: look.opacity(), dim: if v.focused { 0.0 } else { look.window.unfocused_dim as f32 } };
+    // Celdas marca que ya no son del cover (algo escribio encima, un ancho menor partio sus filas):
+    // van sin su color, asi el overlay del diseño no dibuja sobre lo que haya ahi.
+    let stale_marks = (!emu.cover_marks_ok()).then_some(emu.cover_shift as usize);
     let term = &emu.term;
     let cols = term.columns();
     let rows = term.screen_lines();
@@ -405,6 +408,16 @@ pub fn build(emu: &mut Emu, r: &mut Renderer, v: &mut ViewState, pal: &Palette, 
         if let Some(sel) = &selection {
             if sel.contains(item.point) {
                 g.bg = mix(g.bg, pal.selection, 0.55);
+            }
+        }
+        // Sin el overlay que la tapaba, la marca tampoco se ve: fondo del esquema y la letra del color
+        // del fondo.
+        if stale_marks == Some(item.point.column.0) {
+            if is_mark_color(g.bg & 0xFF_FFFF) {
+                g.bg = pal.bg;
+            }
+            if is_mark_color(g.fg & 0xFF_FFFF) {
+                g.fg = g.bg;
             }
         }
         plain[i] = default_colors && g.flags & flag::IMAGE == 0;

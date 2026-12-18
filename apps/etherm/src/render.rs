@@ -1017,7 +1017,10 @@ impl Renderer {
             // esperando el refresco, cada panel que se dibuja en la misma vuelta esperaria al
             // anterior. Sin esperar, DWM igual compone una vez por refresco (sin cortes).
             let r = swap.Present(if self.share { 0 } else { 1 }, DXGI_PRESENT(0));
-            r.ok()?;
+            if let Err(e) = r.ok() {
+                lost(&self.device, &e);
+                return Err(e);
+            }
             self.over.hidden = r == windows::Win32::Foundation::DXGI_STATUS_OCCLUDED;
         }
         Ok(())
@@ -1382,6 +1385,18 @@ pub(crate) unsafe fn bytecode(pre: &[u8], src: &str, entry: &str, target: &str) 
 #[allow(dead_code)]
 unsafe fn compile(entry: &str, target: &str) -> Result<Vec<u8>> {
     compile_src(SHADER, entry, target)
+}
+
+/// Un `Present` que fallo porque se perdio la placa de video (un TDR, un driver nuevo, a veces al
+/// volver de suspender): no se recupera (docs/etherm-embed.md), pero queda en events.rs con el
+/// motivo, una vez por proceso.
+fn lost(device: &ID3D11Device, e: &windows::core::Error) {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if ![DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DEVICE_HUNG].contains(&e.code()) || TOLD.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let why = unsafe { device.GetDeviceRemovedReason() }.err().map(|r| r.code().0 as u32).unwrap_or(0);
+    crate::events::note(&format!("graphics device lost: Present {:#010x}, reason {why:#010x} (not recovered: reopen the tab or the window)", e.code().0 as u32));
 }
 
 pub(crate) unsafe fn compile_src(src: &str, entry: &str, target: &str) -> Result<Vec<u8>> {

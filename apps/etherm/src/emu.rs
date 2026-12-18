@@ -22,6 +22,11 @@
 //!   pantalla principal (`clear`, `cls`, Ctrl+L) vuelve a dibujar el cover arriba y la shell sigue
 //!   debajo. ConPTY no se entera: cree que su fila 1 es la primera de la pantalla, asi que hasta que
 //!   la salida empuja el cover al historial las secuencias que ubican el cursor se corren abajo.
+//! - **Las celdas marca del cover** (`{##1a17NN}` en la columna 1, con las que el overlay de un diseño
+//!   ubica su dibujo): valen solo mientras las filas del cover siguen como se dibujaron. Un programa
+//!   que escribe o borra encima (sube el cursor hasta ahi) o un ancho menor que parte sus filas deja
+//!   marcas sueltas, y el overlay dibujaria sobre lo que haya; entonces view.rs no las pinta
+//!   (`cover_marks_ok`).
 //!
 //! Lo que dice la config (`Options`: historial, separadores de palabras, OSC 52, disparadores)
 //! esta en una copia global que lee cada `Emu` nueva; `App::output_apply` la cambia y se la pasa a
@@ -294,6 +299,15 @@ const STAMPS: u32 = 4096;
 /// En la primera celda de la ultima fila del cover que volvio despues de un clear (`Lift`): la fila 1
 /// de ConPTY es la de abajo. Se mueve con la grilla (salida, cambio de tamaño) sin seguimiento aparte.
 const LIFT_MARK: char = '\u{10FFF8}';
+/// En la primera celda de cada fila del cover (ver `Emu::resize`), con su numero: `COVER_ROW_BASE`
+/// + n, n < `COVER_ROWS`. Se mueve con la fila (salida, historial) sin seguimiento aparte.
+const COVER_ROW_BASE: u32 = 0x10F000;
+const COVER_ROWS: u32 = 0x800;
+
+/// El numero de fila del cover de la celda (la primera de la fila), si tiene.
+fn cover_row(cell: &Cell) -> Option<u32> {
+    cell.zerowidth()?.iter().find_map(|&c| (c as u32).checked_sub(COVER_ROW_BASE).filter(|n| *n < COVER_ROWS))
+}
 
 /// El cover de la pestaña para volver a dibujarlo despues de un clear: los bytes que entraron antes
 /// que la shell y el tamaño para el que se armaron.
@@ -378,7 +392,7 @@ impl Mark {
 /// dibuja).
 pub fn is_mark_char(c: char) -> bool {
     let c = c as u32;
-    (MARK_BASE..=MARK_FRESH as u32).contains(&c) || (STAMP_BASE..STAMP_BASE + STAMPS).contains(&c) || c == LIFT_MARK as u32
+    (MARK_BASE..=MARK_FRESH as u32).contains(&c) || (STAMP_BASE..STAMP_BASE + STAMPS).contains(&c) || c == LIFT_MARK as u32 || (COVER_ROW_BASE..COVER_ROW_BASE + COVER_ROWS).contains(&c)
 }
 
 /// El numero de duracion de la celda (si su comando termino con `C` y `D`).
@@ -477,7 +491,25 @@ pub struct Emu {
     pub cover_shift: u16,
     /// `[cover] keep_on_clear` (ver `Lift`).
     lift: Lift,
+    /// Las filas del cover con celda marca, como quedaron al dibujarlo (`note_cover`): fila desde la
+    /// primera marca y huella de la fila. None: no se sabe (las vistas previas, que no son pestañas).
+    cover_prints: Option<Vec<(usize, u64)>>,
+    /// Sube con cada `note_cover` (para `cover_check`).
+    cover_gen: u64,
+    /// La ultima respuesta de `cover_marks_ok` y para que estado de la grilla vale.
+    cover_check: (CoverKey, bool),
+    /// Lo que no entra de cada fila del cover en una grilla mas angosta, por su numero
+    /// (`COVER_ROW_BASE`): la columna donde empieza y sus celdas. Ver `resize`.
+    cover_tails: HashMap<u32, (usize, Vec<Cell>)>,
+    /// El numero de la proxima fila del cover (vuelve a 0 despues de `COVER_ROWS`).
+    next_cover_row: u32,
+    /// Hay (o hubo hasta el ultimo cambio de tamaño) filas del cover: sin ellas, `resize` no
+    /// recorre el historial.
+    any_cover: bool,
 }
+
+/// `Emu::cover_check`: (`feeds`, desplazamiento, columnas, filas, `cover_shift`, `cover_gen`).
+type CoverKey = (u64, usize, usize, usize, u16, u64);
 
 /// Tamano de la grilla para `Term::new` y `resize`.
 pub struct Size {
@@ -529,14 +561,168 @@ impl Emu {
             at_prompt: false,
             cover_shift: 0,
             lift: Lift { keep, kept: None, recipe: None, on: false, busy: false, pending: None, reply },
+            cover_prints: None,
+            cover_gen: 0,
+            cover_check: ((u64::MAX, 0, 0, 0, 0, 0), true),
+            cover_tails: HashMap::new(),
+            next_cover_row: 0,
+            any_cover: false,
+        }
+    }
+
+    /// Las filas de arriba hasta el cursor son las del cover que se acaba de dibujar (pty.rs,
+    /// `recover`, el repuesto que lo pone al dia): ConPTY las ve vacias. Cada una lleva un numero
+    /// nuevo en la primera celda (`resize`); lo guardado con el de antes era de otro dibujo.
+    pub fn mark_cover(&mut self) {
+        let g = self.term.grid_mut();
+        let end = g.cursor.point.line.0.max(0);
+        for l in 0..end {
+            let cell = &mut g[Line(l)][Column(0)];
+            if let Some(old) = cover_row(cell) {
+                self.cover_tails.remove(&old);
+                let zw: Vec<char> = cell.zerowidth().unwrap_or(&[]).iter().copied().filter(|&z| z as u32 != COVER_ROW_BASE + old).collect();
+                let (ul, link) = (cell.underline_color(), cell.hyperlink());
+                cell.extra = None;
+                cell.set_underline_color(ul);
+                cell.set_hyperlink(link);
+                for z in zw {
+                    cell.push_zerowidth(z);
+                }
+            }
+            let n = self.next_cover_row;
+            self.next_cover_row = (n + 1) % COVER_ROWS;
+            // Un numero que vuelve a usarse: lo que guardaba era de una fila que ya no esta.
+            self.cover_tails.remove(&n);
+            cell.push_zerowidth(char::from_u32(COVER_ROW_BASE + n).unwrap_or(LIFT_MARK));
+            self.any_cover = true;
+        }
+    }
+
+    /// Cambia el tamaño de la grilla. Las filas del cover no se reacomodan como el texto: ConPTY
+    /// las ve vacias, asi que partirlas en dos agregaria filas que ConPTY no tiene (lo de la shell
+    /// quedaria corrido) y desarmaria el dibujo (las celdas marca que busca el overlay del diseño
+    /// dejarian de estar una por fila, el panel caeria entre ellas). En una grilla mas angosta lo
+    /// que no entra de cada una se guarda aparte (`cover_tails`) y vuelve al ensancharla.
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let old = self.term.columns();
+        // En la pantalla alternativa `Term` no deja tocar la principal: se reacomoda como siempre.
+        let alt = self.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
+        if self.any_cover && !alt && cols < old {
+            self.cover_cut(cols);
+        }
+        self.term.resize(Size { cols, rows });
+        if self.any_cover && !alt && cols > old {
+            self.cover_back(cols);
+        }
+    }
+
+    /// Antes de angostar a `cols`: lo de cada fila del cover desde `cols` va a su cola (una letra
+    /// ancha que quedaria partida, entera).
+    fn cover_cut(&mut self, cols: usize) {
+        let mut seen = Vec::new();
+        let g = self.term.grid_mut();
+        for l in g.topmost_line().0..=g.bottommost_line().0 {
+            let row = &mut g[Line(l)];
+            let Some(n) = cover_row(&row[Column(0)]) else { continue };
+            seen.push(n);
+            let len = row.len();
+            let mut cut = cols.max(1);
+            if cut > 1 && row[Column(cut - 1)].flags.contains(Flags::WIDE_CHAR) {
+                cut -= 1;
+            }
+            let (start, tail) = self.cover_tails.entry(n).or_insert((len, Vec::new()));
+            // Lo que ya estaba guardado empieza en `start`; lo de la fila entre `cut` y ahi va antes.
+            if cut < *start {
+                let mut moved: Vec<Cell> = (cut..(*start).min(len)).map(|c| std::mem::take(&mut row[Column(c)])).collect();
+                moved.append(tail);
+                *tail = moved;
+                *start = cut;
+            }
+            // Lo que pudiera quedar mas alla (la fila mas larga que la cola): vacio, que no se parta.
+            for c in cut.max(*start)..len {
+                row[Column(c)] = Cell::default();
+            }
+            row[Column(cols.min(len) - 1)].flags.remove(Flags::WRAPLINE);
+        }
+        self.cover_forget(&seen);
+    }
+
+    /// Despues de ensanchar a `cols`: lo guardado de cada fila del cover que ahora entra, vuelve.
+    fn cover_back(&mut self, cols: usize) {
+        let mut seen = Vec::new();
+        let g = self.term.grid_mut();
+        for l in g.topmost_line().0..=g.bottommost_line().0 {
+            let row = &mut g[Line(l)];
+            let Some(n) = cover_row(&row[Column(0)]) else { continue };
+            seen.push(n);
+            let Some((start, tail)) = self.cover_tails.get_mut(&n) else { continue };
+            let mut put = 0;
+            while put < tail.len() && *start + put < cols {
+                // Una letra ancha necesita la celda de al lado.
+                if tail[put].flags.contains(Flags::WIDE_CHAR) && *start + put + 1 >= cols {
+                    break;
+                }
+                put += 1;
+            }
+            for (i, cell) in tail.drain(..put).enumerate() {
+                row[Column(*start + i)] = cell;
+            }
+            *start += put;
+            if tail.is_empty() {
+                self.cover_tails.remove(&n);
+            }
+        }
+        self.cover_forget(&seen);
+    }
+
+    /// Las colas de filas que ya no estan (salieron del historial, se borraron) se tiran.
+    fn cover_forget(&mut self, seen: &[u32]) {
+        self.cover_tails.retain(|n, _| seen.contains(n));
+        if seen.is_empty() {
+            self.any_cover = false;
         }
     }
 
     /// El cover que entro antes que la shell (pty.rs) o lo puso al dia (el repuesto), armado para
-    /// `cols` x `rows`: lo que vuelve a dibujar un clear.
+    /// `cols` x `rows`: lo que vuelve a dibujar un clear. Recien dibujado: sus filas con marca quedan
+    /// anotadas (`note_cover`).
     pub fn keep_cover(&mut self, bytes: Vec<u8>, cols: usize, rows: usize) {
         let gen = self.lift.kept.as_ref().map_or(0, |k| k.gen);
         self.lift.kept = Some(Kept { bytes, cols, rows, gen });
+        self.note_cover();
+    }
+
+    /// Anota las filas del cover que llevan celda marca tal como estan en pantalla (recien dibujado).
+    fn note_cover(&mut self) {
+        let g = self.term.grid();
+        let (col, cols) = (self.cover_shift as usize, g.columns());
+        let mut prints = Vec::new();
+        if col < cols {
+            let mut first = None;
+            for l in 0..g.screen_lines() {
+                let row = &g[Line(l as i32)];
+                if is_cover_mark(&row[Column(col)]) {
+                    let top = *first.get_or_insert(l);
+                    prints.push((l - top, row_print(row, cols, tail_of(&self.cover_tails, row))));
+                }
+            }
+        }
+        self.cover_prints = Some(prints);
+        self.cover_gen += 1;
+    }
+
+    /// Si el overlay del diseño puede usar las celdas marca que se ven: son las del cover de la
+    /// pestaña, cada una en su fila y con la fila como se dibujo (nada escribio encima ni la partio
+    /// un ancho menor), y no hay otras. Las que se fueron por arriba o por abajo no cuentan. Sin
+    /// marcas en pantalla, o sin saber del cover (`note_cover`), si.
+    pub fn cover_marks_ok(&mut self) -> bool {
+        let Some(prints) = self.cover_prints.as_ref() else { return true };
+        let g = self.term.grid();
+        let key = (self.feeds, g.display_offset(), g.columns(), g.screen_lines(), self.cover_shift, self.cover_gen);
+        if self.cover_check.0 != key {
+            self.cover_check = (key, marks_intact(g, self.cover_shift as usize, prints, &self.cover_tails));
+        }
+        self.cover_check.1
     }
 
     /// Como rehacer el cover de esta pestaña con otro tamaño (`refit_cover`).
@@ -994,6 +1180,7 @@ impl Emu {
         self.feed_inner(&bytes, cmd);
         self.lift.busy = false;
         flush(&mut self.parser, &mut self.term);
+        self.mark_cover();
         let g = self.term.grid_mut();
         g.cursor.template = tpl;
         g.saved_cursor = saved;
@@ -1015,6 +1202,7 @@ impl Emu {
             g[Line(end as i32 - 1)][Column(0)].push_zerowidth(LIFT_MARK);
         }
         self.lift.on = end > 0;
+        self.note_cover();
         let to = format!("\x1b[{};{c}H", (r + end).min(rows));
         self.parser.advance(&mut self.term, to.as_bytes());
     }
@@ -1151,6 +1339,77 @@ pub fn refit_cover(emu: &Arc<Mutex<Emu>>, cols: usize, rows: usize) {
             k.rows = rows;
         }
     });
+}
+
+/// Si el color es el de una celda marca del cover (`{##1a17NN}` o `{##1b17NN}`, NN de 1 a 40): lo que
+/// buscan los shaders de los diseños en la columna 1 (`locate()`, shaders/design/render.hlsl).
+pub fn is_mark_color(rgb: u32) -> bool {
+    matches!(rgb >> 8, 0x1a17 | 0x1b17) && (1..=40).contains(&(rgb & 0xFF))
+}
+
+/// Si la celda lleva el color de una marca del cover donde el shader lo lee: el fondo, o la letra de
+/// una celda escrita (el cover usa `█`).
+fn is_cover_mark(cell: &Cell) -> bool {
+    let mark = |c: Color| matches!(c, Color::Spec(Rgb { r, g, b }) if is_mark_color(((r as u32) << 16) | ((g as u32) << 8) | b as u32));
+    mark(cell.bg) || (cell.c != ' ' && cell.c != '\0' && mark(cell.fg))
+}
+
+/// La huella de una fila: lo que tiene cada celda escrita, con su columna (las vacias no cuentan, asi
+/// no cambia con el ancho mientras nada se parta). Sin los caracteres de ancho cero (marcas de prompt,
+/// `LIFT_MARK`) ni `WRAPLINE`. Con lo que se guardo aparte de la fila en una grilla mas angosta
+/// (`cover_tails`) en su columna de antes: cortarla para que entre no la cambia.
+fn row_print(row: &alacritty_terminal::grid::Row<Cell>, cols: usize, tail: Option<&(usize, Vec<Cell>)>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let color = |c: Color| match c {
+        Color::Named(n) => (1u64 << 32) | n as u64,
+        Color::Spec(Rgb { r, g, b }) => (2u64 << 32) | ((r as u64) << 16) | ((g as u64) << 8) | b as u64,
+        Color::Indexed(i) => (3u64 << 32) | i as u64,
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut put = |c: usize, cell: &Cell| {
+        let flags = cell.flags - Flags::WRAPLINE;
+        if (cell.c == ' ' || cell.c == '\0') && cell.bg == Color::Named(NamedColor::Background) && flags.is_empty() {
+            return;
+        }
+        (c, cell.c, color(cell.fg), color(cell.bg), flags.bits()).hash(&mut h);
+    };
+    for c in 0..cols {
+        put(c, &row[Column(c)]);
+    }
+    if let Some((start, cells)) = tail {
+        for (i, cell) in cells.iter().enumerate() {
+            put(start + i, cell);
+        }
+    }
+    h.finish()
+}
+
+/// Lo que se guardo aparte de una fila del cover al angostar la grilla (`Emu::resize`).
+fn tail_of<'a>(tails: &'a HashMap<u32, (usize, Vec<Cell>)>, row: &alacritty_terminal::grid::Row<Cell>) -> Option<&'a (usize, Vec<Cell>)> {
+    cover_row(&row[Column(0)]).and_then(|n| tails.get(&n))
+}
+
+/// `Emu::cover_marks_ok`: las celdas marca que se ven en la columna `col` son exactamente las filas
+/// anotadas del cover (`prints`) que caen en pantalla, en su lugar y sin cambios.
+fn marks_intact(g: &alacritty_terminal::grid::Grid<Cell>, col: usize, prints: &[(usize, u64)], tails: &HashMap<u32, (usize, Vec<Cell>)>) -> bool {
+    let cols = g.columns();
+    if col >= cols {
+        return true;
+    }
+    let (rows, off) = (g.screen_lines() as i32, g.display_offset() as i32);
+    // Fila de la pantalla (0 arriba) y huella de cada fila con marca que se ve.
+    let seen: Vec<(i32, u64)> = (0..rows)
+        .filter_map(|s| {
+            let row = &g[Line(s - off)];
+            is_cover_mark(&row[Column(col)]).then(|| (s, row_print(row, cols, tail_of(tails, row))))
+        })
+        .collect();
+    let Some(&(s0, h0)) = seen.first() else { return true };
+    // La primera que se ve dice donde quedo el cover; las huellas son distintas (cada marca tiene su NN).
+    let Some(&(at0, _)) = prints.iter().find(|p| p.1 == h0) else { return false };
+    let top = s0 - at0 as i32;
+    let want = prints.iter().map(|&(at, h)| (top + at as i32, h)).filter(|(s, _)| (0..rows).contains(s));
+    want.eq(seen.iter().copied())
 }
 
 /// `Emu::marks`: (`feeds`, columnas, filas, historial, pantalla alternativa).
@@ -1728,6 +1987,219 @@ mod tests {
         e.term.resize(Size { cols: 40, rows: 10 });
         e.feed(b"\x1b[1;4Hz");
         assert_eq!((text(&e, 0), text(&e, 3)), ("COVER-A".into(), "$ yz".into()));
+    }
+
+    /// Un cover de diseño en una pestaña de 40x14: la celda marca NN (`{##1a17NN}█`) al principio de
+    /// las filas 1..8, texto al costado (como el panel del arbol) y la shell en la fila 10.
+    fn with_marked_cover() -> (Emu, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let (mut e, rx) = emu();
+        e.term.resize(Size { cols: 40, rows: 14 });
+        let mut cover = String::from("\x1b]9271;shift;0\x07");
+        for r in 1..=8 {
+            cover += &format!("\x1b[{r};1H\x1b[38;2;26;23;{r}m\u{2588}\x1b[0m\x1b[{r};20Hpanel row {r}");
+        }
+        cover += "\x1b[10;1H";
+        e.feed(cover.as_bytes());
+        e.keep_cover(cover.into_bytes(), 40, 14);
+        (e, rx)
+    }
+
+    /// Lo que deja dibujar al overlay: el cover entero, o lo que queda de el arriba mientras la salida
+    /// lo empuja al historial. Un programa que sube el cursor hasta el cover (Claude Code borrando una
+    /// zona que cree mas alta, una pestaña nueva donde ConPTY ve esas filas vacias) y escribe o borra
+    /// ahi deja marcas sueltas en la columna 1: ya no valen, aunque se vean.
+    #[test]
+    fn cover_marks_stop_when_written_over() {
+        let (mut e, _rx) = with_marked_cover();
+        assert!(e.cover_marks_ok());
+        e.feed(b"$ claude\r\n");
+        assert!(e.cover_marks_ok());
+        // La salida sube la grilla: las filas 1 y 2 del cover pasan al historial, el resto sigue.
+        e.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");
+        assert_eq!(e.term.grid().history_size(), 2);
+        assert!(e.cover_marks_ok());
+        // Escribe en una fila del cover sin tocar la columna 1: la marca sigue, el cover no.
+        e.feed(b"\x1b[4;5Hxyz\x1b[12;1H");
+        assert!(!e.cover_marks_ok());
+        // Otra pestaña: borra filas del medio del cover (ESC[2K ESC[1A) y escribe lineas que empiezan
+        // con espacios y vacias, como Ink: quedan marcas arriba y abajo de lo nuevo.
+        let (mut e, _rx) = with_marked_cover();
+        e.feed(b"$ claude\r\n\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[G  \xe2\x8e\xbf Read 102 lines\r\n\r\n");
+        assert!(!e.cover_marks_ok());
+        // Ya en el historial no se ve: nada que dibujar, y nada que esconder.
+        e.feed("x\r\n".repeat(20).as_bytes());
+        assert!(e.cover_marks_ok());
+        // Y si se mira el historial, el cover partido sigue sin valer.
+        e.term.scroll_display(alacritty_terminal::grid::Scroll::Top);
+        assert!(!e.cover_marks_ok());
+    }
+
+    /// Un ancho menor que el cover parte sus filas (el panel pasa a la fila de abajo): las marcas
+    /// quedan separadas y el overlay agrandaria el dibujo. Al volver al ancho de antes, vuelve a valer.
+    #[test]
+    fn cover_marks_stop_when_rows_wrap() {
+        let (mut e, _rx) = with_marked_cover();
+        e.term.resize(Size { cols: 30, rows: 14 });
+        assert!(e.cover_marks_ok(), "mas angosto, pero sin partir nada");
+        e.term.resize(Size { cols: 24, rows: 14 });
+        assert!(!e.cover_marks_ok());
+        e.term.resize(Size { cols: 40, rows: 14 });
+        assert!(e.cover_marks_ok());
+        // Mas bajo: el cover sube, entero.
+        e.term.resize(Size { cols: 40, rows: 6 });
+        assert!(e.cover_marks_ok());
+    }
+
+    /// Con `keep_on_clear` el cover vuelve despues del clear y vale el de ahora; lo que escriba un
+    /// programa encima (aca, volviendo con ESC 8 a una fila guardada antes del clear) lo invalida.
+    #[test]
+    fn cover_marks_after_a_clear() {
+        let (mut e, _rx) = with_marked_cover();
+        e.feed(b"$ claude\r\nhello\r\n\x1b[2;1H\x1b7\x1b[12;1H");
+        e.feed(b"\x1b[2J\x1b[3J\x1b[H$ ");
+        assert_eq!(text(&e, 0).trim_start_matches('\u{2588}').trim(), "panel row 1");
+        assert!(e.cover_marks_ok());
+        // Lo de ConPTY va debajo del cover y lo empuja: sigue valiendo hasta que se va.
+        e.feed("out\r\n".repeat(8).as_bytes());
+        assert!(e.cover_marks_ok());
+        e.feed(b"\x1b8xyz");
+        assert!(!e.cover_marks_ok());
+    }
+
+    /// Una celda con el color de una marca que no es del cover (un programa, o una pestaña con un cover
+    /// sin marcas) no vale; sin saber del cover (las vistas previas de settings) no se toca nada.
+    #[test]
+    fn stray_mark_colors() {
+        let (mut e, _rx) = with_cover();
+        e.feed(b"\x1b[3;1H\x1b[38;2;26;23;5m\xe2\x96\x88\x1b[0m");
+        assert!(!e.cover_marks_ok());
+        let (mut e, _rx) = with_marked_cover();
+        e.feed("x\r\n".repeat(14).as_bytes());
+        e.feed(b"\x1b[48;2;27;23;9m  \x1b[0m");
+        assert!(!e.cover_marks_ok());
+        let (mut e, _rx) = emu();
+        e.feed(b"\x1b[38;2;26;23;5m\xe2\x96\x88\x1b[0m");
+        assert!(e.cover_marks_ok());
+        assert!(is_mark_color(0x1a1728) && is_mark_color(0x1b1701) && !is_mark_color(0x1a1700) && !is_mark_color(0x1a1729));
+    }
+
+    /// Un cover de 40 columnas como lo deja pty.rs (celdas marca en la columna 1, el panel a la
+    /// derecha, una letra ancha en las columnas 20 y 21) y la shell en la fila 4.
+    fn wide_cover() -> Emu {
+        let (mut e, _rx) = emu();
+        e.resize(40, 10);
+        e.feed("\x1b[1;1H\x1b[38;2;26;23;1m█\x1b[0m art\x1b[1;25Hpanel one\x1b[2;1H\x1b[38;2;26;23;2m█\x1b[0m art\x1b[2;19Hx漢y panel\x1b[4;1H".as_bytes());
+        e.mark_cover();
+        e.feed(b"$ ls\r\nfile\r\n$ ");
+        e
+    }
+
+    /// Mas angosta: las filas del cover no se parten (ConPTY las ve vacias: lo de la shell
+    /// quedaria corrido, y el overlay busca sus celdas marca una por fila); lo que no entra
+    /// vuelve al ensanchar, tambien de a poco y desde el historial.
+    #[test]
+    fn cover_rows_are_cut_not_wrapped() {
+        let mut e = wide_cover();
+        let before = cursor(&e);
+        e.resize(20, 10);
+        assert_eq!((text(&e, 0), text(&e, 1), text(&e, 3)), ("█ art".into(), format!("█ art{}x", " ".repeat(13)), "$ ls".into()));
+        assert_eq!(cursor(&e), before);
+        // La letra ancha de las columnas 20 y 21 no queda partida.
+        assert_eq!(e.term.grid()[Line(1)][Column(19)].c, ' ');
+        // Ensanchar de a poco: vuelve lo que entra, la letra ancha cuando entra entera.
+        e.resize(21, 10);
+        assert_eq!(text(&e, 1), format!("█ art{}x漢", " ".repeat(13)));
+        e.resize(30, 10);
+        assert_eq!((text(&e, 0), text(&e, 1)), (format!("█ art{}panel", " ".repeat(19)), format!("█ art{}x漢 y panel", " ".repeat(13))));
+        e.resize(25, 10);
+        e.resize(40, 10);
+        assert_eq!(text(&e, 0), format!("█ art{}panel one", " ".repeat(19)));
+        assert_eq!(e.term.grid()[Line(1)][Column(19)].c, '漢');
+        assert_eq!(cursor(&e), before);
+        // Con el cover en el historial, igual.
+        for k in 0..12 {
+            e.feed(format!("out {k}\r\n").as_bytes());
+        }
+        let top = e.term.grid().topmost_line().0;
+        e.resize(12, 10);
+        let row = |e: &Emu, l: i32| (0..e.term.columns()).map(|c| e.term.grid()[Line(l)][Column(c)].c).collect::<String>().trim_end().to_string();
+        assert_eq!(row(&e, top), "█ art");
+        assert_eq!(e.term.grid().topmost_line().0, top, "ninguna fila del cover se partio");
+        e.resize(40, 10);
+        assert_eq!(row(&e, top), format!("█ art{}panel one", " ".repeat(19)));
+    }
+
+    /// Un cover dibujado otra vez encima (el repuesto lo pone al dia cada minuto) es para el ancho
+    /// de ahora: lo guardado del anterior no vuelve al ensanchar.
+    #[test]
+    fn a_redrawn_cover_forgets_the_old_tails() {
+        let mut e = wide_cover();
+        e.resize(20, 10);
+        e.feed(b"\x1b7\x1b[1;1Hnew\x1b[2;1Hnew\x1b[4;1H");
+        e.mark_cover();
+        e.feed(b"\x1b8");
+        e.resize(40, 10);
+        assert_eq!((text(&e, 0), text(&e, 1)), ("newrt".into(), format!("newrt{}x", " ".repeat(13))));
+        assert!(e.cover_tails.is_empty());
+    }
+
+    /// El cover que vuelve despues de un clear (`[cover] keep_on_clear`) tampoco se parte.
+    #[test]
+    fn the_cover_after_a_clear_is_cut_too() {
+        let mut e = wide_cover();
+        let bytes = "\x1b[1;1H█ art\x1b[1;25Hpanel one\x1b[4;1H".as_bytes().to_vec();
+        e.keep_cover(bytes, 40, 10);
+        e.feed(b"\x1b[H\x1b[2J\x1b[3J$ ");
+        assert_eq!((text(&e, 0), text(&e, 3)), (format!("█ art{}panel one", " ".repeat(19)), "$".into()));
+        e.resize(20, 10);
+        assert_eq!((text(&e, 0), text(&e, 1), text(&e, 3)), ("█ art".into(), "".into(), "$".into()));
+        e.resize(40, 10);
+        assert_eq!(text(&e, 0), format!("█ art{}panel one", " ".repeat(19)));
+    }
+
+    /// Lo que no es del cover se reacomoda como siempre, y sin cover no se recorre nada.
+    #[test]
+    fn other_rows_still_wrap() {
+        let mut e = wide_cover();
+        e.feed(&[b'z'; 30]);
+        e.resize(20, 10);
+        // La fila de mas empuja todo una arriba (la primera del cover pasa al historial).
+        assert_eq!(text(&e, 4), "$ zzzzzzzzzzzzzzzzzz");
+        assert_eq!(text(&e, 5), "zzzzzzzzzzzz");
+        assert_eq!(text(&e, -1), "█ art");
+        assert!(e.any_cover);
+        let (mut e, _rx) = emu();
+        e.feed(b"plain\r\n");
+        e.resize(20, 10);
+        assert!(!e.any_cover && e.cover_tails.is_empty());
+    }
+
+    /// Angostar corta las filas del cover sin partirlas: el overlay las sigue usando (lo cortado
+    /// cuenta en la huella) y al ensanchar todo vuelve igual.
+    #[test]
+    fn a_cut_cover_keeps_its_art() {
+        let mut e = wide_cover();
+        e.keep_cover(Vec::new(), 40, 10);
+        assert!(e.cover_marks_ok());
+        e.resize(20, 10);
+        assert!(e.cover_marks_ok());
+        e.resize(12, 10);
+        assert!(e.cover_marks_ok());
+        e.resize(40, 10);
+        assert!(e.cover_marks_ok());
+        // Algo escrito encima si lo invalida.
+        e.feed(b"\x1b[1;3Hzz");
+        assert!(!e.cover_marks_ok());
+    }
+
+    /// El numero de fila del cover no se dibuja ni se copia (plano 16 privado, como las marcas).
+    #[test]
+    fn cover_row_marks_are_marks() {
+        let e = wide_cover();
+        let cell = &e.term.grid()[Line(0)][Column(0)];
+        assert!(cover_row(cell).is_some());
+        assert!(cell.zerowidth().unwrap().iter().all(|c| is_mark_char(*c)));
+        assert!(cover_row(&e.term.grid()[Line(3)][Column(0)]).is_none());
     }
 
     /// `cargo test --release -p etherm bench_marks -- --ignored --nocapture`: la lista de marcas

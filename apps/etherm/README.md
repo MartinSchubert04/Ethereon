@@ -492,6 +492,13 @@ height (`emu.rs`, `Lift`). After a resize, the cover is built again for the new 
 half a second after the last change), so the next clear draws it whole and centered; when the design no
 longer fits, a clear is a plain one. Off: a clear takes the cover too.
 
+The cover on screen is not rebuilt when the window or the pane changes size (it is text in the grid, like the
+shell's). Its rows are not reflowed either: in a narrower window each one is cut at the edge and what does
+not fit comes back when it widens again, in place, also from the history (`emu.rs`, `Emu::resize`). Reflowed,
+they would split in two: the panel would land on the drawing, the marker cells an overlay looks for would no
+longer be one per row, and ConPTY, which sees those rows as empty, would end up rows away from the grid. A
+cover still being built when the size changes is built again for the new one before it goes in (`pty.rs`).
+
 ### Designs
 
 A design is a folder in `~/.config/etherm/designs/<name>/` with a `design.json` (texts, data, images, colors and
@@ -838,8 +845,7 @@ What to try before deciding whether to continue:
 7. Anything that looks different from Windows Terminal.
 
 Known gaps: splits, the agent's terminals from Ethereon (SSH hosts from the vault),
-IME composition window position, accessibility (UI Automation), the cover image breaks into stripes
-when narrowing the window (text reflow), SGR 21 (double underline in xterm; `alacritty_terminal` ignores
+IME composition window position, accessibility (UI Automation), SGR 21 (double underline in xterm; `alacritty_terminal` ignores
 it), the shell-integration marks need the shell to send OSC 133 (oh-my-posh does; plain cmd and bash
 without a prompt hook don't). Inherited from
 Windows Terminal's ConPTY (needed for Sixel): Python 3.12's REPL overwrites a line at the bottom row,

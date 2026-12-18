@@ -164,7 +164,10 @@ orphan, which gets a new pane window).
   composition), not on screen over a real WebView2.
 - Modifier key-up is not reported: Ethereon's "move pane, it moves when you let go" gets each
   arrow as a `key` but not the release.
-- A GPU reset (driver update) is not recovered in panes (logged on stderr).
+- A GPU reset (driver update) is not recovered in panes (logged in `events.log`, see `docs/DEBUG.md`).
+- An adopted host keeps running the code of its version. If a newer version renames a config key
+  (`[splash]` → `[cover]` in 0.16), the old host reads it as unknown and that setting falls back to
+  its default in its panes (a design's overlay disappears). Reopening the tab moves it to the current host.
 - Profiles with their own `[profile.x.appearance]` share one per-thread "look" with the other
   panes (last one published wins until the next config change).
 - Taskbar flash, long-command and trigger taskbar notifications are not done by panes (Ethereon

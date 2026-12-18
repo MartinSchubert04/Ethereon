@@ -145,13 +145,18 @@ impl Post {
 /// celdas desde la marca 1 (izquierda, arriba, derecha, abajo). `ART_ANY`, sin marcas a la vista: a la
 /// izquierda de la capa que este mas a la izquierda (sin contar la columna 1), desde el principio de
 /// la grilla. Sin capas al costado no hay limite: todo es dibujo.
+///
+/// Una capa en blanco (la que marca el ancho) o que empieza en las primeras `ART_MIN` columnas del
+/// dibujo (una tira escondida que el overlay lee, como los digitos del arbol) no es el borde del panel:
+/// con ella el dibujo quedaba de una columna.
 fn art_of(cover: Option<&J>) -> String {
     const FAR: i64 = 1000;
     // La raya o el borde que un overlay dibuja junto al panel es del panel.
     const GAP: i64 = 2;
+    const ART_MIN: i64 = 8;
     let layers = cover.and_then(|c| c.get("layers")).and_then(J::as_array).map(Vec::as_slice).unwrap_or_default();
-    // (columna, fila, desde, hasta, marca: (0x1a o 0x1b, su numero)) de cada capa con `at` positivo.
-    type Layer = (i64, i64, [i64; 2], [i64; 2], Option<(u8, i64)>);
+    // (columna, fila, desde, hasta, marca: (0x1a o 0x1b, su numero), en blanco) de cada capa con `at` positivo.
+    type Layer = (i64, i64, [i64; 2], [i64; 2], Option<(u8, i64)>, bool);
     let pair = |l: &J, k: &str, or: [i64; 2]| match l.get(k).and_then(J::as_array).map(Vec::as_slice) {
         Some([a, b]) => [a.as_i64().unwrap_or(or[0]), b.as_i64().unwrap_or(or[1])],
         _ => or,
@@ -167,12 +172,17 @@ fn art_of(cover: Option<&J>) -> String {
         let (r, g, b) = ((v >> 16) as u8, (v >> 8) as u8, (v & 0xFF) as i64);
         (matches!(r, 0x1a | 0x1b) && g == 0x17 && (1..=40).contains(&b)).then_some((r, b))
     };
+    let blank = |l: &J| match l.get("text") {
+        Some(J::String(s)) => s.trim().is_empty(),
+        Some(J::Array(a)) => a.iter().all(|x| x.as_str().is_some_and(|s| s.trim().is_empty())),
+        _ => false,
+    };
     let all: Vec<Layer> = layers
         .iter()
         .filter(|l| l.get("type").and_then(J::as_str) != Some("image"))
         .filter_map(|l| {
             let [c, r] = pair(l, "at", [1, 1]);
-            (c >= 1 && r >= 1).then(|| (c, r, pair(l, "from", [0, 0]), pair(l, "upto", [FAR, FAR]), mark(l)))
+            (c >= 1 && r >= 1).then(|| (c, r, pair(l, "from", [0, 0]), pair(l, "upto", [FAR, FAR]), mark(l), blank(l)))
         })
         .collect();
     let together = |a: &Layer, b: &Layer| (0..2).all(|i| a.2[i].max(b.2[i]) <= a.3[i].min(b.3[i]));
@@ -180,9 +190,10 @@ fn art_of(cover: Option<&J>) -> String {
     for kind in [0x1a, 0x1b] {
         let Some(m) = all.iter().find(|l| l.4.is_some_and(|k| k.0 == kind)) else { continue };
         let row1 = m.1 - (m.4.map_or(1, |k| k.1) - 1);
-        let side: Vec<&Layer> = all.iter().filter(|l| l.4.is_none() && together(m, l)).collect();
-        let (Some(left), Some(top)) = (side.iter().map(|l| l.0).min(), side.iter().map(|l| l.1).min()) else { continue };
-        let r = if left > m.0 {
+        let side: Vec<&Layer> = all.iter().filter(|l| l.4.is_none() && !l.5 && together(m, l)).collect();
+        let Some(top) = side.iter().map(|l| l.1).min() else { continue };
+        let left = side.iter().map(|l| l.0).filter(|c| *c >= m.0 + ART_MIN).min();
+        let r = if let Some(left) = left {
             [0, -FAR, (left - m.0 - GAP).max(1), FAR]
         } else if top > row1 {
             [-FAR, -FAR, FAR, (top - row1 - GAP).max(1)]
@@ -191,7 +202,7 @@ fn art_of(cover: Option<&J>) -> String {
         };
         let _ = writeln!(out, "#define ART_{kind:X} float4({}, {}, {}, {})", r[0], r[1], r[2], r[3]);
     }
-    if let Some(left) = all.iter().filter(|l| l.4.is_none() && l.0 > 1).map(|l| l.0).min() {
+    if let Some(left) = all.iter().filter(|l| l.4.is_none() && !l.5 && l.0 >= 1 + ART_MIN).map(|l| l.0).min() {
         let _ = writeln!(out, "#define ART_ANY float4(0, -{FAR}, {}, {FAR})", (left - 1 - GAP).max(1));
     }
     out
@@ -1523,6 +1534,22 @@ mod tests {
         assert!(art_of(Some(&j)).starts_with("#define ART_1A float4(-1000, -1000, 1000, 27)\n"));
         assert_eq!(art_of(Some(&serde_json::from_str::<J>(r#"{"layers": [{"at": [1, 1], "text": "solo"}]}"#).unwrap())), "");
         assert_eq!(art_of(None), "");
+        // Una tira escondida en la ultima fila del dibujo (los digitos del arbol) y un espacio que marca el
+        // ancho no son el panel.
+        let j: J = serde_json::from_str(
+            r##"{"layers": [
+                {"at": [1, 1], "text": ["{##1a1701}█", "{##1a1702}█"], "from": [162, 0]},
+                {"at": [1, 1], "text": ["{##1b1701}█"], "upto": [161, 1000]},
+                {"at": [64, 1], "text": " ", "upto": [117, 1000]},
+                {"at": [111, 2], "text": "12:00", "from": [162, 0]},
+                {"at": [69, 2], "text": "12:00", "upto": [161, 1000], "from": [118, 0]},
+                {"at": [2, 40], "text": "0 1 2 3 4 5 6 7 8 9 1218"}]}"##,
+        )
+        .unwrap();
+        assert_eq!(art_of(Some(&j)), "#define ART_1A float4(0, -1000, 108, 1000)\n#define ART_1B float4(0, -1000, 66, 1000)\n#define ART_ANY float4(0, -1000, 66, 1000)\n");
+        // El panel abajo, aunque empiece en la columna 2.
+        let j: J = serde_json::from_str(r##"{"layers": [{"at": [1, 3], "text": ["{##1a1703}█"]}, {"at": [2, 30], "text": "log"}]}"##).unwrap();
+        assert!(art_of(Some(&j)).starts_with("#define ART_1A float4(-1000, -1000, 1000, 27)\n"));
         let p = Post { art: a, ..Post::generic("ascii").unwrap() };
         super::super::overlay::compile(&post_layer(&p)).unwrap();
     }

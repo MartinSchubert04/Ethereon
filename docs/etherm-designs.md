@@ -43,7 +43,9 @@ and the overlay, all with a simulated clock) into PNG files, and says how long e
 0 means it will show. **Always run it before using a design**: a shader that hangs the graphics card takes
 this process down instead of the open tabs.
 
-Use times inside a transition (`hold` to `hold + move`) to see it, and several for an overlay.
+Use times inside a transition (`hold` to `hold + move`) to see it, and several for an overlay. Times go up to two
+days (172800): to reach one more than an hour after the previous, the clock jumps to a minute before it and runs
+from there, so a tab that has been open for hours (and the daily restart of `Time`) can be looked at.
 
 Compiled shaders are kept in `%LOCALAPPDATA%\Etherm\shader-cache` (the newest 256), so `--check-design` also
 leaves the design ready: its tab opens with the drawing at once. A shader that was never compiled takes from
@@ -84,7 +86,11 @@ wins and `--check-design` warns about the other).
 cover moves right to sit in the center (`"center": false` keeps it at the left); something that already
 reaches the right edge (an `at` of -1 or 0, a full-width image) keeps it where it is. A clear (`cls`,
 Ctrl+L) draws the cover again with the same rows, columns and marker cells (`[cover] keep_on_clear`, on
-by default), so an overlay that finds its art through them keeps finding it. `layers` are drawn
+by default), so an overlay that finds its art through them keeps finding it. The marker cells count only
+while the rows of the cover are as they were drawn: once a program writes or erases over one of them
+(it moves the cursor up into the cover), or a narrower window wraps them, Etherm stops drawing the marker
+cells' color and the overlay finds nothing, so its art does not land on top of the program's text. They
+count again if the rows come back as they were (the window widened again). `layers` are drawn
 in order; every layer takes:
 
 | Key | |
@@ -143,6 +149,11 @@ Always there: `Size`, `Time`, `Delta`, `Frame`, `Seed`, `Clock` (hour, minute, s
 `Bg`, `Accent`, `Ansi[16]`, `Images` (`image_at(i, px)`, `ImageSize[i]`), `sprite(i, cols, rows, frame, px,
 zoom, flip)`, and `hash1`, `hash2`, `noise`, `fbm`, `curl`, `bayer`, `ease`, `ease_out`, `hsv`.
 
+In an overlay `Time` counts from when it was put on (a new tab, another design, an edit of its files). After a
+day it goes back to 0 and the overlay starts again, as if just put on (`Frame` 0, `State` all 0): a `float` no
+longer holds milliseconds past that. Something saved as "at this second" (the next drop, when it went off) keeps
+working.
+
 ### An image or a transition
 
 Define one function that gives the color of a pixel:
@@ -181,8 +192,8 @@ float4 overlay(float2 px) {          // every pixel of the window, premultiplied
 | `over(c, under)`, `ink(px)` | `c` on top; how much is written there |
 | `Grid`, `Cell`, `Scale` | The text area (left, top, right, bottom), a cell's size, 1 = 96 dpi: multiply sizes by it. With its own design's cover centered, `Grid.x` is where the cover's column 1 went |
 | `Cursor`, `CursorPrev`, `CursorTime` | x, y, width, height; where it was; seconds since it moved |
-| `KeyTime`, `Focus` | Seconds since the last key; 1 with the focus |
-| `Mouse` | x, y, seconds since it moved, 1 while pressed |
+| `KeyTime`, `Focus` | Seconds since the last key (a day before the first one); 1 with the focus |
+| `Mouse` | x, y, seconds since it moved, 1 while pressed. Before it ever moves, and when it leaves the window: -1, -1 and a day |
 | `Shell` | 1 while a command runs, seconds since it started or ended, last exit code, how many have ended (needs a prompt that tells the terminal, like oh-my-posh with `"shell_integration": true` in its theme; without it, all 0) |
 
 To remember things (where the pet is, what it is doing), add a function that runs once per frame before the
@@ -252,7 +263,8 @@ Only the drawing is redrawn, not the panel beside it: what the overlay writes th
 heading tape, the rule that frames the panel) stays sharp. The drawing ends 2 columns before the first layer to
 the right of the marker cells (`{##1a17NN}` and `{##1b17NN}`, one area for each set), or 2 rows before the first
 one below them. With no markers on screen it ends 2 columns before the leftmost layer that is not in column 1;
-with no layers beside the drawing, the whole window is redrawn. Inside the drawing everything is redrawn,
+with no layers beside the drawing, the whole window is redrawn. Blank layers (a space that marks the width) and
+layers that start in the first 8 columns of the drawing (a hidden strip the overlay reads) do not count as the panel. Inside the drawing everything is redrawn,
 lettering too: a design that wants a word sharp over its picture makes its own mode. Without an overlay there is nothing to redraw; images of the cover take the
 closest `style` instead (characters, braille, or dithered pixels).
 
