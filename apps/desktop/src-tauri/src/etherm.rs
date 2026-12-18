@@ -1,7 +1,8 @@
 //! Etherm, la terminal nativa (apps/etherm), adentro de Ethereon: una pestaña como las de
 //! PowerShell o Git Bash, pero dibujada por Etherm. Etherm no recibe nada del vault: solo una
 //! shell local y una carpeta. Desde Ethereon no se abre como ventana aparte (esa se abre desde
-//! su propio exe), salvo la de configurarla (`etherm --settings`, Settings → Etherm).
+//! su propio exe): sus settings (Settings → Etherm) tambien van en una pestaña, un panel abierto
+//! con `settings`.
 //!
 //! Donde esta: al lado de ethereon.exe (el instalador de Ethereon la trae; en desarrollo,
 //! `cargo build -p etherm` la deja en el mismo target/) o la que se instala sola, en
@@ -62,15 +63,6 @@ pub fn etherm_info() -> Option<EthermInfo> {
     path().map(|p| EthermInfo { path: p.to_string_lossy().to_string() })
 }
 
-/// Abre la ventana de settings de Etherm (`etherm --settings`): lo que se cambia ahi va a
-/// etherm.toml y lo toman tambien los paneles abiertos. Cerrar settings cierra la ventana.
-#[tauri::command]
-pub fn etherm_settings() -> Result<(), String> {
-    let exe = path().ok_or("Etherm is not installed")?;
-    command(&exe).arg("--settings").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Could not open Etherm: {e}"))?;
-    Ok(())
-}
-
 // ---- protocolo
 
 /// x, y, ancho, alto.
@@ -80,7 +72,19 @@ pub type Rect = [i32; 4];
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Op {
-    Open { id: u64, parent: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible: bool, focus: bool },
+    /// `settings`: el panel muestra los settings de Etherm (Settings → Etherm); cerrarlos avisa
+    /// `exit` y la pestaña se cierra. Solo va si es `true`.
+    Open {
+        id: u64,
+        parent: u64,
+        shell: Option<String>,
+        cwd: Option<String>,
+        rect: Rect,
+        visible: bool,
+        focus: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settings: bool,
+    },
     Reparent { id: u64, parent: u64, rect: Rect, visible: bool },
     Bounds { id: u64, rect: Rect },
     Visible { id: u64, visible: bool },
@@ -743,6 +747,7 @@ pub fn etherm_pane_open(
     rect: Rect,
     visible: bool,
     focus: bool,
+    settings: Option<bool>,
 ) -> Result<u64, ethereon_core::Error> {
     let st = app.state::<Embeds>();
     let parent = hwnd_of(&window).map_err(err)?;
@@ -750,7 +755,7 @@ pub fn etherm_pane_open(
     let id = st.next.fetch_add(1, Ordering::SeqCst) + 1;
     let gen = host.as_ref().map(|h| h.gen).unwrap_or_default();
     st.panes.lock().unwrap().insert(id, Pane { label: window.label().to_string(), gen });
-    let op = Op::Open { id, parent, shell: embed_shell(shell.as_deref()), cwd: cwd.filter(|c| !c.is_empty()), rect, visible, focus };
+    let op = Op::Open { id, parent, shell: embed_shell(shell.as_deref()), cwd: cwd.filter(|c| !c.is_empty()), rect, visible, focus, settings: settings.unwrap_or(false) };
     if !host.as_ref().is_some_and(|h| h.send(&op)) {
         st.panes.lock().unwrap().remove(&id);
         return Err(err("Etherm stopped".into()));
@@ -913,7 +918,7 @@ mod tests {
 
     #[test]
     fn ops_are_json_lines() {
-        let open = Op::Open { id: 7, parent: 0x1234, shell: None, cwd: Some(r"C:\Users\x".into()), rect: [1, 2, 300, 200], visible: true, focus: false };
+        let open = Op::Open { id: 7, parent: 0x1234, shell: None, cwd: Some(r"C:\Users\x".into()), rect: [1, 2, 300, 200], visible: true, focus: false, settings: false };
         let l = open.line();
         assert!(l.ends_with('\n') && !l[..l.len() - 1].contains('\n'));
         let v: serde_json::Value = serde_json::from_str(&l).unwrap();
@@ -936,6 +941,11 @@ mod tests {
         assert_eq!(Op::Input { id: 3, text: "a\"b\n".into() }.line(), "{\"op\":\"input\",\"id\":3,\"text\":\"a\\\"b\\n\"}\n");
         // Ida y vuelta: lo que se manda se vuelve a leer igual (el host falso lo usa).
         assert_eq!(serde_json::from_str::<Op>(&l).unwrap(), open);
+        // `settings` solo va cuando es el panel de settings.
+        assert!(v.get("settings").is_none());
+        let settings = Op::Open { id: 8, parent: 1, shell: None, cwd: None, rect: [0, 0, 10, 10], visible: false, focus: false, settings: true };
+        let v: serde_json::Value = serde_json::from_str(&settings.line()).unwrap();
+        assert_eq!(v["settings"], true);
     }
 
     #[test]

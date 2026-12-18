@@ -1,4 +1,4 @@
-//! `etherm --check-design <nombre|carpeta> [--size 164x46] [--at 0,14.5,15.5] [--out carpeta]`: prueba
+//! `etherm --check-design <nombre|carpeta> [--render modo] [--size 164x46] [--at 0,14.5,15.5] [--out carpeta]`: prueba
 //! un diseño (design.rs) sin abrir ninguna ventana. Dice todos los problemas del JSON y de los shaders
 //! (con su linea), cuanto tarda cada cuadro y, con `--out`, deja una foto de la terminal en cada
 //! segundo de `--at`, dibujada con el renderer de verdad: el cover, un prompt y el overlay.
@@ -83,6 +83,8 @@ impl Source for Still {
 
 struct Args {
     design: String,
+    /// El modo de render (vacio: el de fabrica del diseño).
+    render: String,
     cols: u16,
     rows: u16,
     at: Vec<f64>,
@@ -90,8 +92,8 @@ struct Args {
 }
 
 fn parse(args: &[String]) -> std::result::Result<Args, String> {
-    const USE: &str = "etherm --check-design <name or folder> [--size 164x46] [--at 0,14.5,15.5] [--out folder]";
-    let mut a = Args { design: String::new(), cols: 164, rows: 46, at: vec![0.0], out: None };
+    const USE: &str = "etherm --check-design <name or folder> [--render mode] [--size 164x46] [--at 0,14.5,15.5] [--out folder]";
+    let mut a = Args { design: String::new(), render: String::new(), cols: 164, rows: 46, at: vec![0.0], out: None };
     let mut it = args.iter();
     while let Some(x) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{x} needs a value.\n{USE}"));
@@ -107,6 +109,7 @@ fn parse(args: &[String]) -> std::result::Result<Args, String> {
                 a.at.sort_by(f64::total_cmp);
             }
             "--out" => a.out = Some(PathBuf::from(val()?)),
+            "--render" => a.render = val()?.trim().to_lowercase(),
             s if !s.starts_with("--") && a.design.is_empty() => a.design = s.to_string(),
             s => return Err(format!("Unknown option {s}.\n{USE}")),
         }
@@ -139,7 +142,10 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
     let dir = design::find(&a.design).ok_or_else(|| format!("no design {:?} (a name in {}, or a folder with a {})", a.design, design::home().unwrap_or_default().display(), design::FILE))?;
     let _ = writeln!(log, "design  {}", dir.display());
     let pal = &look.palette;
-    let (d, mut issues) = Design::load(&dir, pal).map_err(|e| e.to_string())?;
+    let (d, mut issues) = Design::load_mode(&dir, pal, &a.render).map_err(|e| e.to_string())?;
+    if !d.mode.is_empty() {
+        let _ = writeln!(log, "render  {}", d.mode);
+    }
     let shell = crate::pty::for_profile(cfg, &cfg.profiles.default).or_else(|_| crate::pty::resolve(&[]))?;
     let mut ctx = info::Ctx::read(&shell.program, &shell.name, &std::env::current_dir().unwrap_or_default());
     (ctx.font, ctx.font_pt) = (look.fonts.first().cloned().unwrap_or_default(), look.size_pt);
@@ -153,6 +159,27 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
     issues.extend(first.issues.into_iter().filter(|i| i.text != "could not be read"));
     let (_, over) = design::overlays(&d);
     issues.extend(over);
+    // Los otros modos propios tambien se leen: lo que tengan de mas, con su nombre (cada uno se ve
+    // con su --render).
+    if a.render.is_empty() {
+        let mut seen: Vec<String> = issues.iter().map(|i| i.to_string()).collect();
+        for (m, _) in design::modes_of(&dir).0.into_iter().filter(|(m, _)| *m != d.mode) {
+            let Ok((x, mut more)) = Design::load_mode(&dir, pal, &m) else { continue };
+            more.extend(design::build(&x, &ctx, a.cols, a.rows, &mut |_, _, _| None).issues.into_iter().filter(|i| i.text != "could not be read"));
+            more.extend(design::overlays(&x).1);
+            if let Err(e) = overlay::build(&x) {
+                more.push(design::Issue { at: String::new(), text: e, error: true });
+            }
+            for mut i in more {
+                if seen.contains(&i.to_string()) {
+                    continue;
+                }
+                seen.push(i.to_string());
+                i.text = format!("{} (render {m})", i.text);
+                issues.push(i);
+            }
+        }
+    }
     for i in &issues {
         let _ = writeln!(log, "{} {i}", if i.error { "error  " } else { "warning" });
     }
@@ -262,7 +289,8 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
         r.draw(&cells, &consts, &[]).map_err(gpu)?;
         if let Some(out) = &a.out {
             std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
-            let path = out.join(format!("{}-{t:.2}s.png", dir.file_name().unwrap_or_default().to_string_lossy()));
+            let mode = if a.render.is_empty() { String::new() } else { format!("-{}", d.mode) };
+            let path = out.join(format!("{}{mode}-{t:.2}s.png", dir.file_name().unwrap_or_default().to_string_lossy()));
             let img = r.read_back().map_err(gpu)?;
             save_png(&path, &img).map_err(|e| format!("{}: {}", path.display(), e.message()))?;
             let _ = writeln!(log, "picture {}", path.display());
@@ -293,8 +321,8 @@ mod tests {
     #[test]
     fn reads_its_options() {
         let p = |s: &str| parse(&s.split(' ').map(str::to_string).collect::<Vec<_>>());
-        let a = p("cat --size 120x30 --at 3,1.5 --out x").unwrap();
-        assert_eq!((a.design.as_str(), a.cols, a.rows, a.at), ("cat", 120, 30, vec![1.5, 3.0]));
+        let a = p("cat --size 120x30 --at 3,1.5 --out x --render ASCII").unwrap();
+        assert_eq!((a.design.as_str(), a.cols, a.rows, a.at, a.render.as_str()), ("cat", 120, 30, vec![1.5, 3.0], "ascii"));
         assert!(p("cat --size 120").is_err() && p("--out").is_err() && p("cat --nope").is_err() && p("cat --size 2x2").is_err());
     }
 }

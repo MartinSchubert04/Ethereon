@@ -39,7 +39,10 @@
     if (e.ev === "ready") {
       phase = "ready";
       me().alive = true;
-    } else if (e.ev === "cwd") seenCwd(e.path);
+    } else if (e.ev === "cwd") {
+      // La pestaña de settings se llama asi, no como la carpeta de la shell que tiene debajo.
+      if (!me().ethermSettings) seenCwd(e.path);
+    }
     else if (e.ev === "focus") pickedHere();
     else if (e.ev === "exit") {
       // Si no llego a arrancar (Etherm avisa "error" y despues "exit" -1), la pestaña queda
@@ -80,7 +83,7 @@
     else if (t.members) closeMember(t, key);
     else closeTab(key);
     // Bloqueada: la pestaña queda, con la shell terminada.
-    if (top()) ended("The shell ended.");
+    if (top()) ended(me().ethermSettings ? "Etherm settings closed." : "The shell ended.");
   }
 
   /** La shell no arranco: se cierra el panel de Etherm, la pestaña queda con el motivo. */
@@ -136,7 +139,7 @@
     try {
       const shell = m.local && m.local !== "default" ? m.local : null;
       const focus = active && (await windowActive());
-      const nid = await api.ethermPaneOpen(shell, m.cwd ?? null, rect, visible, focus);
+      const nid = await api.ethermPaneOpen(shell, m.cwd ?? null, rect, visible, focus, !!m.ethermSettings);
       if (gone) return close(nid);
       id = nid;
       me().eid = nid;

@@ -42,7 +42,7 @@ Ethereon → Etherm (stdin):
 
 | op | fields | meaning |
 |---|---|---|
-| `open` | `id` (u64), `shell` (Ethereon local shell id or null = default), `cwd` (string or null), `rect` [x,y,w,h], `visible` bool, `focus` bool | create a pane |
+| `open` | `id` (u64), `shell` (Ethereon local shell id or null = default), `cwd` (string or null), `rect` [x,y,w,h], `visible` bool, `focus` bool, `settings` bool (optional, default false) | create a pane. `settings`: a pane that shows Etherm's Settings (see "Settings in a tab" below) |
 | `bounds` | `id`, `rect` | move / resize (coalesce: only the last per id per tick matters) |
 | `visible` | `id`, `visible` | show / hide (tab switched away, workspace member hidden). The first show of a pane waits up to 0.2 s for its design's overlay and its cover, so the first frame seen already has them |
 | `holes` | `id`, `rects` [[x,y,w,h]...] (parent client coords) | Ethereon overlays covering the pane: exclude them with `SetWindowRgn` so the webview shows through. Empty list = whole pane |
@@ -182,6 +182,19 @@ Ctrl Shift E and the global hotkey's "Open the folder in: Etherm" open an Etherm
 opens a separate Etherm window any more: the tray item, the Open button, "Keep Etherm ready"
 (autostart), the tab menu's "Open in Etherm" window, QuickOpen's Ctrl Enter and `etherm_open` /
 `etherm_set_ready` are gone. A local xterm tab's menu has "Open in an Etherm tab".
+
+**Settings in a tab** (December 2026). Settings → Etherm → "Open Etherm settings" used to start
+`etherm --settings` in its own window; now it opens an "Etherm settings" tab (or goes to the one
+already open in that window). The tab is an Etherm pane opened with `open {settings: true}`
+(`TermTab.ethermSettings`, kept when the tab moves, tiles or is restored after an update):
+
+- Etherm opens Settings in the pane from the first frame, with Sample on and no cover, like
+  `etherm --settings`. Keyboard, mouse, the Cover preview and saving work as in any pane.
+- Closing Settings (Esc, its ×, Ctrl ,) hides the pane and sends `exit {code: 0}`: Ethereon
+  closes the tab as when a shell ends. Closing the tab sends `close`, which also saves any change
+  still waiting to be written.
+- The shell under it never shows. Its `cwd` does not rename the tab.
+- `etherm --settings` still opens the standalone window for anyone who runs Etherm by itself.
 
 - Panes work in plain tabs, tiles (TilePane, `bare`) and workspaces. The tab strip, Ctrl T, rename,
   folder-name titles from `cwd`, tab switching (hidden with `visible`) and moving panes inside a

@@ -24,6 +24,8 @@ pub const BUILTIN: [(&str, &str); 3] = [
     ("fade", include_str!("../shaders/design/fade.hlsl")),
     ("burn", include_str!("../shaders/design/burn.hlsl")),
 ];
+/// La pasada de los modos genericos (ASCII, dither, puntos) sobre lo que dibujo un overlay.
+pub const RENDER: &str = include_str!("../shaders/design/render.hlsl");
 /// Hasta cuantas imagenes ve un shader (`ImageSize` de common.hlsl).
 pub const MAX_IMAGES: usize = 16;
 

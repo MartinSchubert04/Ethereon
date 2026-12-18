@@ -20,6 +20,7 @@ interface Moved {
   cwd?: string;
   /** Pestaña de Etherm, y su panel (que se muda con ella a la otra ventana). */
   engine?: "etherm";
+  ethermSettings?: boolean;
   eid?: number;
   sftp?: boolean;
   approvals?: boolean;
@@ -43,6 +44,7 @@ const pack = (t: TermTab): Moved => ({
   local: t.local,
   cwd: t.cwd,
   engine: t.engine,
+  ethermSettings: t.ethermSettings,
   eid: t.engine ? t.eid : undefined,
   sftp: t.sftp,
   approvals: t.approvals,
@@ -64,6 +66,7 @@ function unpack(m: Moved): TermTab {
     local: m.local,
     cwd: m.cwd,
     engine: m.engine,
+    ethermSettings: m.ethermSettings,
     eid: m.eid,
     sftp: m.sftp,
     approvals: m.approvals,

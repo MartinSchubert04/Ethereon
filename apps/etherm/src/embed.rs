@@ -90,7 +90,8 @@ fn yes() -> bool {
 pub enum Op {
     /// Panel nuevo. `shell`: el id de la shell local de Ethereon (powershell, cmd, wsl, gitbash;
     /// pwsh o null = el perfil por defecto de Etherm) o un perfil de Etherm. `parent`: la ventana
-    /// de Ethereon donde va (por defecto, la de `--embed`).
+    /// de Ethereon donde va (por defecto, la de `--embed`). `settings`: el panel es solo para
+    /// configurar, como `etherm --settings` (settings abierto con la muestra; cerrarlo avisa `exit`).
     Open {
         id: u64,
         #[serde(default)]
@@ -104,6 +105,8 @@ pub enum Op {
         focus: bool,
         #[serde(default)]
         parent: Option<u64>,
+        #[serde(default)]
+        settings: bool,
     },
     Bounds {
         id: u64,
@@ -613,7 +616,8 @@ fn apply_region(hwnd: HWND, rect: Rect, holes: &[Rect]) {
     }
 }
 
-fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible: bool, focus: bool, parent: Option<u64>) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible: bool, focus: bool, parent: Option<u64>, settings: bool) -> Result<(), String> {
     // `[startup] load_time` cuenta desde que Ethereon pidio el panel.
     let asked = std::time::SystemTime::now();
     let t0 = Instant::now();
@@ -680,7 +684,8 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
     let host = with_host(|h| h.hwnd).unwrap_or_default();
     // El cover de athanor, como en la primera pestaña de una ventana suelta: el perfil no lo dibuja
     // dentro de Etherm (cuenta con que ya lo dibujo Etherm), asi que sin esto no sale nunca.
-    let cover_on = tab_cfg.startup.cover != config::sections::window::Cover::Off;
+    // El panel de settings no lo tiene (como `etherm --settings`): la grilla muestra la muestra.
+    let cover_on = tab_cfg.startup.cover != config::sections::window::Cover::Off && !settings;
     // La receta queda en el panel: un clear vuelve a dibujar el cover (`[cover] keep_on_clear`).
     let recipe = if cover_on { crate::cover::fetch::recipe(&tab_cfg, &style, &shell, dir.as_deref()) } else { None };
     let pre: Option<crate::pty::Pre> = recipe.as_ref().map(|r| {
@@ -754,7 +759,7 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         look_profile: None,
         dropdown: false,
         comparing: false,
-        settings_only: false,
+        settings_only: settings,
         embed: Some(Pane { id, visible, drawn: false, stale: false, orphan: false, quiet_focus: false, cwd: None, title: None, shown: visible, reveal_at: None }),
     };
     let app = Rc::new(RefCell::new(app));
@@ -767,6 +772,14 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         // El overlay del diseño: si `prewarm` u otro panel ya lo dejaron listo, entra ahora (el
         // panel todavia esta oculto); si no, se lee en un hilo que avisa al terminar (WM_OVERLAY).
         a.sync_overlay();
+        // Panel de settings: abierto desde el primer cuadro, con la muestra en la grilla.
+        if settings {
+            a.settings_open(None);
+            if let Some(d) = a.drawer.as_mut() {
+                d.sample = true;
+            }
+            a.render();
+        }
     }
     show(hwnd, visible);
     timers(hwnd);
@@ -790,6 +803,13 @@ fn show(hwnd: HWND, visible: bool) {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+}
+
+/// Se cerro settings en un panel de settings (`open.settings`): el panel se oculta y Ethereon cierra
+/// la pestaña (`exit` 0, como una shell que termino bien).
+pub fn settings_done(id: u64, hwnd: HWND) {
+    show(hwnd, false);
+    emit(Ev::Exit { id, code: 0 });
 }
 
 fn timers(hwnd: HWND) {
@@ -893,7 +913,11 @@ fn holes(id: u64, rects: Vec<Rect>) -> Result<(), String> {
 fn close(id: u64) {
     // Primero fuera del host: asi `on_destroy` sabe que lo cerro Ethereon.
     let Some(rec) = with_host(|h| h.panes.remove(&id)).flatten() else { return };
-    if let Ok(a) = rec.app.try_borrow() {
+    if let Ok(mut a) = rec.app.try_borrow_mut() {
+        // Lo que settings no guardo todavia (se cerro la pestaña con settings abierto).
+        if a.edits.as_ref().is_some_and(|e| e.save_due.is_some()) {
+            a.save_now();
+        }
         for t in &a.tabs {
             t.pty.close();
         }
@@ -1036,7 +1060,7 @@ fn reap() {
 
 fn handle(op: Op) {
     let r = match op {
-        Op::Open { id, shell, cwd, rect, visible, focus, parent } => open(id, shell, cwd, rect, visible, focus, parent).map_err(|e| (Some(id), e)),
+        Op::Open { id, shell, cwd, rect, visible, focus, parent, settings } => open(id, shell, cwd, rect, visible, focus, parent, settings).map_err(|e| (Some(id), e)),
         Op::Bounds { id, rect } => bounds(id, rect).map_err(|e| (Some(id), e)),
         Op::Visible { id, visible: v } => visible(id, v).map_err(|e| (Some(id), e)),
         Op::Holes { id, rects } => holes(id, rects).map_err(|e| (Some(id), e)),
@@ -1349,10 +1373,13 @@ mod tests {
     #[test]
     fn parses_every_op() {
         let open = parse(r#"{"op":"open","id":7,"shell":"gitbash","cwd":"C:\\dev","rect":[10,20,300,200],"visible":false,"focus":true,"parent":1234}"#).unwrap();
-        assert_eq!(open, Op::Open { id: 7, shell: Some("gitbash".into()), cwd: Some(r"C:\dev".into()), rect: r(10, 20, 300, 200), visible: false, focus: true, parent: Some(1234) });
+        assert_eq!(open, Op::Open { id: 7, shell: Some("gitbash".into()), cwd: Some(r"C:\dev".into()), rect: r(10, 20, 300, 200), visible: false, focus: true, parent: Some(1234), settings: false });
         // Lo que falta, por defecto: visible, sin foco, shell y carpeta por defecto, la ventana de --embed.
         let open = parse(r#"{"op":"open","id":1,"shell":null,"cwd":null,"rect":[0,0,10,10]}"#).unwrap();
-        assert_eq!(open, Op::Open { id: 1, shell: None, cwd: None, rect: r(0, 0, 10, 10), visible: true, focus: false, parent: None });
+        assert_eq!(open, Op::Open { id: 1, shell: None, cwd: None, rect: r(0, 0, 10, 10), visible: true, focus: false, parent: None, settings: false });
+        // El panel de settings (Settings → Etherm de Ethereon).
+        let open = parse(r#"{"op":"open","id":2,"rect":[0,0,10,10],"settings":true}"#).unwrap();
+        assert_eq!(open, Op::Open { id: 2, shell: None, cwd: None, rect: r(0, 0, 10, 10), visible: true, focus: false, parent: None, settings: true });
         assert_eq!(parse(r#"{"op":"bounds","id":2,"rect":[1,2,3,4]}"#).unwrap(), Op::Bounds { id: 2, rect: r(1, 2, 3, 4) });
         assert_eq!(parse(r#"{"op":"visible","id":2,"visible":false}"#).unwrap(), Op::Visible { id: 2, visible: false });
         assert_eq!(parse(r#"{"op":"holes","id":2,"rects":[[0,0,5,5],[10,10,1,1]]}"#).unwrap(), Op::Holes { id: 2, rects: vec![r(0, 0, 5, 5), r(10, 10, 1, 1)] });

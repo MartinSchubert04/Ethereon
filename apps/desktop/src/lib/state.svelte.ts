@@ -18,6 +18,9 @@ export interface TermTab {
   /** Shell local dibujada por Etherm (un panel nativo encima de la pestaña, ver EthermPane) en
    *  vez de la terminal de Ethereon. Con `local` "default", la shell que elija Etherm. */
   engine?: "etherm";
+  /** Con `engine`: el panel muestra los settings de Etherm (Settings → Etherm) en vez de una
+   *  shell. Cerrarlos cierra la pestaña, como cuando termina la shell. */
+  ethermSettings?: boolean;
   /** Con `engine`: el panel de Etherm de esta pestaña, si ya hay uno (al mudarse a otra
    *  pestaña o ventana lo lleva y el panel nuevo lo toma, sin cortar la shell). */
   eid?: number;
@@ -150,7 +153,7 @@ async function flushOpenHere() {
   const { cwd, reuse, engine } = openHere;
   openHere = null;
   // Atajo sin carpeta y ya hay una terminal local: se va a esa.
-  const existing = reuse ? app.terms.findIndex((t) => t.local && (!engine || t.engine === engine)) : -1;
+  const existing = reuse ? app.terms.findIndex((t) => t.local && !t.ethermSettings && (!engine || t.engine === engine)) : -1;
   if (existing >= 0) return goToTab(existing + 1);
   if (engine === "etherm") return openEtherm(undefined, cwd);
   const shells = await api.localShells().catch(() => []);
@@ -176,6 +179,26 @@ export async function localInEtherm(): Promise<boolean> {
 export async function openEtherm(shell?: string, cwd?: string) {
   if (!(await hasEtherm())) return toast("Etherm is not installed", true);
   openLocal(shell ?? "default", cwd, "etherm");
+}
+
+/** Los settings de Etherm en una pestaña: un panel de Etherm abierto en settings, en vez de su
+ *  ventana aparte. Si esta ventana ya tiene una (sola o como panel), va a esa. */
+export async function openEthermSettings() {
+  if (!(await hasEtherm())) return toast("Etherm is not installed", true);
+  rememberVaultView(app.view);
+  for (const t of app.terms) {
+    const m = t.ethermSettings ? t : t.members?.find((x) => x.ethermSettings);
+    if (!m) continue;
+    if (t.layout && m !== t) t.focus = m.key;
+    else if (t.members && m !== t) t.activeMember = m.key;
+    app.activeTerm = t.key;
+    app.view = "terminal";
+    return;
+  }
+  const key = newKey();
+  app.terms.push({ key, host: "Etherm settings", local: "default", engine: "etherm", ethermSettings: true, title: "Etherm settings", alive: true });
+  app.activeTerm = key;
+  app.view = "terminal";
 }
 
 /** Abre una shell local. La pestaña se llama como la carpeta, nada mas: el icono ya dice que

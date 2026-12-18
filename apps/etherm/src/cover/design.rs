@@ -62,6 +62,320 @@ pub struct Design {
     key: &'static str,
     colors: HashMap<String, u32>,
     pal: Palette,
+    /// El modo con que se leyo (uno de `modes` o uno de `GENERIC`); vacio: el diseño sin modos.
+    pub mode: String,
+    /// La pasada que redibuja lo que hizo el overlay (ASCII, dither, puntos), si el modo la pide.
+    pub post: Option<Post>,
+}
+
+// --- Los modos de render ---
+
+/// Los modos que andan con cualquier diseño: (clave, nombre, ayuda). `original` no cambia nada.
+pub const GENERIC: [(&str, &str, &str); 4] = [
+    ("original", "Original", "as the design draws it"),
+    ("ascii", "ASCII", "letters by brightness"),
+    ("dither", "Dither", "a few colors, pixel art"),
+    ("dots", "Dots", "round dots by brightness"),
+];
+
+/// Como se redibuja el overlay en un modo generico (render.hlsl).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Post {
+    /// 1 ASCII, 2 dither, 3 puntos.
+    pub kind: u8,
+    /// Un color para todo (ASCII y puntos de un color; dither de dos: el fondo y este).
+    pub tint: Option<u32>,
+    /// Cuanto mas grande que de fabrica (1).
+    pub size: f64,
+    /// Dither: niveles por canal (2 a 8); 0: los 16 colores del esquema.
+    pub levels: u32,
+    /// Donde esta el dibujo (`art_of`): fuera de eso queda lo que dibujo el overlay (el panel).
+    pub art: String,
+}
+
+impl Post {
+    pub fn generic(name: &str) -> Option<Post> {
+        let kind = match name {
+            "ascii" => 1,
+            "dither" => 2,
+            "dots" => 3,
+            _ => return None,
+        };
+        Some(Post { kind, tint: None, size: 1.0, levels: 5, art: String::new() })
+    }
+
+    /// Las imagenes del cover (que no pasan por el overlay) con el estilo mas parecido de
+    /// `[cover.media]` (style.rs).
+    fn restyle(&self, cfg: &mut Config) {
+        use crate::config::schemes::ColorRef;
+        use crate::config::schema::Auto::Set;
+        let m = &mut cfg.cover_media;
+        let tint = self.tint.map(|c| Set(ColorRef::Rgb(c)));
+        match self.kind {
+            1 => m.render = Set(cs::Render::Ascii),
+            3 => m.render = Set(cs::Render::Braille),
+            _ => {
+                (m.render, m.dither) = (Set(cs::Render::Pixels), Set(cs::Dither::Bayer4));
+                m.colors = Set(if self.levels == 0 { cs::Colors::Scheme } else { cs::Colors::Levels });
+                m.levels = self.levels.clamp(2, 16) as u8;
+            }
+        }
+        if let Some(t) = tint {
+            m.colors = Set(if self.kind == 2 { cs::Colors::Duotone } else { cs::Colors::Mono });
+            m.color = t;
+        }
+    }
+
+    /// Las constantes del shader.
+    fn params(&self) -> String {
+        let mut s = format!("#define MODE {}\n#define SIZE ({:?})\n#define LEVELS {}\n", self.kind, self.size, self.levels);
+        if let Some(c) = self.tint {
+            let [r, g, b, _] = fx::rgba(c);
+            let _ = writeln!(s, "#define TINT float3({r:?}, {g:?}, {b:?})");
+        }
+        s.push_str(&self.art);
+        s
+    }
+}
+
+/// Donde esta el dibujo del cover, para que un modo generico no toque lo que el overlay escribe en
+/// el panel (una altura, un rumbo, un reloj, la raya que lo separa): hasta `GAP` celdas antes de la
+/// primera capa que hay a la derecha de las celdas marca (`{##1a17NN}`, las que usan los shaders
+/// para ubicarse), o antes de la primera que hay debajo. Una por juego de marcas: `ART_1A` (el cover ancho) y `ART_1B` (el angosto), en
+/// celdas desde la marca 1 (izquierda, arriba, derecha, abajo). `ART_ANY`, sin marcas a la vista: a la
+/// izquierda de la capa que este mas a la izquierda (sin contar la columna 1), desde el principio de
+/// la grilla. Sin capas al costado no hay limite: todo es dibujo.
+fn art_of(cover: Option<&J>) -> String {
+    const FAR: i64 = 1000;
+    // La raya o el borde que un overlay dibuja junto al panel es del panel.
+    const GAP: i64 = 2;
+    let layers = cover.and_then(|c| c.get("layers")).and_then(J::as_array).map(Vec::as_slice).unwrap_or_default();
+    // (columna, fila, desde, hasta, marca: (0x1a o 0x1b, su numero)) de cada capa con `at` positivo.
+    type Layer = (i64, i64, [i64; 2], [i64; 2], Option<(u8, i64)>);
+    let pair = |l: &J, k: &str, or: [i64; 2]| match l.get(k).and_then(J::as_array).map(Vec::as_slice) {
+        Some([a, b]) => [a.as_i64().unwrap_or(or[0]), b.as_i64().unwrap_or(or[1])],
+        _ => or,
+    };
+    let mark = |l: &J| -> Option<(u8, i64)> {
+        let t = match l.get("text")? {
+            J::Array(a) => a.first()?.as_str()?,
+            J::String(s) => s.as_str(),
+            _ => return None,
+        };
+        let h = t.trim_start().strip_prefix("{##")?.get(..6)?;
+        let v = u32::from_str_radix(h, 16).ok()?;
+        let (r, g, b) = ((v >> 16) as u8, (v >> 8) as u8, (v & 0xFF) as i64);
+        (matches!(r, 0x1a | 0x1b) && g == 0x17 && (1..=40).contains(&b)).then_some((r, b))
+    };
+    let all: Vec<Layer> = layers
+        .iter()
+        .filter(|l| l.get("type").and_then(J::as_str) != Some("image"))
+        .filter_map(|l| {
+            let [c, r] = pair(l, "at", [1, 1]);
+            (c >= 1 && r >= 1).then(|| (c, r, pair(l, "from", [0, 0]), pair(l, "upto", [FAR, FAR]), mark(l)))
+        })
+        .collect();
+    let together = |a: &Layer, b: &Layer| (0..2).all(|i| a.2[i].max(b.2[i]) <= a.3[i].min(b.3[i]));
+    let mut out = String::new();
+    for kind in [0x1a, 0x1b] {
+        let Some(m) = all.iter().find(|l| l.4.is_some_and(|k| k.0 == kind)) else { continue };
+        let row1 = m.1 - (m.4.map_or(1, |k| k.1) - 1);
+        let side: Vec<&Layer> = all.iter().filter(|l| l.4.is_none() && together(m, l)).collect();
+        let (Some(left), Some(top)) = (side.iter().map(|l| l.0).min(), side.iter().map(|l| l.1).min()) else { continue };
+        let r = if left > m.0 {
+            [0, -FAR, (left - m.0 - GAP).max(1), FAR]
+        } else if top > row1 {
+            [-FAR, -FAR, FAR, (top - row1 - GAP).max(1)]
+        } else {
+            continue;
+        };
+        let _ = writeln!(out, "#define ART_{kind:X} float4({}, {}, {}, {})", r[0], r[1], r[2], r[3]);
+    }
+    if let Some(left) = all.iter().filter(|l| l.4.is_none() && l.0 > 1).map(|l| l.0).min() {
+        let _ = writeln!(out, "#define ART_ANY float4(0, -{FAR}, {}, {FAR})", (left - 1 - GAP).max(1));
+    }
+    out
+}
+
+/// Los modos propios de un diseño (clave y nombre, en orden) y el de fabrica. Lo lee settings en cada
+/// cuadro: se guarda el ultimo mientras el archivo no cambie.
+pub fn modes_of(dir: &Path) -> (Vec<(String, String)>, String) {
+    type Seen = (PathBuf, Option<std::time::SystemTime>, (Vec<(String, String)>, String));
+    static LAST: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let at = std::fs::metadata(dir.join(FILE)).and_then(|m| m.modified()).ok();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((d, t, v)) = last.as_ref() {
+        if d == dir && *t == at && at.is_some() {
+            return v.clone();
+        }
+    }
+    let v = read_modes(dir);
+    *last = Some((dir.to_path_buf(), at, v.clone()));
+    v
+}
+
+/// El nombre de un modo en settings: el que le da el diseño, o el de uno generico.
+pub fn mode_label(dir: Option<&Path>, mode: &str) -> String {
+    let (own, default) = dir.map(modes_of).unwrap_or_default();
+    let name = |k: &str| own.iter().find(|m| m.0 == k).map(|m| m.1.clone()).or_else(|| GENERIC.iter().find(|g| g.0 == k).map(|g| g.1.to_string()));
+    match mode {
+        "" | "default" => match name(&default) {
+            Some(n) => format!("Default ({n})"),
+            None => "Default".into(),
+        },
+        m => name(m).unwrap_or_else(|| m.to_string()),
+    }
+}
+
+fn read_modes(dir: &Path) -> (Vec<(String, String)>, String) {
+    let Ok(J::Object(root)) = std::fs::read_to_string(dir.join(FILE)).map_err(|_| ()).and_then(|t| serde_json::from_str::<J>(t.trim_start_matches('\u{feff}')).map_err(|_| ())) else {
+        return (Vec::new(), String::new());
+    };
+    let list: Vec<(String, String)> = root
+        .get("modes")
+        .and_then(J::as_object)
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.get("label").and_then(J::as_str).unwrap_or(k).to_string())).collect())
+        .unwrap_or_default();
+    let default = default_mode(&root);
+    (list, default)
+}
+
+/// El modo de fabrica: `"mode"`, o el primero de `"modes"`.
+fn default_mode(root: &Map<String, J>) -> String {
+    let modes = root.get("modes").and_then(J::as_object);
+    root.get("mode")
+        .and_then(J::as_str)
+        .filter(|m| modes.is_some_and(|x| x.contains_key(*m)) || GENERIC.iter().any(|g| g.0 == *m))
+        .map(str::to_string)
+        .or_else(|| modes.and_then(|m| m.keys().next().cloned()))
+        .unwrap_or_default()
+}
+
+/// El modo que va con el diseño `name` segun la config: el que recuerda ese diseño
+/// (`[cover.render_by_design]`), o `[cover] render`. Vacio: el de fabrica del diseño.
+pub fn mode_for(cfg: &Config, name: &str) -> String {
+    let name = name.trim();
+    let own = cfg.cover.render_by_design.entries().iter().find(|(k, _)| k.trim().eq_ignore_ascii_case(name)).and_then(|(_, v)| v.as_str());
+    own.unwrap_or(&cfg.cover.render).trim().to_lowercase()
+}
+
+/// Junta `patch` en `into` como un JSON merge patch (RFC 7396): las tablas se juntan clave por clave,
+/// `null` borra y lo demas (listas incluidas) reemplaza.
+fn merge(into: &mut Map<String, J>, patch: &Map<String, J>) {
+    for (k, v) in patch {
+        match (into.get_mut(k), v) {
+            (_, J::Null) => drop(into.remove(k)),
+            (Some(J::Object(a)), J::Object(b)) => merge(a, b),
+            _ => drop(into.insert(k.clone(), v.clone())),
+        }
+    }
+}
+
+/// Lo que un modo cambia del diseño: todo menos lo suyo (`label`, `from`, `render`).
+const MODE_OWN: [&str; 3] = ["label", "from", "render"];
+
+/// Aplica el modo `want` a `root` (y le saca `modes` y `mode`). Devuelve el modo que quedo y lo que
+/// pide de pasada generica (`"ascii"`, o el `"render"` del modo, sin leer: sus colores pueden ser
+/// del modo); los problemas, en `issues`.
+fn apply_mode(root: &mut Map<String, J>, want: &str, issues: &mut Vec<Issue>) -> (String, Option<(String, J)>) {
+    let modes = match root.remove("modes") {
+        Some(J::Object(m)) => m,
+        None | Some(J::Null) => Map::new(),
+        Some(_) => {
+            issues.push(Issue { at: "modes".into(), text: "expected an object { \"name\": { \"label\", ... } }".into(), error: true });
+            Map::new()
+        }
+    };
+    let mut fake = root.clone();
+    fake.insert("modes".into(), J::Object(modes.clone()));
+    let default = default_mode(&fake);
+    if let Some(m) = root.remove("mode") {
+        if !m.as_str().is_some_and(|m| modes.contains_key(m) || Post::generic(m).is_some() || m == "original") {
+            issues.push(Issue { at: "mode".into(), text: format!("{m} is not one of \"modes\" (nor original, ascii, dither, dots)"), error: false });
+        }
+    }
+    // El modo propio que redibujan los genericos (el realista es mejor fuente que uno de letras).
+    let under = match root.remove("generic") {
+        None | Some(J::Null) => default.clone(),
+        Some(J::String(g)) if modes.contains_key(&g) => g,
+        Some(g) => {
+            issues.push(Issue { at: "generic".into(), text: format!("{g} is not one of \"modes\""), error: false });
+            default.clone()
+        }
+    };
+    let want = want.trim();
+    let generic = |n: &str| GENERIC.iter().any(|(k, _, _)| *k == n);
+    let name = if want.is_empty() || want == "default" {
+        default.clone()
+    } else if modes.contains_key(want) || generic(want) {
+        want.to_string()
+    } else {
+        let mut all: Vec<&str> = modes.keys().map(String::as_str).collect();
+        all.extend(GENERIC.iter().map(|(k, _, _)| *k).filter(|k| !modes.contains_key(*k)));
+        issues.push(Issue { at: "render".into(), text: format!("no mode {want:?} (here: {}): the default is used", all.join(", ")), error: false });
+        default.clone()
+    };
+    // Un modo generico sin modo propio con ese nombre va sobre el de fabrica.
+    let (own, mut post) = match modes.get(&name) {
+        Some(_) => (name.clone(), None),
+        None if name.is_empty() => (String::new(), None),
+        None => (under.clone(), Some(("render".to_string(), J::String(name.clone())))),
+    };
+    if let Some(m) = modes.get(&own) {
+        let at = format!("modes.{own}");
+        let Some(m) = m.as_object() else {
+            issues.push(Issue { at, text: "expected an object { }".into(), error: true });
+            return (name, post);
+        };
+        // `from`: primero lo de otro modo (uno solo, sin cadenas).
+        if let Some(f) = m.get("from") {
+            match f.as_str().and_then(|f| modes.get(f)).and_then(J::as_object) {
+                Some(base) if f.as_str() != Some(own.as_str()) => merge(root, &strip(base)),
+                _ => issues.push(Issue { at: format!("{at}.from"), text: format!("{f} is not another of \"modes\""), error: true }),
+            }
+        }
+        merge(root, &strip(m));
+        // El suyo, salvo que se haya pedido uno generico encima.
+        if let (Some(r), true) = (m.get("render").filter(|r| !r.is_null()), post.is_none()) {
+            post = Some((format!("{at}.render"), r.clone()));
+        }
+        if m.get("label").is_some_and(|l| !l.is_string()) {
+            issues.push(Issue { at: format!("{at}.label"), text: "expected a text".into(), error: false });
+        }
+    }
+    (name, post)
+}
+
+/// Un modo sin sus claves propias: lo que se junta con el diseño.
+fn strip(m: &Map<String, J>) -> Map<String, J> {
+    m.iter().filter(|(k, _)| !MODE_OWN.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// `"render"` de un modo: `"ascii"` o `{ "type": "ascii", "tint": "gold", "size": 2, "levels": 4 }`.
+fn post_of(v: &J, d: &Design) -> Result<Option<Post>, String> {
+    const WANT: &str = "original, ascii, dither, dots, or { \"type\", \"tint\", \"size\", \"levels\" }";
+    let (name, o) = match v {
+        J::String(s) => (s.as_str(), None),
+        J::Object(o) => (o.get("type").and_then(J::as_str).ok_or_else(|| format!("expected {WANT}"))?, Some(o)),
+        _ => return Err(format!("expected {WANT}")),
+    };
+    if name == "original" {
+        return Ok(None);
+    }
+    let mut p = Post::generic(name).ok_or_else(|| format!("{name:?}: expected {WANT}"))?;
+    if let Some(o) = o {
+        for (k, v) in o {
+            match k.as_str() {
+                "type" => {}
+                "tint" => p.tint = Some(d.color(v).ok_or_else(|| format!("tint: {v} is not a color"))?),
+                "size" => p.size = v.as_f64().filter(|n| (0.5..=8.0).contains(n)).ok_or("size: expected a number from 0.5 to 8")?,
+                "levels" => p.levels = v.as_u64().filter(|n| *n == 0 || (2..=8).contains(n)).ok_or("levels: expected 0 (the scheme's 16 colors) or 2 to 8")? as u32,
+                k if k.starts_with(['$', '_']) => {}
+                k => return Err(format!("unknown key {k} (here: type, tint, size, levels)")),
+            }
+        }
+    }
+    Ok(Some(p))
 }
 
 /// La carpeta de los diseños.
@@ -223,18 +537,28 @@ impl<'a> Obj<'a> {
 }
 
 impl Design {
-    /// Lee el diseño de `dir`. `pal`: los colores de la terminal, para los que dependen de ella.
+    /// Lee el diseño de `dir` en su modo de fabrica. `pal`: los colores de la terminal, para los que
+    /// dependen de ella.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load(dir: &Path, pal: &Palette) -> Result<(Design, Vec<Issue>), Issue> {
+        Self::load_mode(dir, pal, "")
+    }
+
+    /// Lee el diseño en el modo `mode` (uno de sus `modes` o de `GENERIC`; vacio o uno que no tiene:
+    /// el de fabrica, con un aviso).
+    pub fn load_mode(dir: &Path, pal: &Palette, mode: &str) -> Result<(Design, Vec<Issue>), Issue> {
         let path = dir.join(FILE);
         let text = std::fs::read_to_string(&path).map_err(|e| Issue { at: String::new(), text: format!("{}: {e}", path.display()), error: true })?;
         let root: J = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| {
             let m = e.to_string();
             Issue { at: format!("{FILE}:{}:{}", e.line(), e.column()), text: m.split(" at line ").next().unwrap_or(&m).to_string(), error: true }
         })?;
-        let J::Object(root) = root else { return Err(Issue { at: FILE.into(), text: "expected an object { }".into(), error: true }) };
+        let J::Object(mut root) = root else { return Err(Issue { at: FILE.into(), text: "expected an object { }".into(), error: true }) };
+        let mut found = Vec::new();
+        let (mode, post) = apply_mode(&mut root, mode, &mut found);
         let key = if !root.contains_key(KEY) && root.contains_key(OLD_KEY) { OLD_KEY } else { KEY };
-        let mut d = Design { dir: dir.to_path_buf(), root, stamp: stamp(dir), key, colors: HashMap::new(), pal: pal.clone() };
-        let issues = RefCell::new(Vec::new());
+        let mut d = Design { dir: dir.to_path_buf(), root, stamp: stamp(dir), key, colors: HashMap::new(), pal: pal.clone(), mode, post: None };
+        let issues = RefCell::new(found);
         {
             let root = d.root.clone();
             let top = Obj::new(&root, "", &issues);
@@ -257,6 +581,12 @@ impl Design {
                 }
             }
             top.done();
+        }
+        if let Some((at, v)) = post {
+            match post_of(&v, &d) {
+                Ok(p) => d.post = p.map(|p| Post { art: art_of(d.cover()), ..p }),
+                Err(e) => issues.borrow_mut().push(Issue { at, text: e, error: true }),
+            }
         }
         Ok((d, issues.into_inner()))
     }
@@ -386,7 +716,10 @@ impl Design {
         let tint = o.want("tint", "a color", |v| self.color(v));
         let speed = o.num("speed", 1.0, 0.1, 4.0);
         let still = o.flag("still", false);
-        let cfg = self.style(o);
+        let mut cfg = self.style(o);
+        if let Some(p) = &self.post {
+            p.restyle(&mut cfg);
+        }
         let fit = match cfg.cover_media.fit.or(cs::Fit::Contain) {
             cs::Fit::Contain => Fit::Contain,
             cs::Fit::Cover => Fit::Cover,
@@ -845,7 +1178,7 @@ pub fn compose(w: &Want, art: &mut Art) -> Option<Vec<u8>> {
     let Some(dir) = find(name) else {
         return say(vec![format!("Cover: no design {name:?} in {}.", home().unwrap_or_default().display())]);
     };
-    let (d, mut issues) = match Design::load(&dir, &w.pal) {
+    let (d, mut issues) = match Design::load_mode(&dir, &w.pal, &mode_for(&w.cfg, name)) {
         Ok(x) => x,
         Err(e) => return say(vec![format!("Cover {name}: {e}")]),
     };
@@ -861,7 +1194,7 @@ pub fn compose(w: &Want, art: &mut Art) -> Option<Vec<u8>> {
 
 /// La ventana mas chica en la que se ve el diseño de `cfg`, y si tiene cover (para la vista previa).
 pub fn glance(cfg: &Config, pal: &Palette) -> ((u16, u16), bool) {
-    let Some((d, _)) = find(&cfg.cover.design).and_then(|dir| Design::load(&dir, pal).ok()) else { return ((0, 0), true) };
+    let Some((d, _)) = find(&cfg.cover.design).and_then(|dir| Design::load_mode(&dir, pal, &mode_for(cfg, &cfg.cover.design)).ok()) else { return ((0, 0), true) };
     let Some(s) = d.cover() else { return ((0, 0), false) };
     let n = |i: usize| s.get("min").and_then(|m| m.get(i)).and_then(J::as_u64).map_or(0, |n| n.min(400) as u16);
     ((n(0), n(1)), true)
@@ -925,7 +1258,19 @@ pub fn overlays(d: &Design) -> (Vec<OverlayLayer>, Vec<Issue>) {
             Err(e) => o.issue("shader", e, true),
         }
     }
+    // El modo generico (ASCII, dither, puntos): una pasada mas que redibuja lo que cambiaron las de
+    // arriba. Sin overlay no hay nada que redibujar (las imagenes del cover van con su estilo).
+    if let (Some(p), false) = (&d.post, out.is_empty()) {
+        out.push(post_layer(p));
+    }
     (out, issues.into_inner())
+}
+
+/// La pasada de un modo generico (shaders/design/render.hlsl).
+pub fn post_layer(p: &Post) -> OverlayLayer {
+    let code = Code { name: "render.hlsl".into(), text: fx::RENDER.into(), params: p.params() };
+    // Sin cuadros propios: va al ritmo de las de arriba.
+    OverlayLayer { code, files: Vec::new(), fps: 1, state: 1, pause: false, audio: false }
 }
 
 #[cfg(test)]
@@ -1080,6 +1425,124 @@ mod tests {
             assert!(i.is_empty(), "{:?}: {i:#?}", d.file_name());
             super::super::overlay::build(&x).map(|_| ()).unwrap();
         }
+    }
+
+    /// Los modos: el de fabrica, uno propio (que cambia overlay, colores y capas), `from`, uno que no
+    /// existe (aviso y el de fabrica) y los genericos sobre `"generic"`.
+    #[test]
+    fn render_modes() {
+        let j = r##"{"name": "x", "colors": {"ink": "#ff0000"},
+            "cover": {"layers": [{"text": "base", "color": "ink"}]},
+            "overlay": {"shader": "a.hlsl", "params": {"K": 1}},
+            "mode": "dots", "generic": "hd",
+            "modes": {
+                "hd": {"label": "HD", "colors": {"ink": "#00ff00"}, "overlay": {"shader": "b.hlsl", "params": {"K": null}},
+                       "cover": {"layers": [{"text": "real", "color": "ink"}]}},
+                "dots": {"label": "Dots"},
+                "mono": {"label": "Mono", "from": "hd", "render": {"type": "ascii", "tint": "ink", "size": 2}}}}"##;
+        let d = folder("modes", j);
+        std::fs::write(d.join("a.hlsl"), "float4 overlay(float2 px) { return term(px); }").unwrap();
+        std::fs::write(d.join("b.hlsl"), "float4 overlay(float2 px) { return term(px) * 0.5; }").unwrap();
+        let load = |m: &str| Design::load_mode(&d, &pal(), m).map_err(|e| e.to_string()).unwrap();
+        let shader = |x: &Design| overlays(x).0.iter().map(|l| l.code.name.clone()).collect::<Vec<_>>();
+
+        let (x, i) = load("");
+        assert!(i.is_empty(), "{i:?}");
+        assert_eq!((x.mode.as_str(), x.post.clone(), shader(&x)), ("dots", None, vec!["a.hlsl".to_string()]));
+        assert_eq!(modes_of(&d), (vec![("hd".into(), "HD".into()), ("dots".into(), "Dots".into()), ("mono".into(), "Mono".into())], "dots".into()));
+
+        let (x, i) = load("hd");
+        assert!(i.is_empty(), "{i:?}");
+        assert_eq!(shader(&x), ["b.hlsl"]);
+        assert_eq!(overlays(&x).0[0].code.params, "");
+        assert_eq!(x.colors["ink"], 0x00ff00);
+        assert!(x.cover().unwrap().to_string().contains("real"));
+
+        // `from`: lo de hd, y su propia pasada (ASCII de un color, el del modo de donde viene).
+        let (x, i) = load("mono");
+        assert!(i.is_empty(), "{i:?}");
+        assert_eq!(x.post, Some(Post { kind: 1, tint: Some(0x00ff00), size: 2.0, levels: 5, art: String::new() }));
+        assert_eq!(shader(&x), ["b.hlsl", "render.hlsl"]);
+
+        // Uno generico: sobre `"generic"` (hd), con su pasada al final.
+        let (x, i) = load("dither");
+        assert!(i.is_empty(), "{i:?}");
+        assert_eq!((x.mode.as_str(), x.post.as_ref().map(|p| p.kind)), ("dither", Some(2)));
+        assert_eq!(shader(&x), ["b.hlsl", "render.hlsl"]);
+        assert!(overlays(&x).0[1].code.params.contains("#define MODE 2"));
+        let (x, _) = load("original");
+        assert_eq!((x.post.clone(), shader(&x)), (None, vec!["b.hlsl".to_string()]));
+
+        // Uno que no hay: el de fabrica, con un aviso (no un error).
+        let (x, i) = load("nope");
+        assert_eq!(x.mode, "dots");
+        assert!(i.len() == 1 && !i[0].error && i[0].to_string().starts_with("render: no mode \"nope\""), "{i:?}");
+        let _ = std::fs::remove_dir_all(&d);
+
+        // Sin modos: ninguno pedido no es un error; uno generico agrega su pasada.
+        let d = folder("modes-none", r##"{"overlay": {"shader": "a.hlsl"}}"##);
+        std::fs::write(d.join("a.hlsl"), "float4 overlay(float2 px) { return term(px); }").unwrap();
+        let (x, i) = Design::load_mode(&d, &pal(), "").map_err(|e| e.to_string()).unwrap();
+        assert!(i.is_empty() && x.post.is_none() && x.mode.is_empty(), "{i:?}");
+        let (x, i) = Design::load_mode(&d, &pal(), "dots").map_err(|e| e.to_string()).unwrap();
+        assert!(i.is_empty(), "{i:?}");
+        let layers = overlays(&x).0;
+        assert_eq!(layers.len(), 2);
+        super::super::overlay::compile(&layers[1]).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+
+        // Los tres genericos compilan.
+        for (m, _, _) in GENERIC {
+            if let Some(p) = Post::generic(m) {
+                super::super::overlay::compile(&post_layer(&p)).unwrap();
+            }
+        }
+        for p in [Post { kind: 2, tint: None, size: 1.0, levels: 0, art: String::new() }, Post { kind: 2, tint: Some(0xffffff), size: 1.0, levels: 5, art: String::new() }, Post { kind: 3, tint: Some(0xff0000), size: 2.0, levels: 5, art: String::new() }] {
+            super::super::overlay::compile(&post_layer(&p)).unwrap();
+        }
+    }
+
+    /// El dibujo de un modo generico termina 2 celdas antes del panel: uno por juego de marcas, y el de
+    /// sin marcas a la izquierda de todo. Sin capas al costado no hay limite.
+    #[test]
+    fn art_leaves_the_panel() {
+        let j: J = serde_json::from_str(
+            r##"{"layers": [
+                {"at": [1, 1], "text": ["{##1a1701}█", "{##1a1702}█"], "from": [162, 0]},
+                {"at": [1, 3], "text": ["{##1b1703}█"], "upto": [161, 1000]},
+                {"type": "big", "at": [111, 2], "text": "12:00", "from": [162, 0]},
+                {"at": [110, 15], "text": "log", "from": [162, 0]},
+                {"at": [69, 2], "text": "12:00", "upto": [161, 1000]},
+                {"at": [-20, 1], "text": "far right"}]}"##,
+        )
+        .unwrap();
+        let a = art_of(Some(&j));
+        assert_eq!(a, "#define ART_1A float4(0, -1000, 107, 1000)\n#define ART_1B float4(0, -1000, 66, 1000)\n#define ART_ANY float4(0, -1000, 66, 1000)\n");
+        // El panel abajo del dibujo: hasta 2 filas antes de la suya (desde la marca 1, 2 filas arriba).
+        let j: J = serde_json::from_str(r##"{"layers": [{"at": [1, 3], "text": ["{##1a1703}█"]}, {"at": [1, 30], "text": "log"}]}"##).unwrap();
+        assert!(art_of(Some(&j)).starts_with("#define ART_1A float4(-1000, -1000, 1000, 27)\n"));
+        assert_eq!(art_of(Some(&serde_json::from_str::<J>(r#"{"layers": [{"at": [1, 1], "text": "solo"}]}"#).unwrap())), "");
+        assert_eq!(art_of(None), "");
+        let p = Post { art: a, ..Post::generic("ascii").unwrap() };
+        super::super::overlay::compile(&post_layer(&p)).unwrap();
+    }
+
+    /// Cada diseño recuerda su modo; sin eso, el de `[cover] render`.
+    #[test]
+    fn each_design_remembers_its_mode() {
+        let mut c = Config::default();
+        assert_eq!(mode_for(&c, "sailboat"), "");
+        c.cover.render = "Dots".into();
+        c.cover.render_by_design.set_entry("Sailboat", crate::config::schema::Value::Str("hd".into()));
+        assert_eq!((mode_for(&c, "sailboat").as_str(), mode_for(&c, "eye").as_str()), ("hd", "dots"));
+    }
+
+    #[test]
+    fn merge_patch() {
+        let mut a: Map<String, J> = serde_json::from_str(r#"{"a": {"b": 1, "c": [1, 2]}, "d": 1}"#).unwrap();
+        let p: Map<String, J> = serde_json::from_str(r#"{"a": {"b": null, "c": [3]}, "d": {"e": 2}}"#).unwrap();
+        merge(&mut a, &p);
+        assert_eq!(J::Object(a), serde_json::json!({"a": {"c": [3]}, "d": {"e": 2}}));
     }
 
     #[test]

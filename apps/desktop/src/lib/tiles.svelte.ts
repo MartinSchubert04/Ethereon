@@ -119,6 +119,7 @@ function tile(t: TermTab) {
     local: t.local,
     cwd: t.cwd,
     engine: t.engine,
+    ethermSettings: t.ethermSettings,
     eid: t.eid,
     title: t.title,
     alive: t.alive,
@@ -138,7 +139,7 @@ function tile(t: TermTab) {
 /** Un panel nuevo que se queda con la terminal de `m` (la misma, viva). Si `m` no tiene
  *  terminal en esta ventana, retoma su sesion desde el backend. */
 async function successor(m: TermTab): Promise<TermTab> {
-  const next: TermTab = { key: newKey(), host: m.host, local: m.local, cwd: m.cwd, engine: m.engine, eid: m.eid, title: m.title, alive: m.alive, sid: m.sid, highlight: m.highlight };
+  const next: TermTab = { key: newKey(), host: m.host, local: m.local, cwd: m.cwd, engine: m.engine, ethermSettings: m.ethermSettings, eid: m.eid, title: m.title, alive: m.alive, sid: m.sid, highlight: m.highlight };
   m.moving = true;
   // Las aprobaciones no tienen sesion: alcanza con un panel nuevo.
   if (m.approvals) return { ...next, approvals: true, sid: undefined, alive: true };
@@ -271,6 +272,7 @@ function untile(t: TermTab, m: TermTab) {
   t.local = m.local;
   t.cwd = m.cwd;
   t.engine = m.engine;
+  t.ethermSettings = m.ethermSettings;
   t.eid = m.eid;
   t.title = m.title;
   t.alive = m.alive;

@@ -2,7 +2,7 @@
   import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
   import { open, save } from "@tauri-apps/plugin-dialog";
   import { api, errText, type ExportFormat, type OpenIn, type Settings, type SettingsFile } from "../lib/api";
-  import { app, attempt, toast } from "../lib/state.svelte";
+  import { app, attempt, openEthermSettings, toast } from "../lib/state.svelte";
   import KeyBinds from "../components/KeyBinds.svelte";
   import { comboOf, matches, prefs, prefsExport, prefsImport, pretty } from "../lib/prefs.svelte";
   import Select from "../components/Select.svelte";
@@ -571,8 +571,8 @@
             </span>
           </div>
           <div class="field">Etherm settings
-            <div><button class="btn" onclick={() => attempt(() => api.ethermSettings())}><SlidersHorizontal size={14} />Open Etherm settings</button></div>
-            <span class="hint">Opens in its own window. Changes apply to the Etherm tabs right away. Ctrl , inside an Etherm tab opens them too.</span>
+            <div><button class="btn" onclick={() => openEthermSettings()}><SlidersHorizontal size={14} />Open Etherm settings</button></div>
+            <span class="hint">Opens in a new tab. Changes apply to the Etherm tabs right away. Ctrl , inside an Etherm tab opens them too.</span>
           </div>
         </div>
         <div class="faint small ellipsis" title={etherm.path}>{etherm.path}</div>

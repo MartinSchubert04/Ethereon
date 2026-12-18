@@ -3,7 +3,7 @@
   // de Windows) y a la vez la tira de pestañas. Se arrastra desde cualquier hueco y doble
   // clic maximiza (data-tauri-drag-region).
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { ArrowDownToLine, Bell, Copy, FolderOpen, Inbox, Layers, Lock, LayoutGrid, Menu, Minus, Plus, Square, SquareTerminal, X } from "@lucide/svelte";
+  import { ArrowDownToLine, Bell, Copy, FolderOpen, Inbox, Layers, Lock, LayoutGrid, Menu, Minus, Plus, SlidersHorizontal, Square, SquareTerminal, X } from "@lucide/svelte";
   import { moveTab, otherWindows, windowAtCursor } from "../lib/windows";
   import { invoke } from "@tauri-apps/api/core";
   import { api, type Host } from "../lib/api";
@@ -368,7 +368,7 @@
           onauxclick={(e) => e.button === 1 && closeTab(t.key)}
         >
           <span class="dot" class:dead={!t.alive}>
-            {#if t.layout}<LayoutGrid size={14} />{:else if t.members}<Layers size={14} />{:else if t.sftp}<FolderOpen size={14} />{:else if t.approvals}<Inbox size={14} />{:else if t.local}<Logo id={prefs.term.shellIcons[t.local] ?? "terminal"} size={14} />{:else}<Logo id={hostIcon(app.snap?.hosts.find((h) => h.name === t.host))} size={14} />{/if}
+            {#if t.layout}<LayoutGrid size={14} />{:else if t.members}<Layers size={14} />{:else if t.sftp}<FolderOpen size={14} />{:else if t.approvals}<Inbox size={14} />{:else if t.ethermSettings}<SlidersHorizontal size={14} />{:else if t.local}<Logo id={prefs.term.shellIcons[t.local] ?? "terminal"} size={14} />{:else}<Logo id={hostIcon(app.snap?.hosts.find((h) => h.name === t.host))} size={14} />{/if}
           </span>
           {#if !t.collapsed}
             <span class="label ellipsis"><Scramble text={t.title} /></span>

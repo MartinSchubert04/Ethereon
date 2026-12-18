@@ -193,17 +193,33 @@ pub struct Shown {
 
 /// Las opciones de texto que se eligen de una lista que cambia (perfiles, diseños).
 pub fn picks(key: &str) -> bool {
-    matches!(key, "profiles.default" | "cover.design" | "cover.overlay")
+    matches!(key, "profiles.default" | "cover.design" | "cover.overlay" | "cover.render")
 }
 
-/// Elegir un diseño es usarlo: el preset pasa a ser ese (y sacarlo lo deja en `auto`).
+/// Elegir un diseño es usarlo: el preset pasa a ser ese (y sacarlo lo deja en `auto`), con el modo de
+/// render que tenia ese diseño. Elegir un modo lo recuerda para el diseño que se ve
+/// (`[cover.render_by_design]`), asi cada uno vuelve con el suyo.
 fn follow_design(key: &str, c: &mut Config) {
     use config::sections::cover::Preset;
+    let name = c.cover.design.trim().to_string();
     if key == "cover.design" {
         if !c.cover.design.is_empty() {
             c.cover.preset = Preset::Design;
         } else if c.cover.preset == Preset::Design {
             c.cover.preset = Preset::Auto;
+        }
+        let own = c.cover.render_by_design.entries().iter().find(|(k, _)| k.trim().eq_ignore_ascii_case(&name)).and_then(|(_, v)| v.as_str().map(str::to_string));
+        c.cover.render = own.unwrap_or_default();
+    }
+    if key == "cover.render" && !name.is_empty() {
+        let mode = c.cover.render.trim().to_string();
+        let map = &mut c.cover.render_by_design;
+        let had: Vec<String> = map.entries().iter().filter(|(k, _)| k.trim().eq_ignore_ascii_case(&name)).map(|(k, _)| k.clone()).collect();
+        for k in had {
+            map.remove_entry(&k);
+        }
+        if !mode.is_empty() {
+            map.set_entry(&name, Value::Str(mode));
         }
     }
 }
@@ -676,6 +692,12 @@ impl App {
             self.save_now();
         }
         drop(d);
+        // El panel de settings de Ethereon: se oculta (no se ve la shell de abajo) y Ethereon cierra
+        // la pestaña con `exit`, como cuando termina una shell.
+        if let Some(e) = self.embed.as_ref().filter(|_| self.settings_only) {
+            crate::embed::settings_done(e.id, self.hwnd);
+            return;
+        }
         // `etherm --settings`: la ventana era solo para esto.
         if self.settings_only {
             winplace::remember(self.hwnd);
@@ -749,6 +771,10 @@ impl App {
     /// El valor de una fila (con `auto` resuelto si hace falta para un deslizador).
     fn row_value(&mut self, target: &Target) -> Option<Value> {
         let cfg = self.base_cfg();
+        // Render: el del diseño que se ve (el que recuerda, o el de todos).
+        if target.setting().key == "cover.render" {
+            return Some(Value::Str(crate::cover::design::mode_for(&cfg, &cfg.cover.design)));
+        }
         target.get(&cfg)
     }
 
@@ -1737,6 +1763,22 @@ impl App {
             Kind::Text if target.setting().key == "profiles.default" => {
                 let cfg = self.base_cfg();
                 crate::pty::profiles(&cfg).into_iter().map(|p| item(Value::Str(p.id.clone()), p.name, p.id)).collect()
+            }
+            // Los modos de render del diseño elegido: los suyos y los que andan con todos.
+            Kind::Text if target.setting().key == "cover.render" => {
+                let cfg = self.base_cfg();
+                let dir = crate::cover::design::find(&cfg.cover.design);
+                let (own, _) = dir.as_deref().map(crate::cover::design::modes_of).unwrap_or_default();
+                let mut out = vec![item(Value::Str(String::new()), crate::cover::design::mode_label(dir.as_deref(), ""), "the design's".into())];
+                out.extend(own.iter().map(|(k, l)| item(Value::Str(k.clone()), l.clone(), "this design's".into())));
+                for (k, l, h) in crate::cover::design::GENERIC {
+                    // Original es el de fabrica de un diseño con modos propios; uno propio con el mismo nombre gana.
+                    if own.iter().any(|m| m.0 == k) || (k == "original" && !own.is_empty()) {
+                        continue;
+                    }
+                    out.push(item(Value::Str(k.to_string()), l.to_string(), h.to_string()));
+                }
+                out
             }
             // Los diseños que hay en su carpeta.
             Kind::Text if picks(target.setting().key) => {
@@ -2864,6 +2906,27 @@ fn hotkey_text(vk: u16, m: Mods) -> String {
 mod tests {
     use super::*;
     use rows::Seg;
+
+    /// Elegir un modo lo recuerda para ese diseño; volver a un diseño trae el suyo (o el de fabrica).
+    #[test]
+    fn render_follows_the_design() {
+        let mut c = Config::default();
+        c.cover.design = "sailboat".into();
+        follow_design("cover.design", &mut c);
+        c.cover.render = "hd".into();
+        follow_design("cover.render", &mut c);
+        assert_eq!(crate::cover::design::mode_for(&c, "sailboat"), "hd");
+        c.cover.design = "eye".into();
+        follow_design("cover.design", &mut c);
+        assert_eq!((c.cover.render.as_str(), crate::cover::design::mode_for(&c, "eye").as_str()), ("", ""));
+        c.cover.design = "sailboat".into();
+        follow_design("cover.design", &mut c);
+        assert_eq!(c.cover.render, "hd");
+        // Default: lo olvida.
+        c.cover.render = String::new();
+        follow_design("cover.render", &mut c);
+        assert!(c.cover.render_by_design.entries().is_empty());
+    }
 
     #[test]
     fn posh_colors() {

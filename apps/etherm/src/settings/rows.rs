@@ -448,6 +448,8 @@ fn rows_of(s: &'static Setting, cfg: &Config, keymap: &keys::Keymap, open: &Hash
                 out.push(Row::new(RowKind::Note, p.clone(), "", 0));
             }
         }
+        // Lo escribe la fila Render (settings/mod.rs, `follow_design`): no tiene fila propia.
+        ("cover.render_by_design", _) => {}
         // [profile.*]: un elemento por perfil.
         ("profile", _) => {
             for p in crate::pty::profiles(cfg).iter().chain(hidden_profiles(cfg).iter()) {
@@ -845,7 +847,8 @@ mod tests {
         let mut n = 0;
         for s in sections::all() {
             assert!(visible.contains(&s.section), "{} sin seccion en el riel", s.key);
-            if matches!(s.key, "keys" | "profile") {
+            // `cover.render_by_design` lo escribe la fila Render.
+            if matches!(s.key, "keys" | "profile" | "cover.render_by_design") {
                 continue;
             }
             let rows = build(s.section, "", &cfg, &km, &HashSet::new(), &ShellInfo::default());

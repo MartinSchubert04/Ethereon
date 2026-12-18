@@ -33,17 +33,29 @@ use crate::config::schema::Auto;
 use crate::config::sections::cover as cs;
 use crate::config::{Config, Palette};
 
+/// El overlay que va: la carpeta del diseño y su modo de render (`[cover] render`, design.rs).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pick {
+    pub dir: PathBuf,
+    pub mode: String,
+}
+
 /// El diseño cuyo overlay va con esta config. Err: no existe.
-pub fn chosen(cfg: &Config) -> std::result::Result<Option<PathBuf>, String> {
+pub fn chosen(cfg: &Config) -> std::result::Result<Option<Pick>, String> {
     let name = match &cfg.cover.overlay {
-        Auto::Preset if super::fetch::chosen(cfg) == cs::Preset::Design => return Ok(design::find(&cfg.cover.design)),
+        Auto::Preset if super::fetch::chosen(cfg) == cs::Preset::Design => cfg.cover.design.trim(),
         Auto::Preset => return Ok(None),
         Auto::Set(s) => s.trim(),
     };
     if matches!(name, "" | "off" | "none") {
         return Ok(None);
     }
-    design::find(name).map(Some).ok_or_else(|| format!("Overlay: no design {name:?}."))
+    let pick = |dir| Pick { dir, mode: design::mode_for(cfg, name) };
+    match design::find(name) {
+        Some(dir) => Ok(Some(pick(dir))),
+        None if matches!(cfg.cover.overlay, Auto::Preset) => Ok(None),
+        None => Err(format!("Overlay: no design {name:?}.")),
+    }
 }
 
 /// El overlay es el del diseño del cover (el suyo, `auto`, o el mismo por nombre): ve la grilla
@@ -87,9 +99,17 @@ pub fn warm(pal: Palette) {
         }
         for name in design::list() {
             let Some(dir) = design::find(&name) else { continue };
-            let Ok((d, _)) = Design::load(&dir, &pal) else { continue };
-            for layer in design::overlays(&d).0 {
-                let _ = compile(&layer);
+            // Cada uno de sus modos (sin modos: el unico) y los genericos que no tiene (su pasada lleva
+            // donde esta el dibujo de ese diseño).
+            let (modes, _) = design::modes_of(&dir);
+            let mut modes: Vec<String> = if modes.is_empty() { vec![String::new()] } else { modes.into_iter().map(|m| m.0).collect() };
+            let more: Vec<String> = design::GENERIC.iter().map(|g| g.0.to_string()).filter(|g| g != "original" && !modes.contains(g)).collect();
+            modes.extend(more);
+            for m in modes {
+                let Ok((d, _)) = Design::load_mode(&dir, &pal, &m) else { continue };
+                for layer in design::overlays(&d).0 {
+                    let _ = compile(&layer);
+                }
             }
         }
         RUNNING.store(false, Ordering::SeqCst);
@@ -149,13 +169,14 @@ pub fn build(d: &Design) -> std::result::Result<Vec<Built>, String> {
 #[derive(Clone, PartialEq)]
 struct Key {
     dir: PathBuf,
+    mode: String,
     stamp: u64,
     pal: Palette,
 }
 
 impl Key {
-    fn of(dir: PathBuf, pal: &Palette) -> Self {
-        Key { stamp: design::stamp(&dir), dir, pal: pal.clone() }
+    fn of(p: Pick, pal: &Palette) -> Self {
+        Key { stamp: design::stamp(&p.dir), dir: p.dir, mode: p.mode, pal: pal.clone() }
     }
 }
 
@@ -248,7 +269,7 @@ fn peek(dev: &ID3D11Device, key: &Key) -> Option<Ready> {
 }
 
 fn load(key: &Key) -> std::result::Result<Vec<Built>, String> {
-    let (d, issues) = Design::load(&key.dir, &key.pal).map_err(|e| e.to_string())?;
+    let (d, issues) = Design::load_mode(&key.dir, &key.pal, &key.mode).map_err(|e| e.to_string())?;
     match issues.iter().find(|i| i.error) {
         Some(e) => Err(e.to_string()),
         None => build(&d),
@@ -299,14 +320,14 @@ fn obtain(dev: &ID3D11Device, key: &Key) -> std::result::Result<Ready, String> {
 
 /// Deja listo en otro hilo el overlay de `dir` en este dispositivo, antes de que lo pida una pestaña:
 /// al arrancar el host de embed (o la ventana), la primera pestaña lo pone en su primer cuadro.
-pub fn prewarm(dev: &ID3D11Device, dir: PathBuf, pal: Palette) {
+pub fn prewarm(dev: &ID3D11Device, pick: Pick, pal: Palette) {
     let dev = Dev(dev.clone());
     let _ = std::thread::Builder::new().name("overlay-prewarm".into()).spawn(move || {
         unsafe {
             use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
-        let key = Key::of(dir, &pal);
+        let key = Key::of(pick, &pal);
         let _ = obtain(dev.get(), &key);
     });
 }
@@ -338,6 +359,8 @@ struct Target {
 struct Gpu {
     passes: Vec<Pass>,
     consts: ID3D11Buffer,
+    /// Lineal y sin repetir, para los que promedian (render.hlsl).
+    sampler: Option<ID3D11SamplerState>,
     globals: Globals,
     /// La terminal, y entre un shader y otro.
     targets: Vec<Target>,
@@ -443,17 +466,17 @@ impl Overlay {
     /// pestaña o `prewarm` lo dejaron listo) o lo lee y compila en un hilo, que llama a `wake` al
     /// terminar (la ventana vuelve a llamar a `sync` y lo pone). Devuelve algo cuando cambio lo que se
     /// ve: Err, que no anda (queda el de antes, salvo que sea otro diseño).
-    pub fn sync(&mut self, dev: &ID3D11Device, dir: Option<PathBuf>, pal: &Palette, wake: impl Fn() + Send + 'static) -> Option<std::result::Result<(), String>> {
-        let Some(dir) = dir else {
+    pub fn sync(&mut self, dev: &ID3D11Device, pick: Option<Pick>, pal: &Palette, wake: impl Fn() + Send + 'static) -> Option<std::result::Result<(), String>> {
+        let Some(pick) = pick else {
             self.loading = None;
             self.tap = None;
             self.plain = None;
             let had = self.key.take().is_some();
             return (self.gpu.take().is_some() || had).then_some(Ok(()));
         };
-        let key = Key::of(dir, pal);
+        let key = Key::of(pick, pal);
         if self.key.as_ref() != Some(&key) {
-            if self.key.as_ref().is_some_and(|k| k.dir != key.dir) {
+            if self.key.as_ref().is_some_and(|k| k.dir != key.dir || k.mode != key.mode) {
                 self.gpu = None;
                 self.tap = None;
             }
@@ -510,7 +533,8 @@ impl Overlay {
         let fade = self.plain.take().filter(|t| now - t > LATE).map(|_| now);
         crate::trace::mark(if fade.is_some() { "overlay-installed-late" } else { "overlay-installed" });
         let blend = if fade.is_some() { unsafe { fade_blend(dev) } } else { None };
-        self.gpu = Some(Gpu { passes, consts: unsafe { fx::constants(dev)? }, globals, targets: Vec::new(), size: (0, 0), fresh: false, fade, blend });
+        let sampler = unsafe { linear(dev) };
+        self.gpu = Some(Gpu { passes, consts: unsafe { fx::constants(dev)? }, sampler, globals, targets: Vec::new(), size: (0, 0), fresh: false, fade, blend });
         self.frame = 0;
         self.last = now;
         let hears = ready.iter().any(|r| r.audio);
@@ -679,21 +703,24 @@ impl Overlay {
             }
             ctx.UpdateSubresource(&g.consts, 0, None, u.bytes().as_ptr() as *const _, 0, 0);
             let inputs = [Some(p.images.clone()), Some(g.targets[from].srv.clone())];
+            // t4: la terminal sin ningun overlay (la lee la pasada de los modos de render).
+            let plain = Some(g.targets[0].srv.clone());
             if let Some(cs) = &p.update {
                 ctx.CSSetShader(cs, None);
                 ctx.CSSetConstantBuffers(0, Some(&[Some(g.consts.clone())]));
-                ctx.CSSetShaderResources(0, Some(&inputs));
+                ctx.CSSetShaderResources(0, Some(&[inputs[0].clone(), inputs[1].clone(), None, None, plain.clone()]));
                 ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(p.state.0.clone())), None);
                 ctx.Dispatch(1, 1, 1);
                 ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
-                ctx.CSSetShaderResources(0, Some(&[None, None]));
+                ctx.CSSetShaderResources(0, Some(&[None, None, None, None, None]));
             }
             ctx.VSSetShader(vs, None);
             ctx.PSSetShader(&p.ps, None);
             ctx.PSSetConstantBuffers(0, Some(&[Some(g.consts.clone())]));
-            ctx.PSSetShaderResources(0, Some(&[inputs[0].clone(), inputs[1].clone(), None, Some(p.state.1.clone())]));
+            ctx.PSSetSamplers(0, Some(&[g.sampler.clone()]));
+            ctx.PSSetShaderResources(0, Some(&[inputs[0].clone(), inputs[1].clone(), None, Some(p.state.1.clone()), plain]));
             ctx.Draw(3, 0);
-            ctx.PSSetShaderResources(0, Some(&[None, None, None, None]));
+            ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
             if mixing.is_some() {
                 ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
             }
@@ -717,6 +744,22 @@ unsafe fn fade_blend(dev: &ID3D11Device) -> Option<ID3D11BlendState> {
     let mut b = None;
     dev.CreateBlendState(&bd, Some(&mut b)).ok()?;
     b
+}
+
+/// Un sampler lineal que no repite en los bordes.
+unsafe fn linear(dev: &ID3D11Device) -> Option<ID3D11SamplerState> {
+    let d = D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+        MaxLOD: f32::MAX,
+        ComparisonFunc: D3D11_COMPARISON_NEVER,
+        ..Default::default()
+    };
+    let mut s = None;
+    dev.CreateSamplerState(&d, Some(&mut s)).ok()?;
+    s
 }
 
 unsafe fn target(dev: &ID3D11Device, w: u32, h: u32) -> Result<Target> {

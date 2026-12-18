@@ -476,15 +476,14 @@ export const api = {
   openInSet: (mode: OpenIn) => invoke<void>("open_in_set", { mode }),
   /** Etherm, la terminal nativa: null si no esta (ni al lado de Ethereon ni instalada sola). */
   ethermInfo: () => invoke<{ path: string } | null>("etherm_info"),
-  /** La ventana de settings de Etherm (`etherm --settings`). */
-  ethermSettings: () => invoke<void>("etherm_settings"),
   // Paneles de Etherm adentro de Ethereon (ver src-tauri/src/etherm.rs y lib/etherm.svelte.ts).
   // Los rectangulos son [x, y, ancho, alto] en pixeles fisicos de esta ventana.
   ethermHostStart: () => invoke<void>("etherm_host_start"),
   /** La pagina de esta ventana empieza: cierra los paneles que tenia (si se recargo). */
   ethermWindowReset: () => invoke<void>("etherm_window_reset"),
-  ethermPaneOpen: (shell: string | null, cwd: string | null, rect: EthermRect, visible: boolean, focus: boolean) =>
-    invoke<number>("etherm_pane_open", { shell, cwd, rect, visible, focus }),
+  /** `settings`: el panel muestra los settings de Etherm en vez de una shell. */
+  ethermPaneOpen: (shell: string | null, cwd: string | null, rect: EthermRect, visible: boolean, focus: boolean, settings = false) =>
+    invoke<number>("etherm_pane_open", { shell, cwd, rect, visible, focus, settings }),
   ethermPaneAttach: (id: number, rect: EthermRect, visible: boolean) => invoke<void>("etherm_pane_attach", { id, rect, visible }),
   ethermPaneHandoff: (ids: number[], label: string) => invoke<void>("etherm_pane_handoff", { ids, label }),
   ethermPaneBounds: (id: number, rect: EthermRect) => invoke<void>("etherm_pane_bounds", { id, rect }),

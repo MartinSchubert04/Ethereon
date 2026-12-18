@@ -19,6 +19,7 @@ This is also the guide for an agent asked to "make me a cover / a pet / an effec
 preset = "design"
 design = "ethereon"      # a folder of designs, or the path of one
 overlay = "auto"         # auto: the design's own. A design's name: that one's, with any cover. off
+render = ""              # the design's default mode; see "Render modes"
 ```
 
 [`apps/etherm/designs/ethereon`](../apps/etherm/designs/ethereon) is a complete example: engravings that
@@ -30,8 +31,11 @@ the terminal ([below](#a-mascot-without-writing-a-shader)).
 ## Checking one without opening a window
 
 ```powershell
-etherm --check-design <name or folder> --size 164x46 --at 0,14.5,15.5,40 --out C:\some\folder
+etherm --check-design <name or folder> --size 164x46 --at 0,14.5,15.5,40 --out C:\some\folder [--render hd]
 ```
+
+`--render` checks and draws one mode ([Render modes](#render-modes)); the pictures take its name. Without it, the
+default mode is drawn and the others are read too: their problems end in `(render <mode>)`.
 
 It prints every problem of the JSON and the shaders with its place (`cover.layers[3].color`,
 `cat.hlsl(41,12)`), draws the terminal at each second of `--at` with the real renderer (cover, a prompt
@@ -191,6 +195,70 @@ pixels. It writes `Next[i]`; `overlay` reads the same as `State[i]`:
     Next[0] = a;
 }
 ```
+
+### Render modes
+
+One drawing can be shown in several ways: a realistic render of a ship and the same ship in dots, a knight in
+letters and rendered. Instead of two designs, one design with `modes`; Settings → Cover → Render picks one, and
+each design remembers its own (`[cover.render_by_design] sailboat = "hd"`, which wins over `[cover] render`).
+
+```json
+{
+  "name": "Sailboat",
+  "overlay": { "shader": "sailboat.hlsl", "params": { "DOT": 2 } },
+  "cover": { "layers": [] },
+  "mode": "dots",
+  "generic": "hd",
+  "modes": {
+    "dots": { "label": "Dots" },
+    "hd": {
+      "label": "HD",
+      "about": "The same ship, rendered.",
+      "colors": { "sea": "#5E97A3" },
+      "overlay": { "shader": "sailboat-hd.hlsl", "images": ["boat.png"], "params": { "DOT": null } }
+    },
+    "ink": { "label": "Ink", "from": "hd", "render": { "type": "ascii", "tint": "sea" } }
+  }
+}
+```
+
+- Each mode is a patch over the rest of the file ([JSON merge patch](https://www.rfc-editor.org/rfc/rfc7396)):
+  objects are merged key by key, `null` removes a key, anything else (lists included) replaces it. A mode can
+  change anything: `overlay`, its images and params, `colors`, the `cover` and its layers, `about`. A mode with
+  only a `label` is the file as it is.
+- Its own keys: `label` (its name in Settings), `from` (another mode applied first, one level) and `render`
+  (one of the generic passes below, with options).
+- `mode` is the default (without it, the first of `modes`). Asking for a mode the design does not have shows the
+  default, with a warning.
+- Files of every mode live in the same folder; give them different names (`knight.png`, `knight-hd.png`).
+
+Every design also gets the **generic modes**, which redraw what its overlay draws over the terminal (the
+terminal's own letters, and the clear edge `behind` leaves around them, stay as they are):
+
+| Mode | |
+|---|---|
+| `original` | As the design draws it |
+| `ascii` | Letters of 5x7 by brightness (`. : + - = * o % 8 @ #`), in the colors of the drawing |
+| `dither` | Big pixels in 5 levels per channel (125 colors) with an 8x8 Bayer pattern: pixel art |
+| `dots` | Round dots, bigger where it is lighter, in rows shifted by half |
+
+They go over the mode named by `generic` (by default, the default mode): a realistic render is a better source
+than one already made of letters. A mode of the design with the same name (`ascii`) replaces the generic one.
+`render` in a mode tunes them: `{ "type": "ascii", "tint": "gold", "size": 2, "levels": 0 }`, where `tint` paints
+it in one color (with `dither`, two: the background and that one), `size` makes cells bigger (0.5 to 8) and
+`levels` is the dither's levels per channel (2 to 8; 0 uses the 16 colors of the scheme). It is one more pass
+over the window: about 0.07 ms (`ascii`) and 0.03 ms (`dither`, `dots`) at 164x46 on a current graphics card.
+Only the drawing is redrawn, not the panel beside it: what the overlay writes there (a clock, an altitude, a
+heading tape, the rule that frames the panel) stays sharp. The drawing ends 2 columns before the first layer to
+the right of the marker cells (`{##1a17NN}` and `{##1b17NN}`, one area for each set), or 2 rows before the first
+one below them. With no markers on screen it ends 2 columns before the leftmost layer that is not in column 1;
+with no layers beside the drawing, the whole window is redrawn. Inside the drawing everything is redrawn,
+lettering too: a design that wants a word sharp over its picture makes its own mode. Without an overlay there is nothing to redraw; images of the cover take the
+closest `style` instead (characters, braille, or dithered pixels).
+
+To merge two designs that already exist (`sailboat` and `sailboat-hd`) into one with two modes:
+[`apps/etherm/scripts/merge-designs.py`](../apps/etherm/scripts/merge-designs.py) (it keeps a copy of both and
+updates `etherm.toml`; `--dry-run` says what it would do).
 
 ### Sound
 

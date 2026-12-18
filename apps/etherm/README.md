@@ -52,7 +52,7 @@ etherm powershell       Windows PowerShell 5.1
 etherm -- prog args     any other program
 etherm --cwd C:\dir     start in that folder (combines with any of the above)
 etherm --hud            start with the performance panel on
-etherm --settings       a window with only the settings open (Sample on); closing settings closes it (Ethereon's Settings → Etherm opens this)
+etherm --settings       a window with only the settings open (Sample on); closing settings closes it (Ethereon opens the same screen in a tab: `open` with `settings`)
 etherm --resident       keep a hidden, ready Etherm: the next `etherm` opens in ~22 ms, the hotkey in ~4 ms (~310 MB)
 etherm --resident=off   close it
 etherm --autostart=on   start `etherm --resident` at logon (HKCU Run value "Etherm"); =off removes it
@@ -504,9 +504,15 @@ shows the change in the open tabs (the overlay) and in the next ones (the cover)
 preset = "design"
 design = "ethereon"
 overlay = "auto"      # auto: the design's own; a design's name: that one's, with any cover; off
+render = ""           # empty: the design's default; one of its modes (hd, dots...) or original, ascii, dither, dots
 ```
 
-`etherm --check-design <name or folder>` says what is wrong with one and draws it to PNG files without opening a
+**Render** (Settings → Cover → Render) picks how the design is drawn: one of the modes the design brings (the
+same ship as a realistic render or in dots) or one that works with any design, redrawing what its overlay draws
+as letters (ASCII), a few colors with ordered dithering (Dither) or round dots (Dots), only over the drawing (the
+panel beside it stays sharp). Each design remembers its own choice (`[cover.render_by_design]`).
+
+`etherm --check-design <name or folder> [--render mode]` says what is wrong with one and draws it to PNG files without opening a
 window. How to write them, with every key and what a shader receives:
 [docs/etherm-designs.md](../../docs/etherm-designs.md). [`designs/ethereon`](designs/ethereon) is an example, and
 [`designs/mascot`](designs/mascot) a mascot that takes any sheet of sprites and
@@ -665,7 +671,7 @@ Ethereon → Etherm (stdin):
 
 | op | fields | |
 |---|---|---|
-| `open` | `id`, `shell` (powershell, cmd, wsl, gitbash; pwsh / null = Etherm's default profile; or any Etherm profile id), `cwd` (or null), `rect`, `visible` (default true), `focus` (default false), `parent` (HWND as a number; default the `--embed` one) | new pane |
+| `open` | `id`, `shell` (powershell, cmd, wsl, gitbash; pwsh / null = Etherm's default profile; or any Etherm profile id), `cwd` (or null), `rect`, `visible` (default true), `focus` (default false), `parent` (HWND as a number; default the `--embed` one), `settings` (default false) | new pane. With `settings`, a settings pane: like `etherm --settings`, Settings open from the first frame with Sample on and no cover; closing Settings (Esc, ×, Ctrl+,) hides the pane and sends `exit {code: 0}`, so Ethereon closes the tab. Unsaved changes are saved on `close` too |
 | `bounds` | `id`, `rect` | move / resize (several in one batch: only the last counts) |
 | `visible` | `id`, `visible` | show / hide (hidden panes keep reading but do not draw) |
 | `holes` | `id`, `rects` (parent client coordinates) | cut those rects out of the pane with `SetWindowRgn` so Ethereon's overlays show; `[]` = whole pane |

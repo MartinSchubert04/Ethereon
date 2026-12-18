@@ -699,6 +699,11 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
                         }
                         let id = target.get(cx.cfg).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
                         let name = match (target.setting().key, id.as_str()) {
+                            // El del diseño que se ve (el que recuerda, o el de todos), con su nombre.
+                            ("cover.render", _) => {
+                                let design = &cx.cfg.cover.design;
+                                crate::cover::design::mode_label(crate::cover::design::find(design).as_deref(), &crate::cover::design::mode_for(cx.cfg, design))
+                            }
                             ("profiles.default", _) => crate::pty::profiles(cx.cfg).into_iter().find(|p| p.id == id).map(|p| p.name).unwrap_or(id),
                             (_, "") => "None".into(),
                             (_, "auto") => "Auto".into(),
@@ -1299,10 +1304,15 @@ impl Drawer {
     /// El valor de una fila en la config que se ve (para la marca de la lista; una que muestra cada
     /// opcion al recorrerla, el de antes de abrirla).
     fn edits_value(&self, target: &Target, cfg: &Config) -> Option<Value> {
-        match self.popup.as_ref() {
-            Some(Popup::List { before, preview: true, .. }) => target.get(before),
-            _ => target.get(cfg),
+        let cfg = match self.popup.as_ref() {
+            Some(Popup::List { before, preview: true, .. }) => before,
+            _ => cfg,
+        };
+        // Render: el del diseño que se ve (el que recuerda, o el de todos).
+        if target.setting().key == "cover.render" {
+            return Some(Value::Str(crate::cover::design::mode_for(cfg, &cfg.cover.design)));
         }
+        target.get(cfg)
     }
 }
 

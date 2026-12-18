@@ -163,7 +163,8 @@ mod win {
                 };
                 const COLORS: [u32; 4] = [0x00402a1e, 0x001e3a28, 0x0040203a, 0x0030303a];
                 let cwd = v["cwd"].as_str().map(str::to_string).or_else(|| std::env::var("USERPROFILE").ok()).unwrap_or_default();
-                let shell = v["shell"].as_str().unwrap_or("default").to_string();
+                // El panel de settings (Settings → Etherm) dice que lo es.
+                let shell = if v["settings"].as_bool() == Some(true) { "settings".to_string() } else { v["shell"].as_str().unwrap_or("default").to_string() };
                 ST.with(|s| {
                     let mut s = s.borrow_mut();
                     let color = COLORS[s.panes.len() % COLORS.len()];

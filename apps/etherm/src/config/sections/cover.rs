@@ -228,6 +228,10 @@ settings! {
             "Design", "With the preset Design: a folder of ~\\.config\\etherm\\designs with a design.json (texts, data, images, shaders), or the path of one. Edits to its files show in the next tab.", since "0.11.0";
         overlay: Auto<String> = Auto::Preset, Kind::Text, apply NEW_TABS,
             "Overlay", "Shaders over the whole terminal, always moving (a pet, rain, a CRT). Auto: the ones of the design in use; a design's name: that one's, with any cover; off: none. Edits show at once.", since "0.11.0";
+        render: String = String::new(), Kind::Text, apply NEW_TABS,
+            "Render", "How the design is drawn: one of its own modes (HD, dots...) or one that works with any design: Original, ASCII (letters by brightness), Dither (a few colors, pixel art) or Dots. Empty: the design's default. Each design remembers its own (render_by_design).", since "0.17.0";
+        render_by_design: Value = Value::Table(Vec::new()), Kind::Map, apply NEW_TABS,
+            "Render by design", "The render mode each design was last given, as sailboat = \"hd\". It wins over Render for that design.", since "0.17.0";
         layout: Auto<Layout> = Auto::Preset, Kind::Choice(Layout::CHOICES), apply NEW_TABS,
             "Layout", "Where the image goes next to the info.", since "0.9.0";
         valign: Auto<VAlign> = Auto::Preset, Kind::Choice(VAlign::CHOICES), apply NEW_TABS,
