@@ -356,6 +356,12 @@ pub struct Prepared {
 unsafe impl Send for Prepared {}
 
 impl Prepared {
+    /// El dispositivo de la placa de video (None con WARP, que no dibuja overlays): para dejar listo el
+    /// overlay del diseño mientras se crea la ventana (`splash::overlay::prewarm`).
+    pub fn gpu_device(&self) -> Option<&ID3D11Device> {
+        (!self.warp).then_some(&self.device)
+    }
+
     /// La cadena de intercambio de la ventana: lo unico del renderer que necesita el HWND.
     pub fn attach(self, hwnd: HWND) -> Result<Renderer> {
         unsafe {
@@ -1035,14 +1041,8 @@ impl Renderer {
     /// columnas que se corrio el splash del diseño para quedar centrado (splash/design.rs); el overlay
     /// ve la grilla empezar ahi, asi lo que busca en la columna 1 lo encuentra.
     pub fn place_over(&mut self, c: &Consts, scale: f32, shift: u16) {
-        // La vista previa de settings va achicada.
-        let z = if c.zoom > 0.0 { c.zoom } else { 1.0 };
-        let cell = [c.cell[0] as f32 * z, c.cell[1] as f32 * z];
-        let (x, y) = (c.origin[0] as f32, c.origin[1] as f32);
-        let cursor = self.cursor_cell.map(|(col, row, wide)| [x + col as f32 * cell[0], y + row as f32 * cell[1], cell[0] * if wide { 2.0 } else { 1.0 }, cell[1]]);
-        let right = x + c.grid[0] as f32 * cell[0];
-        let left = (x + shift as f32 * cell[0]).min(right - cell[0]).max(x);
-        self.over.place([left, y, right, y + c.grid[1] as f32 * cell[1]], cell, scale, cursor);
+        let (grid, cell, scale, cursor) = over_place(c, scale, shift, self.cursor_cell);
+        self.over.place(grid, cell, scale, cursor);
     }
 
     /// Sin ventana: el tamaño de lo que se dibuja.
@@ -1104,6 +1104,23 @@ impl Renderer {
     pub fn translucent(&self) -> bool {
         self.comp.is_some()
     }
+}
+
+/// Lo que ve el overlay (`place_over`): la grilla (izquierda corrida `shift` columnas, arriba,
+/// derecha, abajo), la celda, `Scale` y el cursor, en pixeles de la pantalla. La vista previa de
+/// settings va achicada: `zoom` son pixeles de la grilla por pixel de la pantalla (cells.hlsl), asi
+/// que en la pantalla una celda mide `cell / zoom` y `Scale` tambien se achica (lo que se dibuja con
+/// `DOT * Scale`, una mascota, queda del tamaño que tendria en esa ventana). Multiplicar por `zoom`
+/// corria `Grid.x` (con el splash centrado) a la mitad del dibujo: el overlay no encontraba sus
+/// celdas marca y no dibujaba nada.
+fn over_place(c: &Consts, scale: f32, shift: u16, cursor_cell: Option<(usize, usize, bool)>) -> ([f32; 4], [f32; 2], f32, Option<[f32; 4]>) {
+    let z = if c.zoom > 0.0 { c.zoom.max(1.0) } else { 1.0 };
+    let cell = [c.cell[0] as f32 / z, c.cell[1] as f32 / z];
+    let (x, y) = (c.origin[0] as f32, c.origin[1] as f32);
+    let cursor = cursor_cell.map(|(col, row, wide)| [x + col as f32 * cell[0], y + row as f32 * cell[1], cell[0] * if wide { 2.0 } else { 1.0 }, cell[1]]);
+    let right = x + c.grid[0] as f32 * cell[0];
+    let left = (x + shift as f32 * cell[0]).min(right - cell[0]).max(x);
+    ([left, y, right, y + c.grid[1] as f32 * cell[1]], cell, scale / z, cursor)
 }
 
 /// Si una letra de una celda puede salir mas ancha que la celda y hay que medirla: una sola, fuera
@@ -1740,6 +1757,22 @@ mod tests {
         assert_eq!((m.cell_w, m.cell_h, pad), (9, 23, -1.0));
         let (m, pad) = cell(1.0, 1.2);
         assert_eq!((m.cell_w, pad), (12, 1.0));
+    }
+
+    /// La vista previa achicada: el overlay ve las celdas y `Scale` del tamaño que salen en la
+    /// pantalla, y la grilla corrida lo mismo que el splash centrado (ahi estan las celdas marca de
+    /// la columna 1).
+    #[test]
+    fn overlay_sees_the_shrunk_preview() {
+        let c = Consts { cell: [8, 16], origin: [100, 50], grid: [192, 47], zoom: 2.0, ..Default::default() };
+        let (grid, cell, scale, cursor) = over_place(&c, 1.5, 16, Some((3, 2, false)));
+        assert_eq!((cell, scale), ([4.0, 8.0], 0.75));
+        assert_eq!(grid, [100.0 + 16.0 * 4.0, 50.0, 100.0 + 192.0 * 4.0, 50.0 + 47.0 * 8.0]);
+        assert_eq!(cursor, Some([112.0, 66.0, 4.0, 8.0]));
+        // Sin achicar (una pestaña, --check-design), como siempre.
+        let c = Consts { zoom: 1.0, ..c };
+        let (grid, cell, scale, _) = over_place(&c, 1.5, 16, None);
+        assert_eq!((grid[0], grid[2], cell, scale), (100.0 + 16.0 * 8.0, 100.0 + 192.0 * 8.0, [8.0, 16.0], 1.5));
     }
 
     #[test]

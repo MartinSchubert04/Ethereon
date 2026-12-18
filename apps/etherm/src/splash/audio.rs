@@ -363,23 +363,44 @@ fn at(m: &[f32], i: f32) -> f32 {
     g(k) * (1.0 - f) + g(k + 1) * f
 }
 
+/// La ventana de Hann y los giros de cada etapa de la FFT. Son siempre los mismos: se calculan una vez
+/// por proceso y no en cada cuadro de cada overlay (~4000 senos y cosenos por cuadro).
+struct Tables {
+    hann: Vec<f32>,
+    /// Por etapa (largo 2, 4, ... N): (coseno, seno) de cada giro.
+    turns: Vec<Vec<(f32, f32)>>,
+}
+
+fn tables() -> &'static Tables {
+    use std::f32::consts::PI;
+    static T: OnceLock<Tables> = OnceLock::new();
+    T.get_or_init(|| {
+        let hann = (0..N).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / N as f32).cos()).collect();
+        let mut turns = Vec::new();
+        let mut len = 2;
+        while len <= N {
+            turns.push((0..len / 2).map(|k| (-2.0 * PI * k as f32 / len as f32).sin_cos()).map(|(s, c)| (c, s)).collect());
+            len *= 2;
+        }
+        Tables { hann, turns }
+    })
+}
+
 /// La amplitud de cada frecuencia de `N` muestras (1: una senoidal a todo volumen).
 fn spectrum(s: &[f32]) -> Vec<f32> {
-    use std::f32::consts::PI;
     debug_assert_eq!(s.len(), N);
+    let tb = tables();
     let bits = N.trailing_zeros();
     let mut v = vec![(0.0f32, 0.0f32); N];
-    for (i, x) in s.iter().enumerate().take(N) {
+    for (i, (x, w)) in s.iter().zip(&tb.hann).enumerate().take(N) {
         // Ventana de Hann.
-        let w = 0.5 - 0.5 * (2.0 * PI * i as f32 / N as f32).cos();
         v[(i as u32).reverse_bits() as usize >> (32 - bits)].0 = x * w;
     }
     let mut len = 2;
-    while len <= N {
-        let turns: Vec<(f32, f32)> = (0..len / 2).map(|k| (-2.0 * PI * k as f32 / len as f32).sin_cos()).map(|(s, c)| (c, s)).collect();
+    for turns in &tb.turns {
         for part in v.chunks_exact_mut(len) {
             let (a, b) = part.split_at_mut(len / 2);
-            for ((x, y), (c, s)) in a.iter_mut().zip(b).zip(&turns) {
+            for ((x, y), (c, s)) in a.iter_mut().zip(b).zip(turns) {
                 let t = (y.0 * c - y.1 * s, y.0 * s + y.1 * c);
                 *y = (x.0 - t.0, x.1 - t.1);
                 *x = (x.0 + t.0, x.1 + t.1);

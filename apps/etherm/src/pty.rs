@@ -306,8 +306,10 @@ pub fn spawn(shell: &Shell, cwd: Option<&Path>, cols: u16, rows: u16, emu: Arc<M
     let painting = Arc::new(AtomicI64::new(0));
     let (inner2, got, paint, shell, cwd) = (inner.clone(), received.clone(), painting.clone(), shell.clone(), cwd.map(Path::to_path_buf));
     let started = std::thread::Builder::new().name("pty-spawn".into()).spawn(move || {
+        let mut splashed = false;
         if let Some(pre) = pre {
             if let Some(bytes) = pre() {
+                splashed = true;
                 crate::trace::mark("splash-ready");
                 let mut e = emu.lock().unwrap();
                 e.feed(&bytes);
@@ -328,6 +330,11 @@ pub fn spawn(shell: &Shell, cwd: Option<&Path>, cols: u16, rows: u16, emu: Arc<M
             let (m, cv) = &inner2.pre_done;
             *m.lock().unwrap() = true;
             cv.notify_all();
+        }
+        // Que la ventana lo dibuje ya, sin esperar el primer byte de la shell (ConPTY y el proceso
+        // tardan decenas de milisegundos mas).
+        if splashed {
+            (wake.output)();
         }
         let exit = wake.exit;
         if let Err(e) = open(&shell, cwd.as_deref(), &inner2, emu, got, paint, rx, wake.output) {
@@ -476,6 +483,11 @@ pub fn full_speed(pid: u32) {
 
 impl Pty {
     /// Espera (hasta `ms`) a que los bytes previos esten en la grilla.
+    /// El splash ya entro en la grilla (o no habia).
+    pub fn pre_ready(&self) -> bool {
+        *self.inner.pre_done.0.lock().unwrap()
+    }
+
     pub fn wait_pre(&self, ms: u64) {
         let (m, cv) = &self.inner.pre_done;
         let g = m.lock().unwrap();

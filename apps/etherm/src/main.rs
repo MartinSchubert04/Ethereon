@@ -97,6 +97,8 @@ const WM_TAKE_HOTKEY: u32 = WM_APP + 7;
 const WM_GPU_READY: u32 = WM_APP + 8;
 /// Settings: termino algo de otro hilo (la lista de fuentes).
 const WM_SETTINGS_WAKE: u32 = WM_APP + 9;
+/// El hilo que leia el overlay de un diseño termino (splash/overlay.rs): ponerlo ya, sin esperar al tick.
+const WM_OVERLAY: u32 = WM_APP + 10;
 /// Solo con ETHERM_TEST=1: las pruebas abren settings y la paleta y mandan teclas con sus
 /// modificadores (los atajos con Ctrl no se pueden probar con mensajes: miran GetKeyState).
 /// wparam: 1 settings (lparam = seccion + 1, 0 = la primera), 2 paleta, 3 tecla (lparam = vk |
@@ -120,6 +122,8 @@ const TIMER_SAVE: usize = 6;
 const TIMER_ANIM: usize = 7;
 /// La muestra de settings pide el prompt a oh-my-posh (150 ms despues del ultimo cambio).
 const TIMER_PREVIEW: usize = 8;
+/// Un panel de embed que espera su overlay y su splash para mostrarse (`App::embed_reveal`).
+const TIMER_REVEAL: usize = 9;
 /// Lo maximo que se espera a que ConPTY termine un cuadro suyo antes de dibujar (ver
 /// `request_frame`); sus cuadros tardan hasta ~3.5 ms en llegar enteros aca.
 const PAINT_WAIT: Duration = Duration::from_millis(6);
@@ -234,6 +238,9 @@ struct App {
     live_armed: bool,
     /// El proximo cuadro es solo del overlay (splash/overlay.rs): la terminal no se arma de nuevo.
     over_only: bool,
+    /// Una ventana de otro programa en pantalla completa la tapa entera (`os::covered`,
+    /// mirado cada 250 ms): el overlay y las imagenes vivas no dibujan cuadros que nadie ve.
+    covered: bool,
     /// Cuando le toca cambiar a la imagen viva que se vio en el ultimo cuadro.
     live_at: Option<Instant>,
     /// El aviso que se muestra es de un overlay que no anda.
@@ -356,6 +363,10 @@ impl App {
     /// Una imagen viva (splash/live.rs) se vio en este cuadro, o hay un overlay: el proximo cuadro
     /// cuando le toque cambiar al primero. Solo con la ventana visible (el repuesto oculto no anima).
     fn arm_live(&mut self) {
+        // Tapada: sigue cuando se destape (TIMER_TICK).
+        if self.covered {
+            return;
+        }
         self.renderer.over.focused = self.focused;
         let live = self.live_at.map(|t| t.saturating_duration_since(Instant::now()));
         let over = self.renderer.over.due();
@@ -376,6 +387,11 @@ impl App {
     /// El timer de cuadros.
     pub(crate) fn on_frame(&mut self) {
         if !self.frame_pending {
+            return;
+        }
+        if self.live_armed && self.covered {
+            self.frame_pending = false;
+            self.live_armed = false;
             return;
         }
         if self.live_armed && self.over_only {
@@ -401,16 +417,27 @@ impl App {
     }
 
     /// Que el overlay sea el que pide la config, con los archivos como estan ahora.
-    fn sync_overlay(&mut self) {
+    pub(crate) fn sync_overlay(&mut self) {
         // Por software (WARP, los primeros cuadros o una PC sin placa) no: cada cuadro es caro.
-        if self.renderer.warp || self.embed.as_ref().is_some_and(|e| e.orphan || !e.visible) {
+        // Un panel oculto solo el primero (recien abierto, se muestra en unos cuadros: que ya lo
+        // tenga) y lo que ya se estaba leyendo; los cambios de despues, cuando se vea.
+        let hidden = self.embed.as_ref().is_some_and(|e| !e.visible);
+        if self.renderer.warp || self.embed.as_ref().is_some_and(|e| e.orphan) || (hidden && self.renderer.over.settled()) {
             return;
         }
+        // Lo que se dibujo con la ventana oculta nadie lo vio: el overlay que llegue no aparece de a poco.
+        if !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            self.renderer.over.unseen();
+        }
         let dev = self.renderer.device.clone();
+        let h = self.hwnd.0 as isize;
+        let wake = move || unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_OVERLAY, WPARAM(0), LPARAM(0));
+        };
         let r = match splash::overlay::chosen(&self.cfg) {
-            Ok(dir) => self.renderer.over.sync(&dev, dir, &self.style.palette),
+            Ok(dir) => self.renderer.over.sync(&dev, dir, &self.style.palette, wake),
             Err(e) => {
-                let off = self.renderer.over.sync(&dev, None, &self.style.palette);
+                let off = self.renderer.over.sync(&dev, None, &self.style.palette, wake);
                 (off.is_some() || !self.over_notice).then_some(Err(e))
             }
         };
@@ -427,6 +454,8 @@ impl App {
             Some(Ok(())) => {}
         }
         self.render();
+        // Un panel que esperaba esto para mostrarse (embed.rs).
+        self.embed_reveal();
     }
 
     fn render(&mut self) {
@@ -1460,6 +1489,7 @@ impl App {
 
     fn on_timer(&mut self, id: usize) {
         match id {
+            TIMER_REVEAL => self.embed_reveal(),
             TIMER_SPARE => {
                 if self.spare.is_some_and(|m| m != spare_minute()) {
                     self.refresh_spare();
@@ -1477,6 +1507,7 @@ impl App {
             }
             TIMER_TICK => {
                 self.sync_focus();
+                self.sync_covered();
                 // Si avisaron durante un movimiento o cambio de tamaño (WM_GPU_READY lo deja).
                 self.try_gpu();
                 // Un panel no recibe WM_DPICHANGED: se mira aca (y con cada `bounds`).
@@ -1546,6 +1577,8 @@ impl App {
         let _ = self.renderer.set_font(&scaled(&self.style, self.zoom), self.dpi);
         self.render();
         trace::mark("gpu-switched");
+        // El overlay va solo con la placa de video: ya, sin esperar al tick (lo preparo `prewarm`).
+        self.sync_overlay();
     }
 
     fn toggle_hud(&mut self) {
@@ -1853,6 +1886,11 @@ impl App {
 
     fn on_focus(&mut self, focused: bool) {
         self.focused = focused;
+        // Con el foco esta adelante: el overlay sigue ya, sin esperar a TIMER_TICK (el render de
+        // abajo lo vuelve a armar).
+        if focused {
+            self.covered = false;
+        }
         if let Some(e) = self.embed.as_mut() {
             // Lo pidio Ethereon (`focus`): no hace falta avisarle.
             if focused && !std::mem::take(&mut e.quiet_focus) {
@@ -1876,6 +1914,18 @@ impl App {
             self.restart_blink();
         }
         self.render();
+    }
+
+    /// Si la tapa entera otra ventana (un juego en pantalla completa): el overlay para y, al
+    /// destaparse, sigue desde donde va su reloj.
+    fn sync_covered(&mut self) {
+        let covered = self.embed.as_ref().is_none_or(|e| !e.orphan) && os::covered(self.hwnd);
+        if covered != self.covered {
+            self.covered = covered;
+            if !covered {
+                self.arm_live();
+            }
+        }
     }
 
     /// Si lo que cree tener no es lo que tiene: un WM_SETFOCUS que llego con la app ocupada se
@@ -2099,6 +2149,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_HOTKEY if wp.0 == hotkey::ID as usize => with_app_for(hwnd, |a| a.on_hotkey()),
         WM_GIVE_HOTKEY => with_app_for(hwnd, |a| a.give_hotkey(HWND(wp.0 as *mut _))),
         WM_GPU_READY => with_app_for(hwnd, |a| a.try_gpu()),
+        WM_OVERLAY => with_app_for(hwnd, |a| a.sync_overlay()),
         WM_TAKE_HOTKEY => with_app_for(hwnd, |a| a.take_hotkey()),
         WM_SETTINGS_WAKE => with_app_for(hwnd, |a| {
             a.palette_fonts();
@@ -2588,6 +2639,9 @@ fn run() -> Result<(), String> {
     } else {
         (style, loaded.style.palette.clone())
     };
+    // El overlay del diseño, para empezar a prepararlo apenas este la placa de video (`prewarm`):
+    // la misma carpeta y los mismos colores que va a pedir `sync_overlay`.
+    let early = if settings_only { None } else { splash::overlay::chosen(&loaded.cfg).ok().flatten().map(|d| (d, style.palette.clone())) };
     // `[startup] load_time`: la primera pestaña cuenta desde que arranco el proceso.
     let mut first_shell = shell.clone();
     if own.as_ref().unwrap_or(&loaded.cfg).startup.load_time {
@@ -2614,12 +2668,18 @@ fn run() -> Result<(), String> {
         .name("renderer".into())
         .spawn(move || {
             let p = Renderer::prepare(&style2, dpi0, kind);
+            if let (Ok(Some(dev)), Some((dir, pal))) = (p.as_ref().map(|p| p.gpu_device()), early.clone()) {
+                splash::overlay::prewarm(dev, dir, pal);
+            }
             // Despues de WARP, no al mismo tiempo: crear los dos dispositivos a la vez los pone en
             // fila (un lock del runtime) y el primer cuadro esperaba al de la placa de video.
             if kind == render::Kind::Warp && switch {
                 let _ = std::thread::Builder::new().name("renderer-gpu".into()).spawn(move || {
                     if let Ok(p) = Renderer::prepare(&style2, dpi0, render::Kind::Gpu) {
                         trace::mark("gpu-prepared");
+                        if let (Some(dev), Some((dir, pal))) = (p.gpu_device(), early) {
+                            splash::overlay::prewarm(dev, dir, pal);
+                        }
                         *GPU.lock().unwrap() = Some(p);
                         gpu_target.post(WM_GPU_READY, WPARAM(0), LPARAM(0));
                     }
@@ -2715,6 +2775,7 @@ fn run() -> Result<(), String> {
         next_spare,
         frame_pending: false,
         live_armed: false,
+        covered: false,
         over_only: false,
         live_at: None,
         over_notice: false,
@@ -2757,7 +2818,9 @@ fn run() -> Result<(), String> {
             if hud {
                 a.toggle_hud();
             }
-            a.on_size()
+            a.on_size();
+            // El overlay del diseño: ya (si `prewarm` lo dejo listo, en este mismo cuadro), sin esperar al tick.
+            a.sync_overlay();
         });
         if settings_only {
             with_app_for(hwnd, |a| {

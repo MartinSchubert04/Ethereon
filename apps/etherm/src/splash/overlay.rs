@@ -8,12 +8,19 @@
 //! Entre una salida y otra la terminal no se vuelve a armar: se repite la textura con el cuadro nuevo
 //! del shader (`Renderer::draw_over`), solo con la ventana visible. Leer y compilar el diseño va en un
 //! hilo; los cambios en sus archivos se ven solos (`sync`, un cuarto de segundo).
+//!
+//! Que la pestaña nueva abra ya con el dibujo: el hilo que lee el diseño deja tambien hechos los
+//! shaders y las texturas en la placa de video (`Res`; el dispositivo de Direct3D 11 acepta crear
+//! cosas desde cualquier hilo), y eso queda para todos los paneles con el mismo dispositivo
+//! (`obtain`, `peek`). El host de embed y la ventana suelta lo empiezan a preparar al arrancar
+//! (`prewarm`), asi la pestaña lo pone antes de su primer cuadro. Si igual llega tarde (un shader
+//! nuevo que se compila), aparece de a poco en vez de saltar (`FADE`).
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{Error, Result};
+use windows::core::{Error, Interface, Result};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -106,21 +113,36 @@ pub fn build(d: &Design) -> std::result::Result<Vec<Built>, String> {
     if let Some(e) = issues.iter().find(|i| i.error) {
         return Err(e.to_string());
     }
-    // Cada capa en su hilo: lo que tarda es compilar.
-    std::thread::scope(|s| {
+    const STOPPED: &str = "Overlay: the compiler stopped";
+    type Parts = (Vec<u8>, Option<Vec<u8>>, Vec<Img>);
+    // Cada capa y cada imagen en su hilo: lo que tarda es compilar (sin cache) y abrir PNG grandes
+    // (uno de 4000x3500 tarda ~0,4 s; de a uno, los del paladin sumaban mas de medio segundo).
+    let parts: Vec<std::result::Result<Parts, String>> = std::thread::scope(|s| {
         let hs: Vec<_> = layers
-            .into_iter()
+            .iter()
             .map(|layer| {
-                s.spawn(move || {
-                    media::com();
-                    let (ps, cs) = compile(&layer)?;
-                    let imgs = layer.files.iter().map(|f| media::open(f, (4096, 4096)).next().map(|i| i.0).ok_or_else(|| format!("{}: could not be read", f.display()))).collect::<std::result::Result<_, _>>()?;
-                    Ok(Built { layer, ps, cs, imgs })
-                })
+                let imgs: Vec<_> = layer
+                    .files
+                    .iter()
+                    .map(|f| {
+                        s.spawn(move || {
+                            media::com();
+                            media::open(f, (4096, 4096)).next().map(|i| i.0).ok_or_else(|| format!("{}: could not be read", f.display()))
+                        })
+                    })
+                    .collect();
+                (s.spawn(move || compile(layer)), imgs)
             })
             .collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("Overlay: the compiler stopped".into()))).collect()
-    })
+        hs.into_iter()
+            .map(|(code, imgs)| -> std::result::Result<Parts, String> {
+                let (ps, cs) = code.join().map_err(|_| STOPPED.to_string())??;
+                let imgs = imgs.into_iter().map(|h| -> std::result::Result<Img, String> { h.join().map_err(|_| STOPPED.to_string())? }).collect::<std::result::Result<Vec<Img>, String>>()?;
+                Ok((ps, cs, imgs))
+            })
+            .collect()
+    });
+    layers.into_iter().zip(parts).map(|(layer, p)| p.map(|(ps, cs, imgs)| Built { layer, ps, cs, imgs })).collect()
 }
 
 /// Lo que se esta mostrando, para saber si hay que leerlo de nuevo.
@@ -131,7 +153,170 @@ struct Key {
     pal: Palette,
 }
 
-type Slot = Arc<Mutex<Option<std::result::Result<Vec<Built>, String>>>>;
+impl Key {
+    fn of(dir: PathBuf, pal: &Palette) -> Self {
+        Key { stamp: design::stamp(&dir), dir, pal: pal.clone() }
+    }
+}
+
+// --- Lo de la placa de video, compartido ---
+
+/// Una capa lista en la placa de video: los shaders y las imagenes. Lo comparten todos los paneles
+/// con el mismo dispositivo (en embed, todos); lo propio de cada uno (`State`, las constantes) se
+/// crea al ponerlo, que es barato.
+struct Res {
+    ps: ID3D11PixelShader,
+    update: Option<ID3D11ComputeShader>,
+    images: ID3D11ShaderResourceView,
+    sizes: Vec<(u32, u32)>,
+    state: u32,
+    fps: u16,
+    pause: bool,
+    audio: bool,
+}
+
+// Direct3D 11 deja crear y usar shaders y texturas desde cualquier hilo (el dispositivo no se crea
+// SINGLETHREADED); el contexto, que no, lo usa solo la ventana.
+unsafe impl Send for Res {}
+unsafe impl Sync for Res {}
+
+type Ready = Arc<Vec<Res>>;
+
+/// El dispositivo, para crear en el hilo que lee el diseño (ver `Res`).
+struct Dev(ID3D11Device);
+
+unsafe impl Send for Dev {}
+
+impl Dev {
+    fn get(&self) -> &ID3D11Device {
+        &self.0
+    }
+}
+
+/// Lo compilado y abierto, a la placa de video. Pesado con imagenes grandes (convertir y subir):
+/// por eso va en el hilo y no en el de la ventana.
+unsafe fn upload(dev: &ID3D11Device, built: &[Built]) -> Result<Vec<Res>> {
+    built
+        .iter()
+        .map(|b| {
+            let mut ps = None;
+            dev.CreatePixelShader(&b.ps, None, Some(&mut ps))?;
+            let mut update = None;
+            if let Some(c) = &b.cs {
+                dev.CreateComputeShader(c, None, Some(&mut update))?;
+            }
+            let imgs: Vec<&Img> = b.imgs.iter().collect();
+            Ok(Res {
+                ps: ps.ok_or_else(Error::empty)?,
+                update,
+                images: fx::images(dev, &imgs)?,
+                sizes: b.imgs.iter().map(|i| (i.w, i.h)).collect(),
+                state: b.layer.state,
+                fps: b.layer.fps,
+                pause: b.layer.pause,
+                audio: b.layer.audio,
+            })
+        })
+        .collect()
+}
+
+/// Lo de un diseño en un dispositivo; `ready` None: un hilo lo esta armando.
+struct Entry {
+    dev: usize,
+    key: Key,
+    ready: Option<Ready>,
+}
+
+/// Cuantos quedan guardados sin que nadie los use (las imagenes de uno grande pesan cientos de MB en
+/// la placa). Los que usa algun panel viven igual en ese panel.
+const KEEP: usize = 2;
+
+fn cache() -> &'static (Mutex<Vec<Entry>>, Condvar) {
+    static C: OnceLock<(Mutex<Vec<Entry>>, Condvar)> = OnceLock::new();
+    C.get_or_init(|| (Mutex::new(Vec::new()), Condvar::new()))
+}
+
+fn dev_id(dev: &ID3D11Device) -> usize {
+    dev.as_raw() as usize
+}
+
+/// Si ya esta listo (otra pestaña, `prewarm`), sin esperar.
+fn peek(dev: &ID3D11Device, key: &Key) -> Option<Ready> {
+    let id = dev_id(dev);
+    let c = cache().0.lock().unwrap_or_else(|e| e.into_inner());
+    c.iter().find(|e| e.dev == id && e.key == *key).and_then(|e| e.ready.clone())
+}
+
+fn load(key: &Key) -> std::result::Result<Vec<Built>, String> {
+    let (d, issues) = Design::load(&key.dir, &key.pal).map_err(|e| e.to_string())?;
+    match issues.iter().find(|i| i.error) {
+        Some(e) => Err(e.to_string()),
+        None => build(&d),
+    }
+}
+
+/// El overlay de `key` listo en `dev`: de lo guardado, esperando al hilo que ya lo esta armando, o
+/// armandolo aca (leer, compilar o sacar de shader_cache.rs, abrir las imagenes, subir). Tarda: solo
+/// en hilos aparte. Los errores no se guardan.
+fn obtain(dev: &ID3D11Device, key: &Key) -> std::result::Result<Ready, String> {
+    let id = dev_id(dev);
+    let (lock, cv) = cache();
+    {
+        let mut c = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let Some(i) = c.iter().position(|e| e.dev == id && e.key == *key) else { break };
+            if let Some(r) = c[i].ready.clone() {
+                // El mas nuevo al final (ver la poda de abajo).
+                let e = c.remove(i);
+                c.push(e);
+                return Ok(r);
+            }
+            c = cv.wait(c).unwrap_or_else(|e| e.into_inner());
+        }
+        c.push(Entry { dev: id, key: key.clone(), ready: None });
+    }
+    crate::trace::mark("overlay-load");
+    let r = load(key).and_then(|b| {
+        crate::trace::mark("overlay-read");
+        unsafe { upload(dev, &b) }.map(Arc::new).map_err(|e| e.message())
+    });
+    crate::trace::mark(if r.is_ok() { "overlay-uploaded" } else { "overlay-failed" });
+    let mut c = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = c.iter().position(|e| e.dev == id && e.key == *key && e.ready.is_none()) {
+        let mut e = c.remove(i);
+        if let Ok(r) = &r {
+            e.ready = Some(r.clone());
+            c.push(e);
+        }
+    }
+    while c.iter().filter(|e| e.ready.is_some()).count() > KEEP {
+        let Some(i) = c.iter().position(|e| e.ready.is_some()) else { break };
+        c.remove(i);
+    }
+    cv.notify_all();
+    r
+}
+
+/// Deja listo en otro hilo el overlay de `dir` en este dispositivo, antes de que lo pida una pestaña:
+/// al arrancar el host de embed (o la ventana), la primera pestaña lo pone en su primer cuadro.
+pub fn prewarm(dev: &ID3D11Device, dir: PathBuf, pal: Palette) {
+    let dev = Dev(dev.clone());
+    let _ = std::thread::Builder::new().name("overlay-prewarm".into()).spawn(move || {
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        let key = Key::of(dir, &pal);
+        let _ = obtain(dev.get(), &key);
+    });
+}
+
+type Slot = Arc<Mutex<Option<std::result::Result<Ready, String>>>>;
+
+/// Una pestaña que ya se vio sin el dibujo mas de esto lo recibe de a poco (`FADE`); antes, de una.
+const LATE: f64 = 0.1;
+/// Segundos en que aparece un overlay que llego tarde.
+const FADE: f64 = 0.35;
 
 struct Pass {
     ps: ID3D11PixelShader,
@@ -145,6 +330,7 @@ struct Pass {
 }
 
 struct Target {
+    tex: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
     srv: ID3D11ShaderResourceView,
 }
@@ -158,6 +344,9 @@ struct Gpu {
     size: (u32, u32),
     /// `targets[0]` tiene la terminal dibujada.
     fresh: bool,
+    /// Llego tarde: desde cuando aparece de a poco (`FADE`), y la mezcla que lo hace.
+    fade: Option<f64>,
+    blend: Option<ID3D11BlendState>,
 }
 
 /// Lo que pasa en la terminal, en segundos del reloj del overlay.
@@ -165,6 +354,8 @@ pub struct Overlay {
     key: Option<Key>,
     loading: Option<Slot>,
     gpu: Option<Gpu>,
+    /// Desde cuando se dibuja la terminal sin el overlay que se pidio (se esta leyendo, o no anda).
+    plain: Option<f64>,
     born: Instant,
     /// Un reloj a mano (`--check-design`).
     pub clock: Option<f64>,
@@ -197,6 +388,7 @@ impl Default for Overlay {
             key: None,
             loading: None,
             gpu: None,
+            plain: None,
             born: Instant::now(),
             clock: None,
             last: 0.0,
@@ -230,76 +422,98 @@ impl Overlay {
         self.gpu.is_some()
     }
 
+    /// Se esta leyendo el overlay que se pidio (ver `embed::App::embed_reveal`).
+    pub fn loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    /// Ya sabe que overlay va y no espera nada: un panel oculto no necesita volver a mirar.
+    pub fn settled(&self) -> bool {
+        self.key.is_some() && self.loading.is_none()
+    }
+
+    /// La ventana esta oculta: lo dibujado sin el overlay no se vio (no aparece de a poco).
+    pub fn unseen(&mut self) {
+        self.plain = None;
+    }
+
     // --- Que se muestra ---
 
-    /// Que el overlay sea el de `dir` con los colores de ahora: si cambio algo lo lee y compila en un
-    /// hilo, y cuando esta lo pone. Devuelve algo cuando cambio lo que se ve: Err, que no anda (queda
-    /// el de antes, salvo que sea otro diseño).
-    pub fn sync(&mut self, dev: &ID3D11Device, dir: Option<PathBuf>, pal: &Palette) -> Option<std::result::Result<(), String>> {
+    /// Que el overlay sea el de `dir` con los colores de ahora: si cambio algo lo pone ya (si otra
+    /// pestaña o `prewarm` lo dejaron listo) o lo lee y compila en un hilo, que llama a `wake` al
+    /// terminar (la ventana vuelve a llamar a `sync` y lo pone). Devuelve algo cuando cambio lo que se
+    /// ve: Err, que no anda (queda el de antes, salvo que sea otro diseño).
+    pub fn sync(&mut self, dev: &ID3D11Device, dir: Option<PathBuf>, pal: &Palette, wake: impl Fn() + Send + 'static) -> Option<std::result::Result<(), String>> {
         let Some(dir) = dir else {
             self.loading = None;
             self.tap = None;
+            self.plain = None;
             let had = self.key.take().is_some();
             return (self.gpu.take().is_some() || had).then_some(Ok(()));
         };
-        let key = Key { stamp: design::stamp(&dir), dir, pal: pal.clone() };
+        let key = Key::of(dir, pal);
         if self.key.as_ref() != Some(&key) {
             if self.key.as_ref().is_some_and(|k| k.dir != key.dir) {
                 self.gpu = None;
                 self.tap = None;
             }
+            self.key = Some(key.clone());
+            if let Some(r) = peek(dev, &key) {
+                self.loading = None;
+                return Some(self.install_ready(dev, &r, pal).map_err(|e| e.message()));
+            }
             let slot = Slot::default();
             self.loading = Some(slot.clone());
-            self.key = Some(key.clone());
+            let dev = Dev(dev.clone());
             let _ = std::thread::Builder::new().name("overlay".into()).spawn(move || {
-                let r = Design::load(&key.dir, &key.pal).map_err(|e| e.to_string()).and_then(|(d, issues)| match issues.iter().find(|i| i.error) {
-                    Some(e) => Err(e.to_string()),
-                    None => build(&d),
-                });
+                let r = obtain(dev.get(), &key);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                wake();
             });
             return None;
         }
         let r = self.loading.as_ref()?.lock().unwrap_or_else(|e| e.into_inner()).take()?;
         self.loading = None;
-        Some(r.and_then(|b| self.install(dev, &b, pal).map_err(|e| e.message())))
+        Some(r.and_then(|b| self.install_ready(dev, &b, pal).map_err(|e| e.message())))
     }
 
-    /// Pone estos shaders (ninguno: no hay overlay).
+    /// Pone estos shaders (ninguno: no hay overlay). `--check-design`, sin cache.
     pub fn install(&mut self, dev: &ID3D11Device, built: &[Built], pal: &Palette) -> Result<()> {
+        let ready = Arc::new(unsafe { upload(dev, built)? });
+        self.install_ready(dev, &ready, pal)
+    }
+
+    fn install_ready(&mut self, dev: &ID3D11Device, ready: &Ready, pal: &Palette) -> Result<()> {
         self.gpu = None;
         self.tap = None;
-        if built.is_empty() {
+        if ready.is_empty() {
+            self.plain = None;
             return Ok(());
         }
         let mut passes = Vec::new();
-        for b in built {
-            let imgs: Vec<&Img> = b.imgs.iter().collect();
-            unsafe {
-                let mut ps = None;
-                dev.CreatePixelShader(&b.ps, None, Some(&mut ps))?;
-                let mut update = None;
-                if let Some(c) = &b.cs {
-                    dev.CreateComputeShader(c, None, Some(&mut update))?;
-                }
-                passes.push(Pass {
-                    ps: ps.ok_or_else(Error::empty)?,
-                    update,
-                    images: fx::images(dev, &imgs)?,
-                    sizes: b.imgs.iter().map(|i| (i.w, i.h)).collect(),
-                    state: fx::state(dev, b.layer.state)?,
-                    fps: b.layer.fps,
-                    pause: b.layer.pause,
-                    audio: b.layer.audio,
-                });
-            }
+        for r in ready.iter() {
+            passes.push(Pass {
+                ps: r.ps.clone(),
+                update: r.update.clone(),
+                images: r.images.clone(),
+                sizes: r.sizes.clone(),
+                state: unsafe { fx::state(dev, r.state)? },
+                fps: r.fps,
+                pause: r.pause,
+                audio: r.audio,
+            });
         }
         let mut globals = Globals::new(pal);
         globals.seed = (self.born.elapsed().subsec_nanos() ^ std::process::id()) as f32 % 1000.0 / 1000.0;
-        self.gpu = Some(Gpu { passes, consts: unsafe { fx::constants(dev)? }, globals, targets: Vec::new(), size: (0, 0), fresh: false });
+        let now = self.now();
+        // La pestaña ya se vio sin el dibujo: aparece de a poco en vez de saltar.
+        let fade = self.plain.take().filter(|t| now - t > LATE).map(|_| now);
+        crate::trace::mark(if fade.is_some() { "overlay-installed-late" } else { "overlay-installed" });
+        let blend = if fade.is_some() { unsafe { fade_blend(dev) } } else { None };
+        self.gpu = Some(Gpu { passes, consts: unsafe { fx::constants(dev)? }, globals, targets: Vec::new(), size: (0, 0), fresh: false, fade, blend });
         self.frame = 0;
-        self.last = self.now();
-        let hears = built.iter().any(|b| b.layer.audio);
+        self.last = now;
+        let hears = ready.iter().any(|r| r.audio);
         self.tap = (hears && self.clock.is_none()).then(audio::tap);
         Ok(())
     }
@@ -359,6 +573,8 @@ impl Overlay {
         if self.hidden {
             return Some(Duration::from_millis(500));
         }
+        // Mientras aparece (`FADE`), a 60 cuadros aunque el shader pida menos.
+        let fps = if g.fade.is_some() { fps.max(60) } else { fps };
         let left = self.last + 1.0 / fps.max(1) as f64 - self.now();
         Some(Duration::from_secs_f64(left.clamp(0.001, 1.0)))
     }
@@ -367,6 +583,13 @@ impl Overlay {
 
     /// Donde dibujar la terminal para que el overlay la lea. None: directo a la pantalla.
     pub unsafe fn target(&mut self, dev: &ID3D11Device, w: u32, h: u32) -> Option<ID3D11RenderTargetView> {
+        if self.gpu.is_none() {
+            // Se pidio uno y todavia no esta: se esta viendo la terminal sola.
+            if self.key.is_some() && self.plain.is_none() {
+                self.plain = Some(self.now());
+            }
+            return None;
+        }
         let g = self.gpu.as_mut()?;
         let want = 1 + (g.passes.len() - 1).min(2);
         if g.size != (w, h) || g.targets.len() != want {
@@ -418,6 +641,16 @@ impl Overlay {
         self.last = now;
         self.frame = self.frame.wrapping_add(1);
 
+        // Llego tarde: la terminal sola abajo y el overlay encima, cada vez mas (0 a 1 en `FADE`).
+        let fade = match (g.fade, &g.blend) {
+            (Some(t0), Some(b)) if now - t0 < FADE => Some((b.clone(), ((now - t0) / FADE).max(0.0) as f32)),
+            _ => None,
+        };
+        if fade.is_none() {
+            g.fade = None;
+            g.blend = None;
+        }
+
         ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
         ctx.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx.IASetInputLayout(None);
@@ -431,8 +664,19 @@ impl Overlay {
             let mid = |n: usize| 1 + n % (g.targets.len() - 1).max(1);
             let from = if i == 0 { 0 } else { mid(i - 1) };
             let to = if i == last { back } else { &g.targets[mid(i)].rtv };
+            let mixing = if i == last { fade.as_ref() } else { None };
+            if mixing.is_some() {
+                // La terminal (`targets[0]`, del mismo tamaño y formato que la pantalla) abajo.
+                ctx.OMSetRenderTargets(None, None);
+                if let Ok(res) = back.GetResource() {
+                    ctx.CopyResource(&res, &g.targets[0].tex);
+                }
+            }
             // Primero el destino: la textura que se lee pudo ser el destino de antes.
             ctx.OMSetRenderTargets(Some(&[Some(to.clone())]), None);
+            if let Some((b, k)) = mixing {
+                ctx.OMSetBlendState(b, Some(&[*k; 4]), 0xFFFF_FFFF);
+            }
             ctx.UpdateSubresource(&g.consts, 0, None, u.bytes().as_ptr() as *const _, 0, 0);
             let inputs = [Some(p.images.clone()), Some(g.targets[from].srv.clone())];
             if let Some(cs) = &p.update {
@@ -450,8 +694,29 @@ impl Overlay {
             ctx.PSSetShaderResources(0, Some(&[inputs[0].clone(), inputs[1].clone(), None, Some(p.state.1.clone())]));
             ctx.Draw(3, 0);
             ctx.PSSetShaderResources(0, Some(&[None, None, None, None]));
+            if mixing.is_some() {
+                ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            }
         }
     }
+}
+
+/// La mezcla de `FADE`: lo del overlay por el factor y lo de abajo (la terminal) por el resto.
+unsafe fn fade_blend(dev: &ID3D11Device) -> Option<ID3D11BlendState> {
+    let mut bd = D3D11_BLEND_DESC::default();
+    bd.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: true.into(),
+        SrcBlend: D3D11_BLEND_BLEND_FACTOR,
+        DestBlend: D3D11_BLEND_INV_BLEND_FACTOR,
+        BlendOp: D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D11_BLEND_BLEND_FACTOR,
+        DestBlendAlpha: D3D11_BLEND_INV_BLEND_FACTOR,
+        BlendOpAlpha: D3D11_BLEND_OP_ADD,
+        RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+    };
+    let mut b = None;
+    dev.CreateBlendState(&bd, Some(&mut b)).ok()?;
+    b
 }
 
 unsafe fn target(dev: &ID3D11Device, w: u32, h: u32) -> Result<Target> {
@@ -471,7 +736,7 @@ unsafe fn target(dev: &ID3D11Device, w: u32, h: u32) -> Result<Target> {
     let t: ID3D11Texture2D = t.ok_or_else(Error::empty)?;
     dev.CreateRenderTargetView(&t, None, Some(&mut rtv))?;
     dev.CreateShaderResourceView(&t, None, Some(&mut srv))?;
-    Ok(Target { rtv: rtv.ok_or_else(Error::empty)?, srv: srv.ok_or_else(Error::empty)? })
+    Ok(Target { tex: t, rtv: rtv.ok_or_else(Error::empty)?, srv: srv.ok_or_else(Error::empty)? })
 }
 
 #[cfg(test)]

@@ -34,7 +34,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_DIFF};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateWaitableTimerExW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
@@ -503,7 +503,16 @@ pub struct Pane {
     /// La ultima carpeta avisada (`cwd`) y el ultimo titulo (`title`).
     pub cwd: Option<String>,
     pub title: Option<String>,
+    /// Ya se mostro alguna vez.
+    pub shown: bool,
+    /// Ethereon pidio mostrarlo por primera vez y espera (desde entonces) a que el overlay del diseño
+    /// y el splash esten, para que el primer cuadro que se ve ya los tenga (`App::embed_reveal`).
+    pub reveal_at: Option<Instant>,
 }
+
+/// Lo mas que un panel nuevo espera su overlay y su splash antes de mostrarse igual (lo que llegue
+/// despues aparece de a poco). Mientras, se ve el fondo de la pestaña de Ethereon.
+const REVEAL_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Lo que el host recuerda de cada panel.
 struct Rec {
@@ -730,6 +739,7 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         next_spare: false,
         frame_pending: false,
         live_armed: false,
+        covered: false,
         over_only: false,
         live_at: None,
         over_notice: false,
@@ -745,7 +755,7 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         dropdown: false,
         comparing: false,
         settings_only: false,
-        embed: Some(Pane { id, visible, drawn: false, stale: false, orphan: false, quiet_focus: false, cwd: None, title: None }),
+        embed: Some(Pane { id, visible, drawn: false, stale: false, orphan: false, quiet_focus: false, cwd: None, title: None, shown: visible, reveal_at: None }),
     };
     let app = Rc::new(RefCell::new(app));
     crate::set_app(hwnd, Some(app.clone()));
@@ -754,6 +764,9 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         // El aspecto del perfil (si tiene opciones propias) y el primer cuadro.
         a.publish_look(false);
         a.on_size();
+        // El overlay del diseño: si `prewarm` u otro panel ya lo dejaron listo, entra ahora (el
+        // panel todavia esta oculto); si no, se lee en un hilo que avisa al terminar (WM_OVERLAY).
+        a.sync_overlay();
     }
     show(hwnd, visible);
     timers(hwnd);
@@ -825,17 +838,39 @@ fn bounds(id: u64, rect: Rect) -> Result<(), String> {
 
 fn visible(id: u64, visible: bool) -> Result<(), String> {
     let app = app_rc(id).ok_or_else(|| format!("no pane {id}"))?;
-    if let Some(hwnd) = hwnd_of(id) {
-        show(hwnd, visible);
-    }
+    let hwnd = hwnd_of(id);
     if let Ok(mut a) = app.try_borrow_mut() {
-        let stale = a.embed.as_mut().map(|e| {
+        // La primera vez, si falta el overlay o el splash, se espera un poco (`embed_reveal`).
+        let wait = visible && a.embed.as_ref().is_some_and(|e| !e.shown) && !a.embed_complete();
+        if let Some(e) = a.embed.as_mut() {
             e.visible = visible;
-            e.stale
-        });
-        if visible && stale == Some(true) {
+            e.reveal_at = (visible && wait).then(Instant::now);
+            e.shown |= visible && !wait;
+        }
+        if let Some(hwnd) = hwnd {
+            unsafe {
+                if wait {
+                    let _ = SetTimer(Some(hwnd), crate::TIMER_REVEAL, 15, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), crate::TIMER_REVEAL);
+                }
+            }
+        }
+        // El overlay al dia ya (un diseño que cambio mientras estaba oculto; uno que nunca lo pidio):
+        // si otro panel ya lo tiene, entra en este mismo cuadro.
+        if visible {
+            a.sync_overlay();
+        }
+        if wait {
+            return Ok(());
+        }
+        // Antes de mostrarla: la ventana aparece con el cuadro de ahora y no con el ultimo de antes.
+        if visible && a.embed.as_ref().is_some_and(|e| e.stale) {
             a.render();
         }
+    }
+    if let Some(hwnd) = hwnd {
+        show(hwnd, visible);
     }
     Ok(())
 }
@@ -869,6 +904,9 @@ fn close(id: u64) {
         }
         crate::set_app(rec.hwnd, None);
     }
+    // Que no quede en APPS con el timer cerrado, con la ventana que sea: el bucle de mensajes lo
+    // esperaria y la espera fallaria al instante.
+    crate::APPS.with(|a| a.borrow_mut().retain(|(_, x)| !Rc::ptr_eq(x, &rec.app)));
     let timer = rec.app.try_borrow().ok().map(|a| a.frame_timer);
     if let Some(t) = timer {
         unsafe {
@@ -922,6 +960,10 @@ fn reparent(id: u64, parent: u64, rect: Rect, visible: bool) -> Result<(), Strin
                 e.drawn = false;
             }
             a.interval = crate::refresh_interval(hwnd);
+            // Si su ventana vieja murio sin WM_DESTROY (la de Ethereon se cerro con el proceso, al
+            // actualizar), la app seguia anotada con ella: dos veces en APPS y, al cerrar el panel,
+            // una con el timer ya cerrado, que hacia fallar la espera para siempre.
+            crate::APPS.with(|a| a.borrow_mut().retain(|(_, x)| !Rc::ptr_eq(x, &app)));
             crate::set_app(hwnd, Some(app.clone()));
             with_host(|h| {
                 if let Some(r) = h.panes.get_mut(&id) {
@@ -937,6 +979,8 @@ fn reparent(id: u64, parent: u64, rect: Rect, visible: bool) -> Result<(), Strin
     if let Ok(mut a) = app.try_borrow_mut() {
         if let Some(e) = a.embed.as_mut() {
             e.visible = visible;
+            e.shown |= visible;
+            e.reveal_at = None;
         }
         // Por si el tamaño no cambio (WM_SIZE no dibuja) o estaba pendiente.
         a.render();
@@ -1145,7 +1189,19 @@ pub fn run(parent: u64, loading: Option<std::thread::JoinHandle<config::Loaded>>
     use config::sections::window::Gpu;
     let kind = if loaded.cfg.startup.gpu == Gpu::Warp { render::Kind::Warp } else { render::Kind::Gpu };
     let style = crate::scaled(&loaded.style, 0);
-    let prep = std::thread::Builder::new().name("renderer".into()).spawn(move || Renderer::prepare(&style, dpi, kind).map_err(|e| format!("Could not start Direct3D: {e}"))).map_err(|e| e.to_string())?;
+    // El overlay del diseño se empieza a preparar apenas esta el dispositivo, asi la primera pestaña
+    // lo tiene en su primer cuadro (splash/overlay.rs).
+    let early = crate::splash::overlay::chosen(&loaded.cfg).ok().flatten().map(|d| (d, loaded.style.palette.clone()));
+    let prep = std::thread::Builder::new()
+        .name("renderer".into())
+        .spawn(move || -> Result<render::Prepared, String> {
+            let p = Renderer::prepare(&style, dpi, kind).map_err(|e| format!("Could not start Direct3D: {e}"))?;
+            if let (Some(dev), Some((dir, pal))) = (p.gpu_device(), early) {
+                crate::splash::overlay::prewarm(dev, dir, pal);
+            }
+            Ok(p)
+        })
+        .map_err(|e| e.to_string())?;
     unsafe {
         let hinst = GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).map_err(|e| e.to_string())?;
         let pane = WNDCLASSEXW {
@@ -1191,9 +1247,23 @@ fn message_loop() {
     let mut msg = MSG::default();
     loop {
         reap();
-        let timers: Vec<(HANDLE, isize)> = crate::APPS.with(|a| a.borrow().iter().filter_map(|(h, app)| app.try_borrow().ok().map(|a| (a.frame_timer, *h))).take(63).collect());
+        let mut timers: Vec<(HANDLE, isize)> = crate::APPS.with(|a| a.borrow().iter().filter_map(|(h, app)| app.try_borrow().ok().map(|a| (a.frame_timer, *h))).collect());
+        // Un handle repetido hace fallar la espera al instante (ERROR_INVALID_PARAMETER).
+        let mut seen = std::collections::HashSet::new();
+        timers.retain(|t| seen.insert(t.0 .0 as isize));
+        timers.truncate(63);
         let handles: Vec<HANDLE> = timers.iter().map(|t| t.0).collect();
         let r = unsafe { MsgWaitForMultipleObjectsEx(if handles.is_empty() { None } else { Some(&handles) }, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        if r == WAIT_FAILED {
+            // Un timer cerrado o invalido: sin esperar, el bucle giraba sin parar (un nucleo entero).
+            // Se espera un poco y se sigue; los mensajes se atienden igual.
+            if crate::test_mode() {
+                eprintln!("embed: wait failed: {}", std::io::Error::last_os_error());
+            }
+            // Lo que quedo anotado con una ventana que ya no existe (y quiza su timer cerrado) sale.
+            crate::APPS.with(|a| a.borrow_mut().retain(|(h, _)| unsafe { IsWindow(Some(HWND(*h as *mut _))) }.as_bool()));
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
         let i = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
         if i < timers.len() {
             crate::with_app_for(HWND(timers[i].1 as *mut _), |a| a.on_frame());
@@ -1219,6 +1289,29 @@ fn message_loop() {
 }
 
 impl App {
+    /// Esta todo lo del primer cuadro: el overlay del diseño (o no hay, o no anda) y el splash.
+    fn embed_complete(&self) -> bool {
+        !self.renderer.over.loading() && self.tabs[self.active].pty.pre_ready()
+    }
+
+    /// Un panel que espera para mostrarse por primera vez (`visible`): se muestra cuando tiene su
+    /// overlay y su splash, o pasado `REVEAL_WAIT` igual.
+    pub(crate) fn embed_reveal(&mut self) {
+        let Some(at) = self.embed.as_ref().and_then(|e| e.reveal_at) else { return };
+        if !self.embed_complete() && at.elapsed() < REVEAL_WAIT {
+            return;
+        }
+        if let Some(e) = self.embed.as_mut() {
+            e.reveal_at = None;
+            e.shown = true;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), crate::TIMER_REVEAL);
+        }
+        self.render();
+        show(self.hwnd, true);
+    }
+
     /// La escala del monitor de la ventana de Ethereon (un hijo no recibe WM_DPICHANGED).
     pub(crate) fn embed_dpi(&mut self) {
         if self.embed.as_ref().is_none_or(|e| e.orphan) {

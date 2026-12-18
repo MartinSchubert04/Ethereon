@@ -44,7 +44,7 @@ Ethereon → Etherm (stdin):
 |---|---|---|
 | `open` | `id` (u64), `shell` (Ethereon local shell id or null = default), `cwd` (string or null), `rect` [x,y,w,h], `visible` bool, `focus` bool | create a pane |
 | `bounds` | `id`, `rect` | move / resize (coalesce: only the last per id per tick matters) |
-| `visible` | `id`, `visible` | show / hide (tab switched away, workspace member hidden) |
+| `visible` | `id`, `visible` | show / hide (tab switched away, workspace member hidden). The first show of a pane waits up to 0.2 s for its design's overlay and its splash, so the first frame seen already has them |
 | `holes` | `id`, `rects` [[x,y,w,h]...] (parent client coords) | Ethereon overlays covering the pane: exclude them with `SetWindowRgn` so the webview shows through. Empty list = whole pane |
 | `focus` | `id` | give keyboard focus to the pane |
 | `blur` | — | Ethereon took focus back (webview); stop drawing the focused cursor. Ignored by the pane that holds the keyboard focus again by the time it arrives |

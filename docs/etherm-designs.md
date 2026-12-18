@@ -43,8 +43,14 @@ Use times inside a transition (`hold` to `hold + move`) to see it, and several f
 
 Compiled shaders are kept in `%LOCALAPPDATA%\Etherm\shader-cache` (the newest 256), so `--check-design` also
 leaves the design ready: its tab opens with the drawing at once. A shader that was never compiled takes from
-one to twenty seconds the first time it is shown, and the tab shows the splash without its drawing meanwhile.
-Opening Settings compiles every design in the background, one at a time.
+one to twenty seconds the first time it is shown, and the tab shows the splash without its drawing meanwhile;
+the drawing fades in when it is ready. Opening Settings compiles every design in the background, one at a time.
+
+Etherm (and Ethereon's tabs, when Etherm starts with Ethereon) prepares the chosen design's overlay as soon as
+it starts: shaders from that cache, images opened and on the graphics card. Every tab after that takes the same
+copy, so a new tab is shown with its drawing in its first frame. A new tab waits up to 0.2 s for the drawing and
+the splash before it shows. Big images cost time once per start (a 4000x3500 PNG takes ~0.4 s to open) and video
+memory per design: make them only as big as they are drawn.
 
 ## `design.json`
 
@@ -246,6 +252,12 @@ Good manners:
 
 - Return `term(px)` early far from what you draw: it runs for every pixel.
 - 30 `fps` is enough for a pet; ambient effects work at 15 to 20.
+- `update` runs as a single group on one corner of the graphics card, and the pixels wait for it. A loop
+  of hundreds of steps in one thread (`[numthreads(1, 1, 1)]`) costs more than the whole drawing: give it
+  256 threads and split the loop (`for (i = id; i < n; i += 256)`, results with `Interlocked*` on
+  `groupshared`), then let thread 0 do the rest. Looking for the splash's marker column that way took
+  0.1 to 0.2 ms off every frame of the designs that do it.
 - Only the overlay is drawn again between one output and the next; hidden, minimized and background tabs
-  stop. It does not run on PCs without a graphics card.
+  stop, and so does a window covered by a full-screen program (a game). It does not run on PCs without a
+  graphics card.
 - An overlay changes nothing of the terminal: copying, links and the mouse work the same.

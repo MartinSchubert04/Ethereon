@@ -154,6 +154,77 @@ pub fn dark_menus(dark: bool) {
     }
 }
 
+/// La ventana `hwnd` (o el panel, en modo embed) queda entera detras de la ventana en primer plano de
+/// otro programa que ocupa todo su monitor: un juego en pantalla completa, un video a pantalla
+/// completa. No se ve nada de ella, asi que el overlay no tiene por que dibujar. DXGI no lo avisa
+/// (`DXGI_STATUS_OCCLUDED`) con un juego en ventana sin bordes: medido con Valorant, la ventana de
+/// settings tapada seguia dibujando a 30 cuadros por segundo.
+///
+/// Una maximizada no cuenta (deja ver la barra de tareas, y puede ser translucida, como Ethereon con
+/// Acrylic). Tampoco si la de adelante es transparente (capas, como el recorte de pantalla), esta
+/// escondida (cloaked: otro escritorio virtual), es el escritorio o la barra de tareas, es de este
+/// proceso, o si la nuestra esta siempre encima y la otra no.
+pub fn covered(hwnd: HWND) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL};
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GA_ROOT, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT};
+    unsafe {
+        let fg = GetForegroundWindow();
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if fg.0.is_null() || fg == root || fg == hwnd || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid as *mut u32));
+        if pid == std::process::id() {
+            return false;
+        }
+        let ex = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+        if ex & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0 {
+            return false;
+        }
+        let ours = if root.0.is_null() { hwnd } else { root };
+        if GetWindowLongW(ours, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 && ex & WS_EX_TOPMOST.0 == 0 {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0 {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(fg, &mut class).max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..n]);
+        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return false;
+        }
+        // Lo que se ve de ella (sin los bordes invisibles de Windows 10/11).
+        let mut shown = RECT::default();
+        if DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &mut shown as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() && GetWindowRect(fg, &mut shown).is_err() {
+            return false;
+        }
+        // Del tamaño de su monitor (pantalla completa).
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let full = !mon.0.is_null() && GetMonitorInfoW(mon, &mut mi).as_bool() && {
+            let m = mi.rcMonitor;
+            shown.left <= m.left && shown.top <= m.top && shown.right >= m.right && shown.bottom >= m.bottom
+        };
+        if !full {
+            return false;
+        }
+        // La nuestra: lo que se ve de la ventana (un panel es hija: su rectangulo).
+        let mut me = RECT::default();
+        if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut me as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() && GetWindowRect(hwnd, &mut me).is_err() {
+            return false;
+        }
+        if me.right <= me.left || me.bottom <= me.top {
+            return false;
+        }
+        me.left >= shown.left && me.top >= shown.top && me.right <= shown.right && me.bottom <= shown.bottom
+    }
+}
+
 pub fn error(msg: &str) {
     unsafe {
         MessageBoxW(None, &HSTRING::from(msg), &HSTRING::from("Etherm"), MB_OK | MB_ICONERROR);
