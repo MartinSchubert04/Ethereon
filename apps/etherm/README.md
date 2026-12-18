@@ -533,6 +533,10 @@ same ship as a realistic render or in dots) or one that works with any design, r
 as letters (ASCII), a few colors with ordered dithering (Dither) or round dots (Dots), only over the drawing (the
 panel beside it stays sharp). Each design remembers its own choice (`[cover.render_by_design]`).
 
+An overlay that draws on its design's cover does not look for it: Etherm finds the cover's marker cells in the
+grid once per change of the grid (new output, scroll, resize, a clear, a write over its rows) and gives every
+overlay where it is (`CoverOn`, `CoverRect`, `CoverLayout`..., `cover/place.rs`).
+
 `etherm --check-design <name or folder> [--render mode] [--live design] [--output lines]` says what is wrong with one and draws it to PNG files without opening a
 window. How to write them, with every key and what a shader receives:
 [docs/etherm-designs.md](../../docs/etherm-designs.md). [`designs/ethereon`](designs/ethereon) is an example, and

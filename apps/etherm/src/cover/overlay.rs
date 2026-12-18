@@ -582,6 +582,8 @@ pub struct Overlay {
     cursor: [f32; 4],
     cursor_prev: [f32; 4],
     cursor_at: f64,
+    /// Donde quedo el cover de la pestaña (place.rs, `Cover*` de common.hlsl).
+    cover: super::place::Shown,
     key_at: f64,
     mouse: [f32; 2],
     mouse_at: f64,
@@ -621,6 +623,7 @@ impl Default for Overlay {
             cursor: [0.0; 4],
             cursor_prev: [0.0; 4],
             cursor_at: 0.0,
+            cover: Default::default(),
             key_at: NEVER,
             mouse: [-1.0; 2],
             mouse_at: NEVER,
@@ -907,6 +910,12 @@ impl Overlay {
         }
     }
 
+    /// Donde quedo el cover (lo calcula la pestaña una vez por cambio de la grilla, place.rs). Lo
+    /// guarda aca y no en los globales: un overlay que se pone entre un cuadro entero y otro lo ve igual.
+    pub fn place_cover(&mut self, s: super::place::Shown) {
+        self.cover = s;
+    }
+
     /// En cuanto toca el proximo cuadro: el primero que le toque a alguno. None: no hay overlay, o
     /// estan en pausa.
     pub fn due(&self) -> Option<Duration> {
@@ -1021,11 +1030,14 @@ impl Overlay {
         let shell = [self.busy as u32 as f32, (now - self.busy_at) as f32, self.code as f32, self.done as f32];
         let focus = self.focused as u32 as f32;
         let size = [self.size.0 as f32, self.size.1 as f32];
+        // El vivo nunca es el diseño del cover: su Grid no se corre con el cover centrado.
+        let cover = super::place::Shown { mine: self.cover.mine && i == Which::Cover as usize, ..self.cover };
         let (targets, mids) = (&self.targets, self.mids);
         let l = &mut self.lanes[i];
         let Some(g) = &mut l.gpu else { return };
         let u = &mut g.globals;
         u.size = size;
+        u.cover(&cover);
         if live {
             let (time, lap) = shader_time(now - g.start);
             if lap != g.lap {

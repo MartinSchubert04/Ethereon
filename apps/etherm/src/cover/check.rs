@@ -326,6 +326,7 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
             ..Default::default()
         };
         r.place_over(&consts, 1.0, emu.cover_shift);
+        r.place_cover(&consts, emu.cover_place(), true);
         // El overlay, cuadro por cuadro hasta ese segundo (lo que recuerda depende de eso).
         if t - clock > JUMP {
             clock = t - RUN_UP;
