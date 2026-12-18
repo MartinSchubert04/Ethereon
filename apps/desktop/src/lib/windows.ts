@@ -7,7 +7,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api } from "./api";
+import { api, type EthermAlive } from "./api";
 import { app, closeTerminal, leaving, newKey, toast, type TermTab, type View } from "./state.svelte";
 import { drop, remap, type Tile } from "./tiles.svelte";
 import { sizeOf, textOf } from "./live";
@@ -244,8 +244,9 @@ const packSaved = (t: TermTab): Moved => ({
   ...pack(t),
   attach: undefined,
   size: undefined,
-  // Despues de reiniciar no hay panel de Etherm que tomar: se abre uno nuevo en su carpeta.
-  eid: undefined,
+  // El panel de Etherm sigue andando durante la actualizacion (con lo que corria adentro): la
+  // version nueva lo vuelve a tomar. Si ya no esta, se abre uno nuevo en su carpeta.
+  eid: t.engine ? t.eid : undefined,
   replay: t.sftp || t.approvals || t.members || t.engine ? undefined : textOf(t.key),
   members: t.members?.map(packSaved),
 });
@@ -261,12 +262,25 @@ async function saveSession() {
 
 /** En la principal, al desbloquear: vuelve a abrir lo que habia antes de actualizar. */
 export async function restoreSession() {
-  const parts = await invoke<Part[] | null>("session_take").catch(() => null);
-  if (!parts?.length) return;
+  const parts = (await invoke<Part[] | null>("session_take").catch(() => null)) ?? [];
+  // Los paneles de Etherm que siguieron andando: los de la sesion vuelven a su pestaña.
+  const alive = await api.ethermAdopted().catch(() => [] as EthermAlive[]);
+  const ids = new Set(alive.map((a) => a.id));
+  const used = new Set<number>();
+  const keep = (m: Moved) => {
+    // Un panel que ya no esta (o que otra pestaña ya tomo) no se toma: se abre uno nuevo.
+    if (m.eid != null && (!ids.has(m.eid) || used.has(m.eid))) m.eid = undefined;
+    if (m.eid != null) used.add(m.eid);
+    m.members?.forEach(keep);
+  };
+  for (const p of parts) p.tabs.forEach(keep);
+  // Los que no estaban en la sesion (el vault estaba bloqueado al actualizar), en pestañas nuevas.
+  const loose = alive.filter((a) => !used.has(a.id));
+  if (!parts.length && !loose.length) return;
   // Si la instalacion fallo, la app no se reinicio y todo sigue abierto: no duplicar.
   const others = (await invoke<string[]>("term_windows").catch(() => [] as string[])).filter((l) => l !== "main");
   if (app.terms.length || others.length) return;
-  let n = 0;
+  let n = loose.length;
   for (const p of parts) {
     if (!p.tabs.length) continue;
     n += p.tabs.length;
@@ -282,7 +296,16 @@ export async function restoreSession() {
     if (p.view === "terminal" && !app.activeTerm) app.activeTerm = app.terms[0].key;
     if (p.view === "terminal") app.view = "terminal";
   }
-  if (n) toast(n === 1 ? "Reopened the tab you had before the update" : `Reopened the ${n} tabs you had before the update`);
+  for (const a of loose) {
+    const folder = a.cwd ? a.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || a.cwd : "Etherm";
+    const t = unpack({ title: folder, host: folder, local: "default", cwd: a.cwd ?? undefined, engine: "etherm", eid: a.id });
+    app.terms.push(t);
+    if (!app.activeTerm) app.activeTerm = t.key;
+  }
+  if (loose.length && !parts.length) app.view = "terminal";
+  const kept = used.size + loose.length;
+  const tabs = n === 1 ? "Reopened the tab you had before the update" : `Reopened the ${n} tabs you had before the update`;
+  if (n) toast(kept ? `${tabs}. ${kept} Etherm shell${kept === 1 ? "" : "s"} kept running.` : tabs);
 }
 
 let started = false;

@@ -496,12 +496,22 @@ export const api = {
   ethermPaneInput: (id: number, text: string) => invoke<void>("etherm_pane_input", { id, text }),
   ethermPaneClose: (id: number) => invoke<void>("etherm_pane_close", { id }),
   ethermKeys: (chords: string[]) => invoke<void>("etherm_keys", { chords }),
+  /** Paneles que siguieron andando mientras Ethereon se actualizaba y que ninguna ventana tomo. */
+  ethermAdopted: () => invoke<EthermAlive[]>("etherm_adopted"),
 };
 
 export type EthermRect = [number, number, number, number];
 
-/** Lo que avisa Etherm (evento "etherm-embed"). "gone": el proceso termino; los paneles hasta
- *  `last` se perdieron. */
+/** Un panel de Etherm que siguio andando durante la actualizacion. */
+export interface EthermAlive {
+  id: number;
+  cwd?: string | null;
+  title?: string | null;
+  exited?: number | null;
+}
+
+/** Lo que avisa Etherm (evento "etherm-embed"). "gone": el proceso termino; se perdieron sus
+ *  paneles (`ids`; sin `ids`, los que van hasta `last`). */
 export type EthermEvent =
   | { ev: "hello"; version: string }
   | { ev: "ready"; id: number }
@@ -512,7 +522,7 @@ export type EthermEvent =
   | { ev: "bell"; id: number }
   | { ev: "exit"; id: number; code: number | null }
   | { ev: "error"; id?: number | null; message: string }
-  | { ev: "gone"; last: number };
+  | { ev: "gone"; last: number; ids?: number[] };
 
 /** Donde abre la carpeta el atajo global: Windows Terminal, Etherm o una pestaña de Ethereon. */
 export type OpenIn = "wt" | "etherm" | "tab";

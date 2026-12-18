@@ -90,7 +90,22 @@ pub enum Op {
     Input { id: u64, text: String },
     Keys { chords: Vec<String> },
     Close { id: u64 },
+    /// Antes de instalar una actualizacion: las shells siguen y la version nueva se conecta a
+    /// los tubos `<pipe>.ops` / `<pipe>.ev` (solo si su exe es `owner`).
+    Detach { pipe: String, owner: String },
+    /// La actualizacion no se hizo: todo sigue por stdin.
+    Attach,
     Quit,
+}
+
+impl Op {
+    /// El panel de la orden (las de todo el proceso no tienen).
+    fn pane(&self) -> Option<u64> {
+        match self {
+            Op::Open { id, .. } | Op::Reparent { id, .. } | Op::Bounds { id, .. } | Op::Visible { id, .. } | Op::Holes { id, .. } | Op::Focus { id } | Op::Input { id, .. } | Op::Close { id } => Some(*id),
+            Op::Blur | Op::Keys { .. } | Op::Detach { .. } | Op::Attach | Op::Quit => None,
+        }
+    }
 }
 
 impl Op {
@@ -130,12 +145,42 @@ pub enum Ev {
         id: Option<u64>,
         message: String,
     },
+    /// Contesta `detach`: los tubos existen. `pid`: el del host, para que la version nueva
+    /// sepa que se conecta a el.
+    Detached { pipe: String, pid: u32 },
+    /// Al conectarse a un host que siguio durante la actualizacion: sus paneles.
+    Panes {
+        #[serde(default)]
+        panes: Vec<Alive>,
+    },
     /// last: el ultimo panel que se abrio en ese proceso (los que vengan despues son del
-    /// proceso nuevo y siguen vivos).
+    /// proceso nuevo y siguen vivos). ids: los paneles que tenia (si hay, valen esos).
     Gone {
         #[serde(default)]
         last: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ids: Vec<u64>,
     },
+}
+
+/// Un panel que siguio andando mientras Ethereon se actualizaba.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Alive {
+    pub id: u64,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// La shell termino (con este codigo) mientras no habia Ethereon.
+    #[serde(default)]
+    pub exited: Option<i64>,
+}
+
+/// Un host esperando a la version nueva (va en relaunch.json).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Waiting {
+    pub pipe: String,
+    pub pid: u32,
 }
 
 impl Ev {
@@ -144,7 +189,7 @@ impl Ev {
         match self {
             Ev::Ready { id, .. } | Ev::Title { id, .. } | Ev::Cwd { id, .. } | Ev::Focus { id } | Ev::Key { id, .. } | Ev::Bell { id } | Ev::Exit { id, .. } => Some(*id),
             Ev::Error { id, .. } => *id,
-            Ev::Hello { .. } | Ev::Gone { .. } => None,
+            Ev::Hello { .. } | Ev::Gone { .. } | Ev::Detached { .. } | Ev::Panes { .. } => None,
         }
     }
 }
@@ -207,8 +252,11 @@ const PARKED: Rect = [0, 0, 1, 1];
 
 struct Host {
     tx: mpsc::Sender<String>,
-    child: Arc<Mutex<Child>>,
+    /// El proceso, si lo arranco esta Ethereon (uno adoptado se habla solo por sus tubos).
+    child: Option<Arc<Mutex<Child>>>,
     gen: u64,
+    /// Ya le dijo `detach`: espera a la version nueva y no se le manda `quit`.
+    detached: bool,
 }
 
 impl Host {
@@ -219,8 +267,8 @@ impl Host {
     /// Le pide que se cierre; si en unos segundos sigue, se lo termina.
     fn quit(self) {
         let _ = self.send(&Op::Quit);
-        drop(self.tx); // sin escritor: stdin se cierra, que tambien es "quit"
-        let child = self.child;
+        drop(self.tx); // sin escritor: stdin (o su tubo) se cierra, que tambien es "quit"
+        let Some(child) = self.child else { return };
         std::thread::spawn(move || {
             for _ in 0..30 {
                 if child.lock().unwrap().try_wait().map(|s| s.is_some()).unwrap_or(true) {
@@ -233,59 +281,116 @@ impl Host {
     }
 }
 
-/// El Etherm de este proceso, de que ventana es cada panel (por etiqueta) y las teclas que
-/// devuelve. Orden de los locks: `host` antes que `panes`.
+/// De que ventana es un panel (etiqueta; vacia: uno adoptado que ninguna tomo todavia) y en que
+/// proceso de Etherm esta.
+#[derive(Debug, Clone, PartialEq)]
+struct Pane {
+    label: String,
+    gen: u64,
+}
+
+/// El Etherm de este proceso, los de la version anterior que siguieron durante la
+/// actualizacion, de que ventana es cada panel y las teclas que devuelven. Orden de los locks:
+/// `host`, `adopted`, `panes`.
 #[derive(Default)]
 pub struct Embeds {
+    /// Donde se abren los paneles nuevos.
     host: Mutex<Option<Host>>,
-    panes: Mutex<HashMap<u64, String>>,
+    /// Los que vienen de antes de actualizar: siguen con sus paneles hasta que se cierra el
+    /// ultimo (los nuevos van al de arriba, que es la version instalada).
+    adopted: Mutex<Vec<Host>>,
+    panes: Mutex<HashMap<u64, Pane>>,
     /// Los que se mudaron a otra ventana (`etherm_pane_handoff`) y esa todavia no tomo.
     pending: Mutex<HashSet<u64>>,
     keys: Mutex<Vec<String>>,
     gen: AtomicU64,
     next: AtomicU64,
+    /// Lo que conto cada host adoptado de sus paneles (para `etherm_adopted`).
+    alive: Mutex<Vec<Alive>>,
+    /// Todavia se esta conectando a los de antes de actualizar.
+    adopting: std::sync::atomic::AtomicBool,
+    /// Las respuestas a `detach` (tubo -> pid).
+    acks: Mutex<HashMap<String, u32>>,
+    /// Paneles adoptados cuya shell termino sin Ethereon: al volver a dibujarse (`ready`) se le
+    /// avisa a su ventana, que cierra la pestaña como con cualquier shell que termina.
+    late_exit: Mutex<HashMap<u64, i64>>,
 }
 
 impl Embeds {
-    /// El proceso termino (se leyo hasta el final de su stdout): se olvida, si es el mismo, y
-    /// sus paneles con el.
-    fn forget(&self, gen: u64) -> bool {
+    /// El proceso `gen` termino (se leyo hasta el final de lo que escribe): se olvida, con sus
+    /// paneles. Devuelve los paneles que tenia, si era uno de estos.
+    fn forget(&self, gen: u64) -> Option<Vec<u64>> {
         let gone = {
             let mut host = self.host.lock().unwrap();
             if host.as_ref().is_some_and(|h| h.gen == gen) {
-                self.panes.lock().unwrap().clear();
                 host.take()
             } else {
-                None
+                let mut adopted = self.adopted.lock().unwrap();
+                adopted.iter().position(|h| h.gen == gen).map(|i| adopted.remove(i))
             }
         };
-        let was = gone.is_some();
-        if let Some(h) = gone {
-            h.quit(); // ya termino: solo lo espera
+        let h = gone?;
+        let ids = self.drop_panes_of(gen);
+        h.quit(); // ya termino: solo lo espera
+        Some(ids)
+    }
+
+    fn drop_panes_of(&self, gen: u64) -> Vec<u64> {
+        let mut panes = self.panes.lock().unwrap();
+        let ids: Vec<u64> = panes.iter().filter(|(_, p)| p.gen == gen).map(|(id, _)| *id).collect();
+        for id in &ids {
+            panes.remove(id);
         }
-        was
+        self.alive.lock().unwrap().retain(|a| !ids.contains(&a.id));
+        ids
     }
 
     fn owner(&self, id: u64) -> Option<String> {
-        self.panes.lock().unwrap().get(&id).cloned()
+        self.panes.lock().unwrap().get(&id).map(|p| p.label.clone())
     }
 
     /// Los paneles de la ventana `label` que no se le estan mudando, que deja de tener: su
     /// pagina volvio a empezar (se recargo) y ya no sabe de ellos.
-    fn orphans_of(&self, label: &str) -> Vec<u64> {
+    fn orphans_of(&self, label: &str) -> Vec<(u64, u64)> {
         let pending = self.pending.lock().unwrap();
         let mut panes = self.panes.lock().unwrap();
-        let ids: Vec<u64> = panes.iter().filter(|(id, l)| *l == label && !pending.contains(id)).map(|(id, _)| *id).collect();
-        for id in &ids {
+        let ids: Vec<(u64, u64)> = panes.iter().filter(|(id, p)| p.label == label && !pending.contains(id)).map(|(id, p)| (*id, p.gen)).collect();
+        for (id, _) in &ids {
             panes.remove(id);
         }
         ids
     }
 
-    /// Manda `op` si hay proceso. Sin proceso no hay paneles: no hay nada que hacer.
-    fn send(&self, op: &Op) {
-        if let Some(h) = self.host.lock().unwrap().as_ref() {
+    /// Manda `op` al proceso `gen`.
+    fn send_to(&self, gen: u64, op: &Op) {
+        let host = self.host.lock().unwrap();
+        if let Some(h) = host.as_ref().filter(|h| h.gen == gen) {
             h.send(op);
+            return;
+        }
+        if let Some(h) = self.adopted.lock().unwrap().iter().find(|h| h.gen == gen) {
+            h.send(op);
+        }
+    }
+
+    /// Manda `op`: si es de un panel, al proceso de ese panel; si no, a todos.
+    fn send(&self, op: &Op) {
+        match op.pane() {
+            Some(id) => {
+                let gen = self.panes.lock().unwrap().get(&id).map(|p| p.gen);
+                if let Some(gen) = gen {
+                    self.send_to(gen, op);
+                }
+            }
+            None => {
+                let host = self.host.lock().unwrap();
+                if let Some(h) = host.as_ref() {
+                    h.send(op);
+                }
+                for h in self.adopted.lock().unwrap().iter() {
+                    h.send(op);
+                }
+            }
         }
     }
 
@@ -294,6 +399,30 @@ impl Embeds {
     fn send_owned(&self, label: &str, id: u64, op: &Op) {
         if self.owner(id).as_deref() == Some(label) {
             self.send(op);
+        }
+    }
+
+    /// Cierra los paneles (ya sacados de `panes`) y los Etherm de antes que se quedaron sin
+    /// ninguno.
+    fn close_all(&self, ids: &[(u64, u64)]) {
+        for (id, gen) in ids {
+            self.send_to(*gen, &Op::Close { id: *id });
+        }
+        self.retire_empty();
+    }
+
+    /// Un Etherm de antes de actualizar sin paneles ya no hace falta.
+    fn retire_empty(&self) {
+        let empty: Vec<Host> = {
+            let mut adopted = self.adopted.lock().unwrap();
+            let panes = self.panes.lock().unwrap();
+            let (empty, keep): (Vec<Host>, Vec<Host>) = std::mem::take(&mut *adopted).into_iter().partition(|h| !h.detached && !panes.values().any(|p| p.gen == h.gen));
+            *adopted = keep;
+            empty
+        };
+        for h in empty {
+            log::info!("etherm de antes de actualizar sin paneles: se cierra");
+            h.quit();
         }
     }
 }
@@ -308,6 +437,68 @@ fn hwnd_of(_: &tauri::WebviewWindow) -> Result<u64, String> {
     Err("Etherm only runs on Windows".into())
 }
 
+/// Escribe las ordenes en su hilo: un Etherm trabado no traba los comandos de la interfaz.
+fn writer(mut out: impl Write + Send + 'static) -> mpsc::Sender<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in rx {
+            if out.write_all(line.as_bytes()).and_then(|_| out.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    tx
+}
+
+/// Lee los avisos del proceso `gen` hasta que termina y se los pasa a la ventana de cada panel.
+fn reader(app: &AppHandle, gen: u64, input: impl std::io::Read + Send + 'static) {
+    let h = app.clone();
+    std::thread::spawn(move || {
+        let st = h.state::<Embeds>();
+        pump(std::io::BufReader::new(input), |ev| match ev {
+            Ev::Detached { pipe, pid } => {
+                st.acks.lock().unwrap().insert(pipe, pid);
+            }
+            Ev::Panes { panes } => {
+                {
+                    let mut map = st.panes.lock().unwrap();
+                    for p in &panes {
+                        map.entry(p.id).or_insert(Pane { label: String::new(), gen });
+                    }
+                }
+                st.alive.lock().unwrap().extend(panes);
+            }
+            // Uno adoptado que todavia ninguna ventana tomo: se anota para cuando la tome.
+            Ev::Exit { id, code } if st.owner(id).is_some_and(|l| l.is_empty()) => {
+                if let Some(a) = st.alive.lock().unwrap().iter_mut().find(|a| a.id == id) {
+                    a.exited = Some(code.unwrap_or(-1));
+                }
+            }
+            ev => match ev.pane() {
+                // Con "exit" el panel sigue anotado: la interfaz lo cierra (`close`) al cerrar
+                // la pestaña.
+                Some(id) => {
+                    if let Some(label) = st.owner(id).filter(|l| !l.is_empty()) {
+                        let ready = matches!(ev, Ev::Ready { .. });
+                        let _ = h.emit_to(label.as_str(), "etherm-embed", &ev);
+                        if let Some(code) = ready.then(|| st.late_exit.lock().unwrap().remove(&id)).flatten() {
+                            let _ = h.emit_to(label.as_str(), "etherm-embed", &Ev::Exit { id, code: Some(code) });
+                        }
+                    }
+                }
+                None => {
+                    let _ = h.emit("etherm-embed", &ev);
+                }
+            },
+        });
+        log::info!("etherm (proceso {gen}) termino");
+        let last = st.next.load(Ordering::SeqCst);
+        if let Some(ids) = st.forget(gen) {
+            let _ = h.emit("etherm-embed", &Ev::Gone { last, ids });
+        }
+    });
+}
+
 fn spawn(app: &AppHandle, hwnd: u64, gen: u64, keys: Vec<String>) -> Result<Host, String> {
     let exe = path().ok_or("Etherm is not installed")?;
     let mut c = command(&exe);
@@ -319,46 +510,14 @@ fn spawn(app: &AppHandle, hwnd: u64, gen: u64, keys: Vec<String>) -> Result<Host
         c.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = c.spawn().map_err(|e| format!("could not start Etherm: {e}"))?;
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
         return Err("could not talk to Etherm".into());
     };
     log::info!("etherm --embed {hwnd} (pid {})", child.id());
-
-    // Escribe en su hilo: un Etherm trabado no traba los comandos de la interfaz.
-    let (tx, rx) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        for line in rx {
-            if stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).is_err() {
-                break;
-            }
-        }
-    });
-    let h = app.clone();
-    std::thread::spawn(move || {
-        let st = h.state::<Embeds>();
-        pump(std::io::BufReader::new(stdout), |ev| {
-            // A la ventana de su panel; lo que no es de un panel, a todas.
-            match ev.pane() {
-                // Con "exit" el panel sigue anotado: la interfaz lo cierra (`close`) al cerrar
-                // la pestaña.
-                Some(id) => {
-                    if let Some(label) = st.owner(id) {
-                        let _ = h.emit_to(label.as_str(), "etherm-embed", &ev);
-                    }
-                }
-                None => {
-                    let _ = h.emit("etherm-embed", &ev);
-                }
-            }
-        });
-        log::info!("etherm --embed termino");
-        let last = st.next.load(Ordering::SeqCst);
-        if st.forget(gen) {
-            let _ = h.emit("etherm-embed", &Ev::Gone { last });
-        }
-    });
-    let host = Host { tx, child: Arc::new(Mutex::new(child)), gen };
+    let tx = writer(stdin);
+    reader(app, gen, stdout);
+    let host = Host { tx, child: Some(Arc::new(Mutex::new(child))), gen, detached: false };
     host.send(&Op::Keys { chords: keys });
     Ok(host)
 }
@@ -370,9 +529,9 @@ fn ensure<'a>(app: &AppHandle, st: &'a Embeds, hwnd: u64) -> Result<std::sync::M
     // El escritor ya no esta: el proceso murio aunque todavia no se haya leido el final.
     if host.as_ref().is_some_and(|h| !h.send(&Op::Keys { chords: st.keys.lock().unwrap().clone() })) {
         if let Some(old) = host.take() {
-            st.panes.lock().unwrap().clear();
+            let ids = st.drop_panes_of(old.gen);
             old.quit();
-            let _ = app.emit("etherm-embed", &Ev::Gone { last: st.next.load(Ordering::SeqCst) });
+            let _ = app.emit("etherm-embed", &Ev::Gone { last: st.next.load(Ordering::SeqCst), ids });
         }
     }
     if host.is_none() {
@@ -386,28 +545,178 @@ fn ensure<'a>(app: &AppHandle, st: &'a Embeds, hwnd: u64) -> Result<std::sync::M
 /// se estaban mudando ya cambiaron de ventana antes (`etherm_pane_handoff`).
 pub fn window_gone(app: &AppHandle, label: &str) {
     let Some(st) = app.try_state::<Embeds>() else { return };
-    let ids: Vec<u64> = {
+    let ids: Vec<(u64, u64)> = {
         let mut panes = st.panes.lock().unwrap();
-        let ids: Vec<u64> = panes.iter().filter(|(_, l)| *l == label).map(|(id, _)| *id).collect();
-        for id in &ids {
+        let ids: Vec<(u64, u64)> = panes.iter().filter(|(_, p)| p.label == label).map(|(id, p)| (*id, p.gen)).collect();
+        for (id, _) in &ids {
             panes.remove(id);
         }
         ids
     };
-    let mut pending = st.pending.lock().unwrap();
-    for id in ids {
-        pending.remove(&id);
-        st.send(&Op::Close { id });
+    {
+        let mut pending = st.pending.lock().unwrap();
+        for (id, _) in &ids {
+            pending.remove(id);
+        }
+    }
+    st.close_all(&ids);
+}
+
+/// Ethereon se cierra: Etherm tambien (igual se cierra solo al perder stdin). Los que esperan a
+/// la version nueva (`detach_all`) siguen.
+pub fn quit_all(app: &AppHandle) {
+    let Some(st) = app.try_state::<Embeds>() else { return };
+    let mut all: Vec<Host> = st.host.lock().unwrap().take().into_iter().collect();
+    all.append(&mut st.adopted.lock().unwrap());
+    for h in all {
+        if !h.detached {
+            h.quit();
+        }
     }
 }
 
-/// Ethereon se cierra: Etherm tambien (igual se cierra solo al perder stdin).
-pub fn quit_all(app: &AppHandle) {
-    let Some(st) = app.try_state::<Embeds>() else { return };
-    let h = st.host.lock().unwrap().take();
-    if let Some(h) = h {
-        h.quit();
+// ---- actualizar sin cortar las shells (ver apps/etherm/src/detach.rs)
+
+/// Cuanto se espera a que cada Etherm conteste `detach`.
+const DETACH_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Antes de instalar una actualizacion: cada Etherm con paneles sigue andando con sus shells y
+/// espera a la version nueva en sus tubos. Devuelve lo que va en relaunch.json. Uno que no
+/// contesta (una version vieja, sin `detach`) se cierra con Ethereon como antes.
+pub async fn detach_all(app: &AppHandle) -> Vec<Waiting> {
+    let Some(st) = app.try_state::<Embeds>() else { return Vec::new() };
+    let Some(owner) = std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string()) else { return Vec::new() };
+    let mut asked: Vec<(u64, String)> = Vec::new();
+    {
+        let host = st.host.lock().unwrap();
+        let adopted = st.adopted.lock().unwrap();
+        let panes = st.panes.lock().unwrap();
+        for h in host.iter().chain(adopted.iter()) {
+            if !panes.values().any(|p| p.gen == h.gen) {
+                continue;
+            }
+            let pipe = format!("etherm-adopt-{}", hex(&ethereon_core::vault::random::<8>()));
+            if h.send(&Op::Detach { pipe: pipe.clone(), owner: owner.clone() }) {
+                asked.push((h.gen, pipe));
+            }
+        }
     }
+    let start = std::time::Instant::now();
+    while start.elapsed() < DETACH_WAIT && !asked.iter().all(|(_, p)| st.acks.lock().unwrap().contains_key(p)) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let acks = std::mem::take(&mut *st.acks.lock().unwrap());
+    let mut out = Vec::new();
+    let mut host = st.host.lock().unwrap();
+    let mut adopted = st.adopted.lock().unwrap();
+    for (gen, pipe) in asked {
+        let Some(pid) = acks.get(&pipe).copied() else {
+            log::warn!("etherm (proceso {gen}) no contesto detach: sus shells se cortan al actualizar");
+            continue;
+        };
+        for h in host.iter_mut().chain(adopted.iter_mut()) {
+            if h.gen == gen {
+                h.detached = true;
+            }
+        }
+        log::info!("etherm (pid {pid}) sigue durante la actualizacion en {pipe}");
+        out.push(Waiting { pipe, pid });
+    }
+    out
+}
+
+/// La instalacion fallo y esta Ethereon sigue: todo vuelve a ser por stdin.
+pub fn reattach_all(app: &AppHandle) {
+    let Some(st) = app.try_state::<Embeds>() else { return };
+    let mut host = st.host.lock().unwrap();
+    let mut adopted = st.adopted.lock().unwrap();
+    for h in host.iter_mut().chain(adopted.iter_mut()) {
+        if h.detached {
+            h.detached = false;
+            h.send(&Op::Attach);
+        }
+    }
+}
+
+/// En la version nueva, al arrancar: se conecta a los Etherm que siguieron con sus shells.
+/// `next`: el ultimo panel de la version anterior (los nuevos van despues, asi un panel viejo
+/// nunca se confunde con uno nuevo).
+pub fn adopt(app: &AppHandle, waiting: Vec<Waiting>, next: u64) {
+    let st = app.state::<Embeds>();
+    st.next.fetch_max(next, Ordering::SeqCst);
+    if waiting.is_empty() {
+        return;
+    }
+    st.adopting.store(true, Ordering::SeqCst);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let st = app.state::<Embeds>();
+        for w in waiting {
+            match connect(&w) {
+                Ok((ops, ev)) => {
+                    let gen = st.gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let tx = writer(ops);
+                    let host = Host { tx, child: None, gen, detached: false };
+                    host.send(&Op::Keys { chords: st.keys.lock().unwrap().clone() });
+                    st.adopted.lock().unwrap().push(host);
+                    reader(&app, gen, ev);
+                    log::info!("etherm (pid {}) adoptado con sus paneles", w.pid);
+                    // Hasta que cuente sus paneles (lo primero que manda).
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < std::time::Duration::from_secs(3) && !st.panes.lock().unwrap().values().any(|p| p.gen == gen) {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+                Err(e) => log::warn!("no se pudo volver a conectar con etherm (pid {}): {e}", w.pid),
+            }
+        }
+        st.adopting.store(false, Ordering::SeqCst);
+        // Sin ninguno vivo (todas las shells terminaron), no hace falta.
+        st.retire_empty();
+    });
+}
+
+/// Los dos tubos de un host que espera, si es el que dice ser (su pid).
+#[cfg(windows)]
+fn connect(w: &Waiting) -> Result<(std::fs::File, std::fs::File), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    if !w.pipe.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return Err("bad pipe name".into());
+    }
+    let open = |path: String, write: bool| -> Result<std::fs::File, String> {
+        let mut last = String::new();
+        for _ in 0..50 {
+            match std::fs::OpenOptions::new().write(write).read(!write).open(&path) {
+                Ok(f) => {
+                    let mut pid = 0u32;
+                    let ok = unsafe { GetNamedPipeServerProcessId(HANDLE(f.as_raw_handle()), &mut pid) }.is_ok() && pid == w.pid;
+                    return if ok { Ok(f) } else { Err(format!("{path} is not served by pid {}", w.pid)) };
+                }
+                Err(e) => last = e.to_string(),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err(format!("{path}: {last}"))
+    };
+    let ops = open(format!(r"\\.\pipe\{}.ops", w.pipe), true)?;
+    let ev = open(format!(r"\\.\pipe\{}.ev", w.pipe), false)?;
+    Ok((ops, ev))
+}
+
+#[cfg(not(windows))]
+fn connect(_: &Waiting) -> Result<(std::fs::File, std::fs::File), String> {
+    Err("Etherm only runs on Windows".into())
+}
+
+/// El ultimo panel abierto (va en relaunch.json).
+pub fn last_pane(app: &AppHandle) -> u64 {
+    app.try_state::<Embeds>().map(|st| st.next.load(Ordering::SeqCst)).unwrap_or(0)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn err(e: String) -> ethereon_core::Error {
@@ -439,7 +748,8 @@ pub fn etherm_pane_open(
     let parent = hwnd_of(&window).map_err(err)?;
     let host = ensure(&app, &st, parent).map_err(err)?;
     let id = st.next.fetch_add(1, Ordering::SeqCst) + 1;
-    st.panes.lock().unwrap().insert(id, window.label().to_string());
+    let gen = host.as_ref().map(|h| h.gen).unwrap_or_default();
+    st.panes.lock().unwrap().insert(id, Pane { label: window.label().to_string(), gen });
     let op = Op::Open { id, parent, shell: embed_shell(shell.as_deref()), cwd: cwd.filter(|c| !c.is_empty()), rect, visible, focus };
     if !host.as_ref().is_some_and(|h| h.send(&op)) {
         st.panes.lock().unwrap().remove(&id);
@@ -454,15 +764,21 @@ pub fn etherm_pane_open(
 pub fn etherm_pane_attach(app: AppHandle, window: tauri::WebviewWindow, id: u64, rect: Rect, visible: bool) -> Result<(), ethereon_core::Error> {
     let st = app.state::<Embeds>();
     let parent = hwnd_of(&window).map_err(err)?;
-    let host = st.host.lock().unwrap();
-    let Some(h) = host.as_ref() else { return Err(err("Etherm stopped".into())) };
-    {
+    let gen = {
         let mut panes = st.panes.lock().unwrap();
-        let Some(owner) = panes.get_mut(&id) else { return Err(err("that Etherm pane is gone".into())) };
-        *owner = window.label().to_string();
-    }
+        let Some(p) = panes.get_mut(&id) else { return Err(err("that Etherm pane is gone".into())) };
+        p.label = window.label().to_string();
+        p.gen
+    };
     st.pending.lock().unwrap().remove(&id);
-    h.send(&Op::Reparent { id, parent, rect, visible });
+    {
+        let mut alive = st.alive.lock().unwrap();
+        if let Some(code) = alive.iter().find(|a| a.id == id).and_then(|a| a.exited) {
+            st.late_exit.lock().unwrap().insert(id, code);
+        }
+        alive.retain(|a| a.id != id);
+    }
+    st.send_to(gen, &Op::Reparent { id, parent, rect, visible });
     Ok(())
 }
 
@@ -484,7 +800,7 @@ pub async fn etherm_pane_handoff(app: AppHandle, ids: Vec<u64>, label: String) -
     let st = app.state::<Embeds>();
     for id in ids {
         // Si la otra ventana ya lo tomo (`etherm_pane_attach` llego antes), queda como esta.
-        let moved = st.panes.lock().unwrap().get_mut(&id).filter(|o| **o != label).map(|o| *o = label.clone()).is_some();
+        let moved = st.panes.lock().unwrap().get_mut(&id).filter(|p| p.label != label).map(|p| p.label = label.clone()).is_some();
         if moved {
             st.pending.lock().unwrap().insert(id);
             st.send(&Op::Reparent { id, parent, rect: PARKED, visible: false });
@@ -498,9 +814,8 @@ pub async fn etherm_pane_handoff(app: AppHandle, ids: Vec<u64>, label: String) -
 #[tauri::command]
 pub fn etherm_window_reset(app: AppHandle, window: tauri::WebviewWindow) {
     let st = app.state::<Embeds>();
-    for id in st.orphans_of(window.label()) {
-        st.send(&Op::Close { id });
-    }
+    let ids = st.orphans_of(window.label());
+    st.close_all(&ids);
 }
 
 #[tauri::command]
@@ -549,16 +864,15 @@ pub fn etherm_pane_input(app: AppHandle, window: tauri::WebviewWindow, id: u64, 
 pub fn etherm_pane_close(app: AppHandle, window: tauri::WebviewWindow, id: u64) {
     let st = app.state::<Embeds>();
     let label = window.label();
-    let mine = {
+    let gen = {
         let mut panes = st.panes.lock().unwrap();
-        let mine = panes.get(&id).is_some_and(|l| l == label);
-        if mine {
-            panes.remove(&id);
+        match panes.get(&id) {
+            Some(p) if p.label == label => panes.remove(&id).map(|p| p.gen),
+            _ => None,
         }
-        mine
     };
-    if mine {
-        st.send(&Op::Close { id });
+    if let Some(gen) = gen {
+        st.close_all(&[(id, gen)]);
     }
 }
 
@@ -576,6 +890,21 @@ pub fn etherm_keys(app: AppHandle, chords: Vec<String>) {
         *keys = chords.clone();
     }
     st.send(&Op::Keys { chords });
+}
+
+/// Los paneles que siguieron andando durante la actualizacion y que ninguna ventana tomo
+/// todavia (la sesion guardada los vuelve a poner en sus pestañas; los demas van a pestañas
+/// nuevas). Espera a que termine de conectarse a ellos.
+#[tauri::command]
+pub async fn etherm_adopted(app: AppHandle) -> Vec<Alive> {
+    let st = app.state::<Embeds>();
+    let start = std::time::Instant::now();
+    while st.adopting.load(Ordering::SeqCst) && start.elapsed() < std::time::Duration::from_secs(8) {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    let panes = st.panes.lock().unwrap();
+    let out: Vec<Alive> = st.alive.lock().unwrap().iter().filter(|a| panes.get(&a.id).is_some_and(|p| p.label.is_empty())).cloned().collect();
+    out
 }
 
 #[cfg(test)]
@@ -625,7 +954,7 @@ mod tests {
         assert_eq!(parse(r#"{"ev":"nuevo","id":1}"#), None);
         assert_eq!(parse(r#"{"ev":"gone"}"#), None);
         // A la interfaz le llega con "ev".
-        assert_eq!(serde_json::to_value(Ev::Gone { last: 3 }).unwrap(), serde_json::json!({ "ev": "gone", "last": 3 }));
+        assert_eq!(serde_json::to_value(Ev::Gone { last: 3, ids: vec![] }).unwrap(), serde_json::json!({ "ev": "gone", "last": 3 }));
     }
 
     #[test]
@@ -661,9 +990,10 @@ mod tests {
     #[test]
     fn reloaded_windows_lose_their_panes() {
         let st = Embeds::default();
-        st.panes.lock().unwrap().extend([(1, "main".to_string()), (2, "main".to_string()), (3, "term-1".to_string())]);
+        let p = |l: &str| Pane { label: l.into(), gen: 1 };
+        st.panes.lock().unwrap().extend([(1, p("main")), (2, p("main")), (3, p("term-1"))]);
         st.pending.lock().unwrap().insert(2); // se le esta mudando a "main"
-        assert_eq!(st.orphans_of("main"), [1]);
+        assert_eq!(st.orphans_of("main"), [(1, 1)]);
         assert_eq!(st.owner(2).as_deref(), Some("main"));
         assert_eq!(st.owner(3).as_deref(), Some("term-1"));
         assert!(st.orphans_of("main").is_empty());
@@ -672,12 +1002,75 @@ mod tests {
     #[test]
     fn panes_belong_to_their_window() {
         let st = Embeds::default();
-        st.panes.lock().unwrap().insert(1, "main".into());
+        st.panes.lock().unwrap().insert(1, Pane { label: "main".into(), gen: 1 });
         assert_eq!(st.owner(1).as_deref(), Some("main"));
         assert_eq!(st.owner(2), None);
         // Sin proceso, mandar no hace nada (ni traba).
         st.send_owned("main", 1, &Op::Focus { id: 1 });
         st.send_owned("term-1", 1, &Op::Focus { id: 1 });
-        assert!(!st.forget(1));
+        assert!(st.forget(1).is_none());
+    }
+
+    fn host(gen: u64) -> (Host, mpsc::Receiver<String>) {
+        let (tx, rx) = mpsc::channel();
+        (Host { tx, child: None, gen, detached: false }, rx)
+    }
+
+    /// Cada orden de un panel va al Etherm de ese panel; las de todos, a todos. Un Etherm de
+    /// antes de actualizar se cierra cuando se cierra su ultimo panel.
+    #[test]
+    fn ops_go_to_the_pane_s_own_etherm() {
+        let st = Embeds::default();
+        let (new, new_rx) = host(2);
+        let (old, old_rx) = host(1);
+        *st.host.lock().unwrap() = Some(new);
+        st.adopted.lock().unwrap().push(old);
+        st.panes.lock().unwrap().extend([(3, Pane { label: "main".into(), gen: 1 }), (9, Pane { label: "main".into(), gen: 2 })]);
+        st.send_owned("main", 3, &Op::Focus { id: 3 });
+        st.send_owned("main", 9, &Op::Focus { id: 9 });
+        assert_eq!(old_rx.try_recv().unwrap(), Op::Focus { id: 3 }.line());
+        assert_eq!(new_rx.try_recv().unwrap(), Op::Focus { id: 9 }.line());
+        st.send(&Op::Blur);
+        assert_eq!(old_rx.try_recv().unwrap(), Op::Blur.line());
+        assert_eq!(new_rx.try_recv().unwrap(), Op::Blur.line());
+
+        // Se cierra el panel viejo: le llega close y despues quit (ya no tiene paneles).
+        st.panes.lock().unwrap().remove(&3);
+        st.close_all(&[(3, 1)]);
+        assert_eq!(old_rx.try_recv().unwrap(), Op::Close { id: 3 }.line());
+        assert_eq!(old_rx.try_recv().unwrap(), Op::Quit.line());
+        assert!(st.adopted.lock().unwrap().is_empty());
+        // El nuevo sigue.
+        assert!(st.host.lock().unwrap().is_some());
+        assert!(new_rx.try_recv().is_err());
+    }
+
+    /// Cuando termina un Etherm se avisa con sus paneles, no con los del otro.
+    #[test]
+    fn a_dead_etherm_takes_only_its_panes() {
+        let st = Embeds::default();
+        let (new, _a) = host(2);
+        let (old, _b) = host(1);
+        *st.host.lock().unwrap() = Some(new);
+        st.adopted.lock().unwrap().push(old);
+        st.panes.lock().unwrap().extend([(3, Pane { label: "main".into(), gen: 1 }), (4, Pane { label: String::new(), gen: 1 }), (9, Pane { label: "main".into(), gen: 2 })]);
+        let mut ids = st.forget(1).unwrap();
+        ids.sort();
+        assert_eq!(ids, [3, 4]);
+        assert_eq!(st.owner(9).as_deref(), Some("main"));
+        assert!(st.host.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn new_messages_parse() {
+        assert_eq!(parse(r#"{"ev":"detached","pipe":"etherm-adopt-1","pid":42}"#), Some(Ev::Detached { pipe: "etherm-adopt-1".into(), pid: 42 }));
+        assert_eq!(
+            parse(r#"{"ev":"panes","panes":[{"id":3,"cwd":"C:\\x","title":"claude"},{"id":4,"exited":0}]}"#),
+            Some(Ev::Panes { panes: vec![Alive { id: 3, cwd: Some(r"C:\x".into()), title: Some("claude".into()), exited: None }, Alive { id: 4, cwd: None, title: None, exited: Some(0) }] })
+        );
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&Op::Detach { pipe: "p".into(), owner: "C:/e.exe".into() }.line()).unwrap(), serde_json::json!({ "op": "detach", "pipe": "p", "owner": "C:/e.exe" }));
+        assert_eq!(Op::Attach.line(), "{\"op\":\"attach\"}\n");
+        // "gone" lleva los paneles de ese proceso.
+        assert_eq!(serde_json::to_string(&Ev::Gone { last: 9, ids: vec![3] }).unwrap(), r#"{"ev":"gone","last":9,"ids":[3]}"#);
     }
 }

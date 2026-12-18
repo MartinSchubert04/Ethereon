@@ -247,7 +247,7 @@ function init() {
   listen<EthermEvent>("etherm-embed", (e) => {
     const ev = e.payload;
     if (ev.ev === "gone") {
-      for (const p of [...panes.values()]) if (p.id <= ev.last) p.on(ev);
+      for (const p of [...panes.values()]) if (ev.ids?.length ? ev.ids.includes(p.id) : p.id <= ev.last) p.on(ev);
       return;
     }
     if (ev.ev === "hello") return;

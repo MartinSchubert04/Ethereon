@@ -289,6 +289,10 @@ pub fn run() {
             // Despues de una actualizacion vuelve como estaba; si no, respeta --hidden
             // (el arranque con Windows).
             let relaunch = updater::take_relaunch(&handle);
+            // Las shells de Etherm que siguieron andando durante la actualizacion.
+            if let Some(r) = relaunch.as_ref() {
+                etherm::adopt(&handle, r.etherm.clone(), r.etherm_last);
+            }
             // Se actualizo con el vault abierto: vuelve abierto (ver handoff.rs).
             if let Some(pipe) = relaunch.as_ref().and_then(|r| r.handoff.as_deref()) {
                 match handoff::take(pipe).map(|k| handle.state::<AppState>().broker.unlock_with_key(k)) {
@@ -428,6 +432,8 @@ pub fn run() {
             etherm::etherm_pane_input,
             etherm::etherm_pane_close,
             etherm::etherm_keys,
+            etherm::etherm_adopted,
+            updater::update_rehearse,
             fonts::system_fonts,
             fonts::wt_font,
             hotkey::take_open_here,

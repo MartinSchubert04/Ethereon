@@ -83,6 +83,12 @@ pub struct Relaunch {
     /// El tubo donde espera la clave del vault (ver handoff.rs), si estaba abierto.
     #[serde(default)]
     pub handoff: Option<String>,
+    /// Los Etherm que siguen con sus shells (Claude Code, lo que este corriendo) y esperan a la
+    /// version nueva (ver apps/etherm/src/detach.rs), y el ultimo panel que se abrio.
+    #[serde(default)]
+    pub etherm: Vec<crate::etherm::Waiting>,
+    #[serde(default)]
+    pub etherm_last: u64,
 }
 
 fn relaunch_path(app: &AppHandle) -> Option<PathBuf> {
@@ -260,18 +266,7 @@ pub fn session_take(state: tauri::State<'_, AppState>) -> Result<Option<serde_js
 pub async fn apply(app: &AppHandle) {
     let state = app.state::<AppState>();
     let Some((update, bytes)) = state.update.lock().unwrap().ready.take() else { return };
-    // Lo que hay que guardar en el vault se guarda antes de pasar la clave.
-    save_session(app).await;
-    let keeper = state.broker.handoff_key().and_then(crate::handoff::spawn);
-    let relaunch = Relaunch { show_main: app.get_webview_window("main").is_some(), handoff: keeper.as_ref().map(|k| k.0.clone()) };
-    if let (Some(path), Ok(json)) = (relaunch_path(app), serde_json::to_vec(&relaunch)) {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, json);
-    }
-    crate::save_config(app);
-    state.broker.lock().await;
+    let keeper = prepare(app).await;
     spawn_relaunch_watchdog();
     if let Err(e) = update.install(&bytes) {
         if let Some(path) = relaunch_path(app) {
@@ -280,9 +275,50 @@ pub async fn apply(app: &AppHandle) {
         if let Some((_, mut child)) = keeper {
             let _ = child.kill();
         }
+        crate::etherm::reattach_all(app);
         set_info(app, None);
         log::error!("no se pudo actualizar: {e}");
     }
+}
+
+/// Ensayo de una actualizacion, solo en desarrollo con ETHEREON_TEST=1: todo lo de `apply`
+/// menos el instalador, y la app termina como si la cerrara el instalador. Al abrirla de nuevo
+/// vuelve como despues de actualizar (sesion, vault, shells de Etherm).
+#[tauri::command]
+pub async fn update_rehearse(app: AppHandle) -> Result<(), String> {
+    if !cfg!(debug_assertions) || std::env::var("ETHEREON_TEST").as_deref() != Ok("1") {
+        return Err("only in a debug build with ETHEREON_TEST=1".into());
+    }
+    prepare(&app).await;
+    log::info!("ensayo de actualizacion: la app termina");
+    std::process::exit(0);
+}
+
+/// Lo de antes de instalar: guarda la sesion, deja la clave del vault esperando, pide a Etherm
+/// que siga con sus shells, escribe relaunch.json y bloquea el vault. Devuelve la copia que
+/// guarda la clave (para cerrarla si la instalacion falla).
+async fn prepare(app: &AppHandle) -> Option<(String, std::process::Child)> {
+    let state = app.state::<AppState>();
+    // Lo que hay que guardar en el vault se guarda antes de pasar la clave.
+    save_session(app).await;
+    let keeper = state.broker.handoff_key().and_then(crate::handoff::spawn);
+    // Las shells de las pestañas de Etherm no se cortan: esperan a la version nueva.
+    let etherm = crate::etherm::detach_all(app).await;
+    let relaunch = Relaunch {
+        show_main: app.get_webview_window("main").is_some(),
+        handoff: keeper.as_ref().map(|k| k.0.clone()),
+        etherm,
+        etherm_last: crate::etherm::last_pane(app),
+    };
+    if let (Some(path), Ok(json)) = (relaunch_path(app), serde_json::to_vec(&relaunch)) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, json);
+    }
+    crate::save_config(app);
+    state.broker.lock().await;
+    keeper
 }
 
 /// Respaldo por si el instalador no vuelve a abrir la app (lo hace "como el usuario del

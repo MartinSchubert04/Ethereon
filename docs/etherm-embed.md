@@ -51,7 +51,9 @@ Ethereon → Etherm (stdin):
 | `input` | `id`, `text` | type text into the pane's shell (snippets, paste from Ethereon) |
 | `keys` | `chords` ["ctrl+t","ctrl+tab",...] | chords Etherm must NOT handle in panes, but forward as `key` events. Sent once after start and whenever Ethereon's shortcut prefs change |
 | `close` | `id` | kill the pane's session and destroy its window |
-| `quit` | — | close everything and exit (also: stdin EOF = quit) |
+| `detach` | `pipe`, `owner` | before an update: keep the shells, wait for the new Ethereon on `\\.\pipe\<pipe>.ops` / `.ev` (see below) |
+| `attach` | — | the update failed: back to stdin only |
+| `quit` | — | close everything and exit (also: stdin EOF = quit, unless detached) |
 
 Etherm → Ethereon (stdout; nothing else may be printed on stdout):
 
@@ -66,6 +68,25 @@ Etherm → Ethereon (stdout; nothing else may be printed on stdout):
 | `bell` | `id` | bell |
 | `exit` | `id`, `code` | the shell exited (Ethereon closes the tab like a local tab) |
 | `error` | `id` (optional), `message` | something failed |
+| `detached` | `pipe`, `pid` | answer to `detach`: the pipes exist |
+| `panes` | `panes` [{id, cwd, title, exited}] | to the Ethereon that connected through the pipes: the panes still alive |
+
+### Updating without cutting the shells
+
+Added in December 2026 so Claude Code sessions in Etherm tabs survive an Ethereon update.
+`updater::prepare` (before the installer) sends `detach` to every Etherm host that has panes and
+writes the pipes, the hosts' pids and the last pane id into `relaunch.json`. The installer closes
+Ethereon; the hosts keep their sessions as orphans. The new version (`etherm::adopt` at startup)
+connects to the pipes, checks the server pid, and registers the panes with no window. The saved
+session keeps each Etherm tab's pane id (`eid`), so `restoreSession` attaches the same pane
+(`reparent`); panes that are not in the session (vault locked at update time) open in new tabs, and a
+shell that exited meanwhile closes its tab once it is drawn again. New pane ids start after the old
+ones. Several hosts can be alive at once: each pane remembers its host (`Embeds::panes`), new panes go
+to the installed version, and an adopted host quits when its last pane closes. If the install fails,
+`attach` restores the old behavior. Rehearse it in a debug build with `ETHEREON_TEST=1` by invoking
+`update_rehearse` (everything but the installer, then the app exits); start it again and the tabs come
+back with their shells. Only Etherm tabs are covered: Ethereon's own xterm tabs and SSH sessions are
+still restored as before (reconnected, with the old text).
 
 Shell ids map like `apps/desktop/src-tauri/src/etherm.rs::shell_args` (powershell, cmd, wsl, gitbash,
 pwsh/null = default). If the host process dies, Ethereon shows each pane's "process ended" state with a
