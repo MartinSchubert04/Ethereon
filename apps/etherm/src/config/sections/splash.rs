@@ -242,6 +242,8 @@ settings! {
             "Show in", "The first tab of each window, or every new tab.", since "0.9.0";
         shells: Vec<String> = vec!["pwsh".to_string(), "powershell".to_string()], Kind::Text, apply NEW_TABS,
             "Shells", "Profiles that get the splash (pwsh, powershell, bash, wsl, cmd or a profile id). Empty: all.", since "0.9.0";
+        keep_on_clear: bool = true, Kind::Bool, apply NONE,
+            "Keep on clear", "Clearing the screen (clear, cls, Ctrl+L) removes the commands and their output, not the splash: it stays at the top, still moving, with the prompt below it as in a new tab.", since "0.14.0";
     }
 
     /// [splash.media]

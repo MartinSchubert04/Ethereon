@@ -69,7 +69,9 @@ instead of the splash.
 `min` is the smallest window (columns, rows) that shows it. `cursor` is the row where the shell starts
 (by default, two below the last thing drawn). In a window wider than what the layers take, the whole
 splash moves right to sit in the center (`"center": false` keeps it at the left); something that already
-reaches the right edge (an `at` of -1 or 0, a full-width image) keeps it where it is. `layers` are drawn
+reaches the right edge (an `at` of -1 or 0, a full-width image) keeps it where it is. A clear (`cls`,
+Ctrl+L) draws the splash again with the same rows, columns and marker cells (`[splash] keep_on_clear`, on
+by default), so an overlay that finds its art through them keeps finding it. `layers` are drawn
 in order; every layer takes:
 
 | Key | |

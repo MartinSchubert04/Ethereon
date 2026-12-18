@@ -1180,17 +1180,48 @@ pub fn compose(w: &Want, preset: cs::Preset, peek: Option<&mut super::Peek>, art
     render(&plan, &ctx, w.cols, w.rows, art)
 }
 
-/// Arma el splash en otro hilo mientras se crea la ventana (o la pestaña).
-pub fn start(cfg: &Config, look: &Look, shell: &crate::pty::Shell, cwd: Option<&Path>, cols: u16, rows: u16) -> super::Pending {
+/// Lo que arma el splash de una pestaña: con esto se vuelve a armar para otro tamaño (despues de un
+/// clear lo dibuja de nuevo, ver `[splash] keep_on_clear` en emu.rs).
+pub struct Recipe {
+    want: Want,
+    preset: cs::Preset,
+}
+
+impl Recipe {
+    /// El splash para `cols` x `rows` (tarda: datos de la maquina, imagenes). None: no entra.
+    pub fn build(&self, cols: u16, rows: u16) -> Option<Vec<u8>> {
+        let mut w = self.want.clone();
+        w.cols = cols;
+        w.rows = rows;
+        compose(&w, self.preset, None, &mut media_live)
+    }
+
+    /// Lo arma en otro hilo mientras se crea la ventana (o la pestaña).
+    pub fn start(self: &Arc<Self>, cols: u16, rows: u16) -> super::Pending {
+        let r = self.clone();
+        super::Pending(std::thread::Builder::new().name("splash".into()).spawn(move || r.build(cols, rows)).ok())
+    }
+}
+
+/// Como armar el splash de una pestaña con esta config y esta shell; None si no lleva.
+pub fn recipe(cfg: &Config, look: &Look, shell: &crate::pty::Shell, cwd: Option<&Path>) -> Option<Arc<Recipe>> {
     if cfg.startup.splash == crate::config::sections::window::Splash::Off || !wants(cfg, shell) {
-        return super::Pending(None);
+        return None;
     }
     let preset = chosen(cfg);
     if preset == cs::Preset::Off {
-        return super::Pending(None);
+        return None;
     }
-    let Some(w) = Want::new(cfg, look, shell, cwd, cols, rows) else { return super::Pending(None) };
-    super::Pending(std::thread::Builder::new().name("splash".into()).spawn(move || compose(&w, preset, None, &mut media_live)).ok())
+    let want = Want::new(cfg, look, shell, cwd, 0, 0)?;
+    Some(Arc::new(Recipe { want, preset }))
+}
+
+/// Arma el splash en otro hilo mientras se crea la ventana (o la pestaña).
+pub fn start(cfg: &Config, look: &Look, shell: &crate::pty::Shell, cwd: Option<&Path>, cols: u16, rows: u16) -> super::Pending {
+    match recipe(cfg, look, shell, cwd) {
+        Some(r) => r.start(cols, rows),
+        None => super::Pending(None),
+    }
 }
 
 #[cfg(test)]

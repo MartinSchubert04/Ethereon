@@ -672,14 +672,19 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
     // El splash de athanor, como en la primera pestaña de una ventana suelta: el perfil no lo dibuja
     // dentro de Etherm (cuenta con que ya lo dibujo Etherm), asi que sin esto no sale nunca.
     let splash_on = tab_cfg.startup.splash != config::sections::window::Splash::Off;
-    let pre: Option<crate::pty::Pre> = splash_on.then(|| {
-        let sp = crate::splash::start(&tab_cfg, &style, &shell, dir.as_deref(), cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16);
+    // La receta queda en el panel: un clear vuelve a dibujar el splash (`[splash] keep_on_clear`).
+    let recipe = if splash_on { crate::splash::fetch::recipe(&tab_cfg, &style, &shell, dir.as_deref()) } else { None };
+    let pre: Option<crate::pty::Pre> = recipe.as_ref().map(|r| {
+        let sp = r.start(cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16);
         Box::new(move || sp.wait()) as crate::pty::Pre
     });
     // La sesion avisa al host (por id), no a la ventana del panel: ver el comentario de arriba.
     let session = Session::spawn(id as usize, shell.clone(), dir.as_deref(), cols, rows, style.palette.clone(), v, Target::new(host), crate::WM_WAKE, crate::WM_EXIT, pre);
     let session = match session {
-        Ok(s) => s,
+        Ok(s) => {
+            s.emu.lock().unwrap().set_splash_recipe(recipe);
+            s
+        }
         Err(e) => {
             unsafe {
                 let _ = DestroyWindow(hwnd);

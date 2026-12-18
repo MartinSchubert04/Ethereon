@@ -479,6 +479,15 @@ fastfetch, with an image that keeps moving. Settings → Splash, or `[splash]` i
 `gap` and the paddings place the image and the info. When the window is too narrow, the image goes
 above the info; when it is too short, the image shrinks.
 
+`keep_on_clear` (on by default; Settings → Splash → "Keep on clear") keeps the splash when the shell
+clears the screen (`clear`, `cls`, `Clear-Host`, Ctrl+L): the commands and their output go, the splash is
+drawn again at the top, still moving, and the prompt continues below it as in a new tab. Tabs without a
+splash are not affected. ConPTY doesn't know: after a clear it puts its row 1 at the top,
+so until the output pushes the splash into the history Etherm moves ConPTY's rows down by the splash's
+height (`emu.rs`, `Lift`). After a resize, the splash is built again for the new size (in the background,
+half a second after the last change), so the next clear draws it whole and centered; when the design no
+longer fits, a clear is a plain one. Off: a clear takes the splash too.
+
 ### Designs
 
 A design is a folder in `~/.config/etherm/designs/<name>/` with a `design.json` (texts, data, images, colors and

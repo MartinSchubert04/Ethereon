@@ -312,6 +312,16 @@ pub fn spawn(shell: &Shell, cwd: Option<&Path>, cols: u16, rows: u16, emu: Arc<M
                 let mut e = emu.lock().unwrap();
                 e.feed(&bytes);
                 crate::trace::fed(&e.term);
+                // Para volver a dibujarlo despues de un clear (`[splash] keep_on_clear`).
+                e.keep_splash(bytes, cols as usize, rows as usize);
+                // La grilla cambio de tamaño mientras se armaba (un panel de Ethereon que se acomoda):
+                // el guardado se rehace para el de ahora.
+                use alacritty_terminal::grid::Dimensions;
+                let now = (e.term.columns(), e.term.screen_lines());
+                drop(e);
+                if now != (cols as usize, rows as usize) {
+                    crate::emu::refit_splash(&emu, now.0, now.1);
+                }
             }
         }
         {
