@@ -658,13 +658,26 @@ Ethereon → Etherm (stdin):
 | `keys` | `chords` | Ethereon's shortcuts: forwarded as `key` instead of handled |
 | `close` | `id` | kill the session, destroy the pane |
 | `reparent` | `id`, `parent`, `rect`, `visible` (default true) | move the pane to another Ethereon window with its session, scrollback and atlas; holes are reset; answers `ready` again |
-| `quit` | | close everything and exit (stdin EOF too) |
+| `detach` | `pipe`, `owner` | Ethereon is about to update: create `\\.\pipe\<pipe>.ops` (ops in) and `<pipe>.ev` (events out), answer `detached {pipe, pid}`, and from then on losing stdin/stdout does not close the host |
+| `attach` | | the update failed: back to stdin only |
+| `quit` | | close everything and exit (stdin EOF too, unless detached) |
 
 Etherm → Ethereon (stdout): `hello {version}`, `ready {id, hwnd}` (pane created and drawn once,
 also after `reparent`), `title {id, title}` (OSC 0/2, only when it changes), `cwd {id, path}`
 (OSC 7 / 9;9), `focus {id}` (the pane got focus by a click or Windows restoring it; not after a
 `focus` op), `key {id, chord}`, `bell {id}`, `exit {id, code}` (signed, like `%errorlevel%`; the
-pane stays with a message until `close`), `error {id?, message}`.
+pane stays with a message until `close`), `error {id?, message}`, `detached {pipe, pid}`,
+`panes {panes: [{id, cwd?, title?, exited?}]}` (after `hello`, to the Ethereon that connected
+through the pipes).
+
+**Updates without cutting the shells** (`src/detach.rs`): before installing, Ethereon sends
+`detach`; the installer closes Ethereon, the pane windows go with it and the sessions keep running
+(Claude Code and anything else inside). The updated Ethereon connects to both pipes (only a process
+whose image is `owner` is accepted; it checks the server pid), gets `hello` and `panes`, and puts
+each pane back in its tab with `reparent`. From then on the pipes are the host's stdin/stdout. If
+nobody connects within 30 minutes the host quits. New panes open in a new host (the installed
+version); the old one quits when its last pane closes. Test: `cargo run -p etherm --example
+detachtest -- <folder>`.
 
 Chords use Ethereon's format (`Ctrl+Shift+T`, `Ctrl+,`, `Ctrl+=`, `Ctrl+Tab`, `Win+…`) or
 Etherm's (`ctrl+shift+t`, `ctrl+comma`), case-insensitive and exact (Ctrl+T is not Ctrl+Shift+T).

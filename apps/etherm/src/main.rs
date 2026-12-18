@@ -22,6 +22,7 @@
 mod bell;
 mod chrome;
 mod config;
+mod detach;
 mod embed;
 mod emu;
 mod glyphs;

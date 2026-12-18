@@ -97,7 +97,7 @@ fn prune(d: &std::path::Path) {
     if all.len() <= KEEP {
         return;
     }
-    all.sort_by(|a, b| b.0.cmp(&a.0));
+    all.sort_by_key(|e| std::cmp::Reverse(e.0));
     for (_, p) in all.drain(KEEP..) {
         let _ = std::fs::remove_file(p);
     }

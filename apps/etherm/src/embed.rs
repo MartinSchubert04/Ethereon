@@ -28,7 +28,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::Instant;
 
@@ -142,6 +142,14 @@ pub enum Op {
         #[serde(default = "yes")]
         visible: bool,
     },
+    /// Ethereon se va a actualizar: las shells siguen y la version nueva se conecta a los tubos
+    /// `<pipe>.ops` / `<pipe>.ev` (solo si su exe es `owner`). Ver detach.rs.
+    Detach {
+        pipe: String,
+        owner: String,
+    },
+    /// La actualizacion no se hizo: se vuelve a hablar solo por stdin.
+    Attach,
     Quit,
 }
 
@@ -183,6 +191,29 @@ pub enum Ev {
         id: Option<u64>,
         message: String,
     },
+    /// Contesta `detach`: los tubos ya existen. `pid`: el de este host, para que la version nueva
+    /// sepa que se conecta a el y no a otro que haya tomado el nombre.
+    Detached {
+        pipe: String,
+        pid: u32,
+    },
+    /// A la Ethereon que se conecto por los tubos: los paneles que siguen (despues de `hello`).
+    Panes {
+        panes: Vec<Alive>,
+    },
+}
+
+/// Un panel que sobrevivio a la actualizacion de Ethereon.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Alive {
+    pub id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// La shell ya termino (con este codigo) mientras no habia Ethereon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exited: Option<i64>,
 }
 
 /// Una linea de stdin: la orden o el error (con el id del panel, si se pudo leer).
@@ -312,22 +343,33 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static OUT: Mutex<Option<mpsc::Sender<String>>> = Mutex::new(None);
 static QUEUE: Mutex<VecDeque<Result<Op, (Option<u64>, String)>>> = Mutex::new(VecDeque::new());
+/// Por donde se habla ahora: 1 = stdin/stdout, despues uno mas por cada Ethereon que se conecto por
+/// los tubos. Lo que avisa un lector o escritor viejo (fin de stdin de la Ethereon que se fue) no
+/// cierra el host.
+static IO_GEN: AtomicUsize = AtomicUsize::new(0);
+/// Despues de `detach` y hasta que se conecta la Ethereon nueva (o `attach`): perder a Ethereon no
+/// cierra el host.
+static DETACHED: AtomicBool = AtomicBool::new(false);
 
 /// Llegaron ordenes a `QUEUE`.
 const WM_OPS: u32 = WM_APP + 40;
-/// Ethereon ya no lee (stdout se cerro): el host termina.
+/// Ethereon ya no lee (se cerro por donde salen los eventos): el host termina. wParam: `IO_GEN`.
 const WM_GONE: u32 = WM_APP + 41;
+/// Se conecto la Ethereon nueva por los tubos (detach.rs).
+const WM_ADOPTED: u32 = WM_APP + 42;
+/// Paso `detach::WAIT` sin que nadie se conectara.
+const TIMER_ADOPT: usize = 1;
 
 /// Etherm corre como host de paneles.
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-fn post_host(msg: u32) {
+fn post_host(msg: u32, wp: usize) {
     let h = HOST_HWND.load(Ordering::Acquire);
     if h != 0 {
         unsafe {
-            let _ = PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(wp), LPARAM(0));
         }
     }
 }
@@ -347,28 +389,34 @@ fn error(id: Option<u64>, message: impl Into<String>) {
     emit(Ev::Error { id, message });
 }
 
-fn start_io() {
+/// Los eventos van a `out` desde ahora (el escritor anterior termina al quedarse sin emisor).
+fn start_writer(gen: usize, mut out: impl Write + Send + 'static) {
     let (tx, rx) = mpsc::channel::<String>();
     *OUT.lock().unwrap() = Some(tx);
     let _ = std::thread::Builder::new().name("embed-out".into()).spawn(move || {
-        let mut out = std::io::stdout().lock();
         for l in rx {
             if out.write_all(l.as_bytes()).and_then(|_| out.write_all(b"\n")).and_then(|_| out.flush()).is_err() {
-                post_host(WM_GONE);
+                post_host(WM_GONE, gen);
                 break;
             }
         }
     });
-    let _ = std::thread::Builder::new().name("embed-in".into()).spawn(|| {
-        let mut input = std::io::stdin().lock();
+}
+
+/// Lee ordenes de `input` hasta el final, que es "quit" si sigue siendo por donde se habla y no se
+/// pidio `detach`.
+fn start_reader(gen: usize, mut input: impl BufRead + Send + 'static) {
+    let _ = std::thread::Builder::new().name("embed-in".into()).spawn(move || {
         let mut buf = Vec::new();
         loop {
             buf.clear();
             match input.read_until(b'\n', &mut buf) {
-                // Fin de stdin (Ethereon cerro o murio) = quit.
+                // Fin (Ethereon cerro o murio) = quit.
                 Ok(0) | Err(_) => {
-                    QUEUE.lock().unwrap().push_back(Ok(Op::Quit));
-                    post_host(WM_OPS);
+                    if IO_GEN.load(Ordering::SeqCst) == gen && !DETACHED.load(Ordering::SeqCst) {
+                        QUEUE.lock().unwrap().push_back(Ok(Op::Quit));
+                        post_host(WM_OPS, 0);
+                    }
                     return;
                 }
                 Ok(_) => {
@@ -378,11 +426,64 @@ fn start_io() {
                         continue;
                     }
                     QUEUE.lock().unwrap().push_back(parse(l));
-                    post_host(WM_OPS);
+                    post_host(WM_OPS, 0);
                 }
             }
         }
     });
+}
+
+fn start_io() {
+    let gen = IO_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    start_writer(gen, std::io::stdout());
+    start_reader(gen, std::io::BufReader::new(std::io::stdin()));
+}
+
+/// `detach`: crea los tubos y espera en otro hilo a la Ethereon nueva.
+fn detach(pipe: String, owner: String) -> Result<(), String> {
+    let l = crate::detach::create(&pipe, std::path::Path::new(&owner))?;
+    DETACHED.store(true, Ordering::SeqCst);
+    unsafe {
+        let _ = SetTimer(Some(HWND(HOST_HWND.load(Ordering::Acquire) as *mut _)), TIMER_ADOPT, crate::detach::WAIT.as_millis() as u32, None);
+    }
+    std::thread::Builder::new()
+        .name("embed-adopt".into())
+        .spawn(move || match l.wait() {
+            // Una conexion cuenta solo si todavia se esperaba (no llego `attach` ni se cerro).
+            Ok((ops, ev)) if DETACHED.load(Ordering::SeqCst) => {
+                let gen = IO_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+                DETACHED.store(false, Ordering::SeqCst);
+                start_writer(gen, ev);
+                start_reader(gen, std::io::BufReader::new(ops));
+                post_host(WM_ADOPTED, gen);
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("embed: detach: {e}"),
+        })
+        .map_err(|e| e.to_string())?;
+    emit(Ev::Detached { pipe, pid: std::process::id() });
+    Ok(())
+}
+
+/// Lo que se le cuenta a la Ethereon nueva: `hello` y los paneles que siguen.
+fn adopted() {
+    unsafe {
+        let _ = KillTimer(Some(HWND(HOST_HWND.load(Ordering::Acquire) as *mut _)), TIMER_ADOPT);
+    }
+    let apps: Vec<(u64, Rc<RefCell<App>>)> = with_host(|h| h.panes.iter().map(|(id, r)| (*id, r.app.clone())).collect()).unwrap_or_default();
+    let mut panes: Vec<Alive> = apps
+        .into_iter()
+        .map(|(id, app)| match app.try_borrow() {
+            Ok(a) => {
+                let e = a.embed.as_ref();
+                Alive { id, cwd: e.and_then(|e| e.cwd.clone()), title: e.and_then(|e| e.title.clone()), exited: a.tabs.first().and_then(|t| t.exited).map(|c| c as i32 as i64) }
+            }
+            Err(_) => Alive { id, cwd: None, title: None, exited: None },
+        })
+        .collect();
+    panes.sort_by_key(|p| p.id);
+    emit(Ev::Hello { version: env!("CARGO_PKG_VERSION").to_string() });
+    emit(Ev::Panes { panes });
 }
 
 // --- Paneles ---
@@ -928,6 +1029,15 @@ fn handle(op: Op) {
                 Err((None, format!("keys: {}", bad.join("; "))))
             }
         }
+        Op::Detach { pipe, owner } => detach(pipe, owner).map_err(|e| (None, format!("detach: {e}"))),
+        Op::Attach => {
+            // Si la Ethereon nueva ya se conecto, esta es la vieja que llego tarde: no cambia nada.
+            DETACHED.store(false, Ordering::SeqCst);
+            unsafe {
+                let _ = KillTimer(Some(HWND(HOST_HWND.load(Ordering::Acquire) as *mut _)), TIMER_ADOPT);
+            }
+            Ok(())
+        }
         Op::Close { id } => {
             close(id);
             Ok(())
@@ -983,7 +1093,19 @@ fn process() {
 extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_OPS => process(),
-        WM_GONE => quit(),
+        // Solo si se fue la Ethereon de ahora y no se espera a otra (ver `detach`).
+        WM_GONE if wp.0 == IO_GEN.load(Ordering::SeqCst) && !DETACHED.load(Ordering::SeqCst) => quit(),
+        WM_GONE => {}
+        WM_ADOPTED => adopted(),
+        WM_TIMER if wp.0 == TIMER_ADOPT => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ADOPT);
+            }
+            if DETACHED.load(Ordering::SeqCst) {
+                eprintln!("embed: nobody came back after detach: quit");
+                quit();
+            }
+        }
         crate::WM_WAKE | crate::WM_EXIT => {
             let id = if msg == crate::WM_WAKE { wp.0 } else { lp.0 as usize } as u64;
             let done = with_pane(id, |a| {
