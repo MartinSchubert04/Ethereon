@@ -1,10 +1,10 @@
-//! El splash: lo que se dibuja arriba de una pestaña nueva antes de que arranque la shell.
+//! El cover: lo que se dibuja arriba de una pestaña nueva antes de que arranque la shell.
 //!
 //! - `athanor.rs`: el de athanor (el grabado, el reloj, la carta del dia), igual al script.
 //! - `live.rs`: imagenes vivas (video, GIF, animaciones) que siguen moviendose en la grilla.
 //! - `style.rs`: de una imagen a un cuadro con estilo (pixeles, braille, ASCII, dithering, efectos).
 //! - `media.rs`: imagenes, GIF y video (WIC y Media Foundation); `gen.rs`: animaciones generadas.
-//! - `design.rs`: un splash hecho con archivos (`designs/<nombre>/design.json` y sus shaders);
+//! - `design.rs`: un cover hecho con archivos (`designs/<nombre>/design.json` y sus shaders);
 //!   `anim.rs`: sus imagenes (pasadas con transicion y shaders); `overlay.rs`: sus shaders sobre toda
 //!   la terminal; `fx.rs`: lo que los shaders tienen a mano; `shader_cache.rs`: lo ya compilado;
 //!   `check.rs`: `--check-design`.

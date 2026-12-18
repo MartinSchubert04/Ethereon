@@ -6,7 +6,7 @@
 # (bench/profile-block.ps1 es el bloque del perfil de la notebook, otro perfil.)
 
 # --- 1. Arriba, donde se limpiaba la pantalla ---
-# Etherm (TERM_PROGRAM=Etherm) ya dibujo el splash antes de abrir la shell: limpiar lo borraria.
+# Etherm (TERM_PROGRAM=Etherm) ya dibujo el cover antes de abrir la shell: limpiar lo borraria.
 $interactive = -not [Console]::IsOutputRedirected
 $etherm = $env:TERM_PROGRAM -eq 'Etherm'
 if ($interactive -and -not $etherm) { Clear-Host }
@@ -67,7 +67,7 @@ if ($etherm) {
     Set-PSReadLineKeyHandler -Chord 'Ctrl+Alt+Shift+F12' -ScriptBlock { [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt() }
 }
 
-# --- 6. El saludo: en Etherm no (el splash lo dibuja Etherm; `theme` si lo vuelve a mostrar) ---
+# --- 6. El saludo: en Etherm no (el cover lo dibuja Etherm; `theme` si lo vuelve a mostrar) ---
 if ($interactive -and -not $etherm) { Show-Greeting }
 
 # --- splash.ps1: Etherm muestra el grabado con Sixel, como Windows Terminal ---

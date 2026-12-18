@@ -56,7 +56,7 @@ pub fn timed(shell: &mut Shell, since: std::time::SystemTime) {
         let a = a.trim_start_matches(['-', '/']);
         ["c", "command", "f", "file", "e", "ec", "encodedcommand", "noexit"].contains(&a)
     });
-    if crate::splash::is_powershell(&shell.name) && !runs {
+    if crate::cover::is_powershell(&shell.name) && !runs {
         shell.load_from = since.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64);
     }
 }
@@ -274,7 +274,7 @@ struct Inner {
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
     size: Mutex<PtySize>,
     closed: AtomicBool,
-    /// Los bytes previos (el splash) ya estan en la grilla.
+    /// Los bytes previos (el cover) ya estan en la grilla.
     pre_done: (Mutex<bool>, Condvar),
 }
 
@@ -284,7 +284,7 @@ pub struct Wake {
     pub exit: Box<dyn Fn(u32) + Send>,
 }
 
-/// Bytes que entran en la grilla antes que la shell (el splash), cuando esten listos.
+/// Bytes que entran en la grilla antes que la shell (el cover), cuando esten listos.
 pub type Pre = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
 
 /// Codigo de salida con el que avisa `exit` si la shell no pudo arrancar.
@@ -306,23 +306,23 @@ pub fn spawn(shell: &Shell, cwd: Option<&Path>, cols: u16, rows: u16, emu: Arc<M
     let painting = Arc::new(AtomicI64::new(0));
     let (inner2, got, paint, shell, cwd) = (inner.clone(), received.clone(), painting.clone(), shell.clone(), cwd.map(Path::to_path_buf));
     let started = std::thread::Builder::new().name("pty-spawn".into()).spawn(move || {
-        let mut splashed = false;
+        let mut covered = false;
         if let Some(pre) = pre {
             if let Some(bytes) = pre() {
-                splashed = true;
-                crate::trace::mark("splash-ready");
+                covered = true;
+                crate::trace::mark("cover-ready");
                 let mut e = emu.lock().unwrap();
                 e.feed(&bytes);
                 crate::trace::fed(&e.term);
-                // Para volver a dibujarlo despues de un clear (`[splash] keep_on_clear`).
-                e.keep_splash(bytes, cols as usize, rows as usize);
+                // Para volver a dibujarlo despues de un clear (`[cover] keep_on_clear`).
+                e.keep_cover(bytes, cols as usize, rows as usize);
                 // La grilla cambio de tamaño mientras se armaba (un panel de Ethereon que se acomoda):
                 // el guardado se rehace para el de ahora.
                 use alacritty_terminal::grid::Dimensions;
                 let now = (e.term.columns(), e.term.screen_lines());
                 drop(e);
                 if now != (cols as usize, rows as usize) {
-                    crate::emu::refit_splash(&emu, now.0, now.1);
+                    crate::emu::refit_cover(&emu, now.0, now.1);
                 }
             }
         }
@@ -333,7 +333,7 @@ pub fn spawn(shell: &Shell, cwd: Option<&Path>, cols: u16, rows: u16, emu: Arc<M
         }
         // Que la ventana lo dibuje ya, sin esperar el primer byte de la shell (ConPTY y el proceso
         // tardan decenas de milisegundos mas).
-        if splashed {
+        if covered {
             (wake.output)();
         }
         let exit = wake.exit;
@@ -376,7 +376,7 @@ fn open(shell: &Shell, cwd: Option<&Path>, inner: &Inner, emu: Arc<Mutex<Emu>>, 
     if let Some(dir) = cwd.map(Path::to_path_buf).filter(|d| d.is_dir()).or(home) {
         cmd.cwd(dir);
     }
-    // El perfil de PowerShell y el splash de athanor eligen tema e imagen con esto.
+    // El perfil de PowerShell y el cover de athanor eligen tema e imagen con esto.
     cmd.env("TERM_PROGRAM", "Etherm");
     cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
     cmd.env("COLORTERM", "truecolor");
@@ -483,7 +483,7 @@ pub fn full_speed(pid: u32) {
 
 impl Pty {
     /// Espera (hasta `ms`) a que los bytes previos esten en la grilla.
-    /// El splash ya entro en la grilla (o no habia).
+    /// El cover ya entro en la grilla (o no habia).
     pub fn pre_ready(&self) -> bool {
         *self.inner.pre_done.0.lock().unwrap()
     }

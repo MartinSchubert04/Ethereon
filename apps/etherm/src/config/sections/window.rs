@@ -20,7 +20,7 @@ choice! {
 }
 
 choice! {
-    pub enum Splash {
+    pub enum Cover {
         Auto = "auto" "Auto",
         Off = "off" "Off",
     }
@@ -56,8 +56,8 @@ settings! {
 
     /// [startup]
     pub struct Startup in startup, section StartupHotkey {
-        splash: Splash = Splash::Auto, Kind::Choice(Splash::CHOICES), apply RESTART,
-            "Splash", "The splash at the top of a new window: what it shows is set in the Splash section (nothing until you pick something there, except with the athanor preset). Off: never; the prompt starts at the top.";
+        cover: Cover = Cover::Auto, Kind::Choice(Cover::CHOICES), apply RESTART,
+            "Cover", "The cover at the top of a new window: what it shows is set in the Cover section (nothing until you pick something there, except with the athanor preset). Off: never; the prompt starts at the top.";
         load_time: bool = false, Kind::Bool, apply NEW_TABS,
             "Startup time", "PowerShell tabs print how long PowerShell and your profile took to load, and the total since Etherm started (like PowerShell's \"Loading personal and system profiles took ...ms\").", since "0.7.0";
         start_dir: String = "home".to_string(), Kind::Path, apply NEW_TABS,

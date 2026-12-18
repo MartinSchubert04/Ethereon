@@ -7,7 +7,7 @@
 //!   imagen en el color de letra. Asi la imagen vive en la grilla igual que el texto: se desplaza,
 //!   pasa al historial y se borra con `Clear-Host` sin seguimiento aparte. El renderer reconoce
 //!   esas celdas y dibuja el pedazo de imagen que les toca (10x20 pixeles por celda, la escala
-//!   de Windows Terminal, para que los splash de athanor midan lo mismo).
+//!   de Windows Terminal, para que los cover de athanor midan lo mismo).
 //! - **OSC 7 y OSC 9;9** (directorio actual): se leen para abrir ventanas nuevas en la misma carpeta.
 //! - **OSC 133** (marcas de la shell, como Windows Terminal, VS Code, WezTerm y Ghostty): `A` empieza
 //!   el prompt, `B` lo termina, `C` arranca el comando y `D;codigo` lo termina. La marca vive en la
@@ -18,10 +18,10 @@
 //!   Enter) tambien se sabe cuanto tardo: la duracion y el codigo van en una tabla y la marca lleva
 //!   otro caracter de ancho cero con su numero (`STAMP_BASE`), asi la duracion viaja con el prompt
 //!   (overlay.rs la muestra al costado si `[commands] show_time` lo pide).
-//! - **El splash despues de un clear** (`[splash] keep_on_clear`, ver `Lift`): `CSI 2 J` en la
-//!   pantalla principal (`clear`, `cls`, Ctrl+L) vuelve a dibujar el splash arriba y la shell sigue
+//! - **El cover despues de un clear** (`[cover] keep_on_clear`, ver `Lift`): `CSI 2 J` en la
+//!   pantalla principal (`clear`, `cls`, Ctrl+L) vuelve a dibujar el cover arriba y la shell sigue
 //!   debajo. ConPTY no se entera: cree que su fila 1 es la primera de la pantalla, asi que hasta que
-//!   la salida empuja el splash al historial las secuencias que ubican el cursor se corren abajo.
+//!   la salida empuja el cover al historial las secuencias que ubican el cursor se corren abajo.
 //!
 //! Lo que dice la config (`Options`: historial, separadores de palabras, OSC 52, disparadores)
 //! esta en una copia global que lee cada `Emu` nueva; `App::output_apply` la cambia y se la pasa a
@@ -63,8 +63,8 @@ pub struct Options {
     pub editor: String,
     /// `[hints] action` (para la barra del modo pistas).
     pub hint_action: HintAction,
-    /// `[splash] keep_on_clear`: un clear deja el splash (ver `Lift`).
-    pub keep_splash: bool,
+    /// `[cover] keep_on_clear`: un clear deja el cover (ver `Lift`).
+    pub keep_cover: bool,
 }
 
 impl Default for Options {
@@ -82,7 +82,7 @@ impl Default for Options {
             link_rules: Vec::new(),
             editor: String::new(),
             hint_action: HintAction::Copy,
-            keep_splash: true,
+            keep_cover: true,
         }
     }
 }
@@ -115,7 +115,7 @@ impl Options {
             link_rules: cfg.links.rule.0.iter().filter(|r| r.enabled).map(|r| (r.re.clone(), r.url.clone())).collect(),
             editor: cfg.links.editor.clone(),
             hint_action: cfg.hints.action,
-            keep_splash: cfg.splash.keep_on_clear,
+            keep_cover: cfg.cover.keep_on_clear,
         }
     }
 }
@@ -241,15 +241,15 @@ pub fn xterm256(i: u8) -> u32 {
 
 pub struct Images {
     pub map: HashMap<u32, Arc<sixel::Image>>,
-    /// Imagenes vivas (splash/live.rs) que estan en esta grilla, por numero.
-    pub live: HashMap<u32, Arc<crate::splash::live::Live>>,
+    /// Imagenes vivas (cover/live.rs) que estan en esta grilla, por numero.
+    pub live: HashMap<u32, Arc<crate::cover::live::Live>>,
     next: u32,
     bytes: usize,
 }
 
 impl Images {
     fn add(&mut self, img: sixel::Image) -> u32 {
-        self.next = if self.next + 1 >= crate::splash::live::LIVE_BASE { 1 } else { self.next + 1 };
+        self.next = if self.next + 1 >= crate::cover::live::LIVE_BASE { 1 } else { self.next + 1 };
         self.bytes += img.px.len() * 4;
         self.map.insert(self.next, Arc::new(img));
         while self.bytes > IMAGE_BUDGET && self.map.len() > 1 {
@@ -291,43 +291,43 @@ const MARK_FRESH: char = '\u{10FFF3}';
 /// la marca. 4096 numeros que se reusan: los mas viejos ya salieron del historial.
 const STAMP_BASE: u32 = 0x10E000;
 const STAMPS: u32 = 4096;
-/// En la primera celda de la ultima fila del splash que volvio despues de un clear (`Lift`): la fila 1
+/// En la primera celda de la ultima fila del cover que volvio despues de un clear (`Lift`): la fila 1
 /// de ConPTY es la de abajo. Se mueve con la grilla (salida, cambio de tamaño) sin seguimiento aparte.
 const LIFT_MARK: char = '\u{10FFF8}';
 
-/// El splash de la pestaña para volver a dibujarlo despues de un clear: los bytes que entraron antes
+/// El cover de la pestaña para volver a dibujarlo despues de un clear: los bytes que entraron antes
 /// que la shell y el tamaño para el que se armaron.
 struct Kept {
     bytes: Vec<u8>,
     cols: usize,
     rows: usize,
-    /// Sube con cada cambio de tamaño: un splash rehecho para un tamaño viejo no se guarda
-    /// (`refit_splash`).
+    /// Sube con cada cambio de tamaño: un cover rehecho para un tamaño viejo no se guarda
+    /// (`refit_cover`).
     gen: u64,
 }
 
-/// `[splash] keep_on_clear`: un clear (`CSI 2 J` en la pantalla principal) borra lo de la shell y el
-/// splash vuelve arriba, con el cursor debajo como en una pestaña nueva.
+/// `[cover] keep_on_clear`: un clear (`CSI 2 J` en la pantalla principal) borra lo de la shell y el
+/// cover vuelve arriba, con el cursor debajo como en una pestaña nueva.
 ///
-/// En una pestaña nueva ConPTY hereda el cursor (pregunta donde esta) y las filas del splash son
+/// En una pestaña nueva ConPTY hereda el cursor (pregunta donde esta) y las filas del cover son
 /// para ella filas vacias de arriba. Despues de un clear eso no se puede repetir: ConPTY ya puso su
 /// cursor en la fila 1 y ahi dibuja el prompt. Entonces Etherm corre lo de ConPTY: su fila `r` es la
-/// fila `r + off` de la grilla, con `off` las filas del splash (la linea de `LIFT_MARK` + 1). Las
+/// fila `r + off` de la grilla, con `off` las filas del cover (la linea de `LIFT_MARK` + 1). Las
 /// secuencias que ubican el cursor (CUP, VPA, CUU/CUD, la respuesta a DSR 6) se traducen; cuando
-/// ConPTY va mas abajo de lo que entra, la grilla sube (el splash pasa al historial, como lo empuja la
+/// ConPTY va mas abajo de lo que entra, la grilla sube (el cover pasa al historial, como lo empuja la
 /// salida en una pestaña nueva) y `off` baja solo, porque la marca subio. Con la marca en el historial
 /// todo vuelve a ser 1:1. Lo raro (regiones de scroll, SU/SD, borrar arriba) primero sube la grilla
 /// hasta quedar 1:1 (`collapse`). La pantalla alternativa (vim, htop) no se toca.
 struct Lift {
     keep: bool,
     kept: Option<Kept>,
-    /// Como rehacer el splash para otro tamaño (`refit_splash`).
-    recipe: Option<Arc<crate::splash::fetch::Recipe>>,
+    /// Como rehacer el cover para otro tamaño (`refit_cover`).
+    recipe: Option<Arc<crate::cover::fetch::Recipe>>,
     /// Hay una `LIFT_MARK` en pantalla.
     on: bool,
-    /// Volviendo a dibujar el splash: sus bytes pasan tal cual.
+    /// Volviendo a dibujar el cover: sus bytes pasan tal cual.
     busy: bool,
-    /// El cursor de ConPTY (fila, columna, desde 1) cuando llego el clear, para despues del splash.
+    /// El cursor de ConPTY (fila, columna, desde 1) cuando llego el clear, para despues del cover.
     pending: Option<(usize, usize)>,
     /// Para contestar DSR 6 con la fila de ConPTY.
     reply: Sender<Vec<u8>>,
@@ -472,10 +472,10 @@ pub struct Emu {
     /// Paquete D (`shell::reapply`): PowerShell espera un comando (llego OSC 133;B y despues ni A, C
     /// ni D; `App::write` lo baja al mandar Enter).
     pub at_prompt: bool,
-    /// Cuantas columnas se corrio el ultimo splash de un diseño para quedar centrado (OSC
-    /// 9271;shift, ver splash/design.rs): el overlay del diseño corre `Grid.x` lo mismo.
-    pub splash_shift: u16,
-    /// `[splash] keep_on_clear` (ver `Lift`).
+    /// Cuantas columnas se corrio el ultimo cover de un diseño para quedar centrado (OSC
+    /// 9271;shift, ver cover/design.rs): el overlay del diseño corre `Grid.x` lo mismo.
+    pub cover_shift: u16,
+    /// `[cover] keep_on_clear` (ver `Lift`).
     lift: Lift,
 }
 
@@ -505,7 +505,7 @@ impl Emu {
         let config = Config { scrolling_history: opts.scrollback, semantic_escape_chars: opts.delimiters.clone(), ..Config::default() };
         let shared = listener.shared.clone();
         let reply = listener.tx.clone();
-        let keep = opts.keep_splash;
+        let keep = opts.keep_cover;
         Self {
             term: Term::new(config.clone(), &Size { cols, rows }, listener),
             term_opts: config,
@@ -527,20 +527,20 @@ impl Emu {
             seen_at: 0,
             fired: Vec::new(),
             at_prompt: false,
-            splash_shift: 0,
+            cover_shift: 0,
             lift: Lift { keep, kept: None, recipe: None, on: false, busy: false, pending: None, reply },
         }
     }
 
-    /// El splash que entro antes que la shell (pty.rs) o lo puso al dia (el repuesto), armado para
+    /// El cover que entro antes que la shell (pty.rs) o lo puso al dia (el repuesto), armado para
     /// `cols` x `rows`: lo que vuelve a dibujar un clear.
-    pub fn keep_splash(&mut self, bytes: Vec<u8>, cols: usize, rows: usize) {
+    pub fn keep_cover(&mut self, bytes: Vec<u8>, cols: usize, rows: usize) {
         let gen = self.lift.kept.as_ref().map_or(0, |k| k.gen);
         self.lift.kept = Some(Kept { bytes, cols, rows, gen });
     }
 
-    /// Como rehacer el splash de esta pestaña con otro tamaño (`refit_splash`).
-    pub fn set_splash_recipe(&mut self, r: Option<Arc<crate::splash::fetch::Recipe>>) {
+    /// Como rehacer el cover de esta pestaña con otro tamaño (`refit_cover`).
+    pub fn set_cover_recipe(&mut self, r: Option<Arc<crate::cover::fetch::Recipe>>) {
         self.lift.recipe = r;
     }
 
@@ -562,7 +562,7 @@ impl Emu {
             self.term.set_options(self.term_opts.clone());
         }
         self.fired.clear();
-        self.lift.keep = o.keep_splash;
+        self.lift.keep = o.keep_cover;
         self.opts = o;
     }
 
@@ -631,10 +631,10 @@ impl Emu {
 
     pub fn feed(&mut self, bytes: &[u8]) {
         let mut cmd = Cmd { start: self.cmd_start, next: self.next_stamp, done: Vec::new(), marked: self.marking };
-        // Un clear que deja el splash corta la lectura ahi: el splash vuelve y sigue lo demas.
+        // Un clear que deja el cover corta la lectura ahi: el cover vuelve y sigue lo demas.
         let mut rest = bytes;
         while let Some(at) = self.feed_inner(rest, &mut cmd) {
-            self.resplash(&mut cmd);
+            self.recover(&mut cmd);
             rest = &rest[at..];
         }
         // Una marca nueva o cambiada (OSC 133, o la que esperaba ubicarse): la lista se recorre entera.
@@ -717,15 +717,15 @@ impl Emu {
         }
     }
 
-    /// `Some(i)`: llego un clear que deja el splash (`Lift`) y lo que sigue desde `i` todavia no se
+    /// `Some(i)`: llego un clear que deja el cover (`Lift`) y lo que sigue desde `i` todavia no se
     /// leyo.
     fn feed_inner(&mut self, bytes: &[u8], cmd: &mut Cmd) -> Option<usize> {
-        let Emu { term, parser, scan, images, cwd, marking, feeds, at_prompt, splash_shift, lift, .. } = self;
+        let Emu { term, parser, scan, images, cwd, marking, feeds, at_prompt, cover_shift, lift, .. } = self;
         *feeds += 1;
         let n = bytes.len();
         let mut start = 0usize; // comienzo de lo que todavia no se le paso al parser
         let mut i = 0usize;
-        // Sin splash guardado (lo comun) las secuencias CSI ni se miran.
+        // Sin cover guardado (lo comun) las secuencias CSI ni se miran.
         let watch = lift.watch();
         let mut stop = None;
         while i < n && stop.is_none() {
@@ -937,8 +937,8 @@ impl Emu {
                                 osc(term, cwd, marking, cmd, &scan.osc);
                                 live_osc(term, images, &scan.osc);
                                 prompt_state(at_prompt, &scan.osc);
-                                if let Some(n) = crate::splash::live::parse_shift(&scan.osc) {
-                                    *splash_shift = n;
+                                if let Some(n) = crate::cover::live::parse_shift(&scan.osc) {
+                                    *cover_shift = n;
                                 }
                                 scan.st = St::Ground;
                             } else {
@@ -956,8 +956,8 @@ impl Emu {
                     osc(term, cwd, marking, cmd, &scan.osc);
                     live_osc(term, images, &scan.osc);
                     prompt_state(at_prompt, &scan.osc);
-                    if let Some(n) = crate::splash::live::parse_shift(&scan.osc) {
-                        *splash_shift = n;
+                    if let Some(n) = crate::cover::live::parse_shift(&scan.osc) {
+                        *cover_shift = n;
                     }
                     scan.st = St::Ground;
                 }
@@ -973,12 +973,12 @@ impl Emu {
         stop
     }
 
-    /// Despues del clear que corto `feed_inner`: el splash otra vez arriba (con su plantilla, como en
+    /// Despues del clear que corto `feed_inner`: el cover otra vez arriba (con su plantilla, como en
     /// una pestaña nueva), la marca debajo y el cursor donde lo tiene ConPTY, corrido.
-    fn resplash(&mut self, cmd: &mut Cmd) {
+    fn recover(&mut self, cmd: &mut Cmd) {
         let Some((r, c)) = self.lift.pending.take() else { return };
         let (cols, rows) = (self.term.columns(), self.term.screen_lines());
-        // Armado para una grilla mas grande (todavia no se rehizo, `refit_splash`, o el diseño no
+        // Armado para una grilla mas grande (todavia no se rehizo, `refit_cover`, o el diseño no
         // entra): clear comun, 1:1 con el cursor donde lo tiene ConPTY (lo de antes del clear pudo
         // haberlo corrido).
         let Some(bytes) = self.lift.kept.as_ref().filter(|k| k.cols <= cols && k.rows <= rows).map(|k| k.bytes.clone()) else {
@@ -1042,7 +1042,7 @@ fn lift_wants(lift: &Lift, seq: &[u8]) -> bool {
 }
 
 /// Una secuencia que `lift_wants`: la pasa al parser, traducida si hace falta. `true`: era un clear
-/// que deja el splash (lo dibuja `Emu::resplash`, cortando la lectura ahi).
+/// que deja el cover (lo dibuja `Emu::recover`, cortando la lectura ahi).
 fn lift_csi(term: &mut Term<Listener>, parser: &mut Processor<StdSyncHandler>, lift: &mut Lift, seq: &[u8]) -> bool {
     use std::fmt::Write as _;
     flush(parser, term);
@@ -1103,7 +1103,7 @@ fn lift_csi(term: &mut Term<Listener>, parser: &mut Processor<StdSyncHandler>, l
 }
 
 /// ESC M (subir una fila) con la shell corrida: en la fila 1 de ConPTY la pantalla de ConPTY baja,
-/// la grilla no (el splash queda): se inserta una fila ahi.
+/// la grilla no (el cover queda): se inserta una fila ahi.
 fn lift_ri(term: &mut Term<Listener>, parser: &mut Processor<StdSyncHandler>, lift: &mut Lift) {
     flush(parser, term);
     let alt = term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
@@ -1112,7 +1112,7 @@ fn lift_ri(term: &mut Term<Listener>, parser: &mut Processor<StdSyncHandler>, li
     parser.advance(term, if top { b"\x1b[L" } else { b"\x1bM" });
 }
 
-/// Sube la grilla `off` filas (el splash al historial) para que ConPTY y la grilla vuelvan a ser 1:1.
+/// Sube la grilla `off` filas (el cover al historial) para que ConPTY y la grilla vuelvan a ser 1:1.
 fn collapse(term: &mut Term<Listener>, parser: &mut Processor<StdSyncHandler>, lift: &mut Lift, off: usize) {
     let rows = term.screen_lines();
     let cur = term.grid().cursor.point;
@@ -1122,10 +1122,10 @@ fn collapse(term: &mut Term<Listener>, parser: &mut Processor<StdSyncHandler>, l
     lift.on = false;
 }
 
-/// La grilla cambio de tamaño: el splash guardado de la pestaña se rehace para el tamaño nuevo en otro
+/// La grilla cambio de tamaño: el cover guardado de la pestaña se rehace para el tamaño nuevo en otro
 /// hilo, medio segundo despues del ultimo cambio, asi el proximo clear lo dibuja entero y centrado
-/// (splash/design.rs centra segun el ancho). Lo que ya esta en pantalla no se toca.
-pub fn refit_splash(emu: &Arc<Mutex<Emu>>, cols: usize, rows: usize) {
+/// (cover/design.rs centra segun el ancho). Lo que ya esta en pantalla no se toca.
+pub fn refit_cover(emu: &Arc<Mutex<Emu>>, cols: usize, rows: usize) {
     let (recipe, gen) = {
         let mut e = emu.lock().unwrap();
         let l = &mut e.lift;
@@ -1138,7 +1138,7 @@ pub fn refit_splash(emu: &Arc<Mutex<Emu>>, cols: usize, rows: usize) {
         (recipe, k.gen)
     };
     let emu = emu.clone();
-    let _ = std::thread::Builder::new().name("splash-refit".into()).spawn(move || {
+    let _ = std::thread::Builder::new().name("cover-refit".into()).spawn(move || {
         std::thread::sleep(Duration::from_millis(500));
         if emu.lock().unwrap().lift.kept.as_ref().map(|k| k.gen) != Some(gen) {
             return;
@@ -1361,10 +1361,10 @@ fn place_image(term: &mut Term<Listener>, images: &mut Images, img: sixel::Image
     place_cells(term, id, cols_img, rows_img);
 }
 
-/// Una imagen viva (OSC 9271;live;numero, ver splash/live.rs) desde el cursor, como un Sixel.
+/// Una imagen viva (OSC 9271;live;numero, ver cover/live.rs) desde el cursor, como un Sixel.
 fn live_osc(term: &mut Term<Listener>, images: &mut Images, osc: &[u8]) {
-    let Some(id) = crate::splash::live::parse_osc(osc) else { return };
-    let Some(live) = crate::splash::live::get(id) else { return };
+    let Some(id) = crate::cover::live::parse_osc(osc) else { return };
+    let Some(live) = crate::cover::live::get(id) else { return };
     let (cols, rows) = (live.cols as usize, live.rows as usize);
     images.live.insert(id, live);
     place_cells(term, id, cols, rows);
@@ -1590,13 +1590,13 @@ mod tests {
         assert!(e.marks().is_empty());
     }
 
-    /// Una pestaña de 40x10 con un splash de dos filas y la shell en la fila 4 (como la arma pty.rs).
-    fn with_splash() -> (Emu, std::sync::mpsc::Receiver<Vec<u8>>) {
+    /// Una pestaña de 40x10 con un cover de dos filas y la shell en la fila 4 (como la arma pty.rs).
+    fn with_cover() -> (Emu, std::sync::mpsc::Receiver<Vec<u8>>) {
         let (mut e, rx) = emu();
         e.term.resize(Size { cols: 40, rows: 10 });
-        let splash = b"\x1b[1;1HSPLASH-A\x1b[2;1HSPLASH-B\x1b[4;1H".to_vec();
-        e.feed(&splash);
-        e.keep_splash(splash, 40, 10);
+        let cover = b"\x1b[1;1HCOVER-A\x1b[2;1HCOVER-B\x1b[4;1H".to_vec();
+        e.feed(&cover);
+        e.keep_cover(cover, 40, 10);
         e.feed(b"$ ls\r\nfile\r\n$ ");
         (e, rx)
     }
@@ -1606,13 +1606,13 @@ mod tests {
         (p.line.0, p.column.0)
     }
 
-    /// `clear` / `cls` / Clear-Host (`ESC[H ESC[2J ESC[3J`): se va lo de la shell, el splash vuelve
-    /// arriba y la fila 1 de ConPTY es la de abajo del splash hasta que la salida lo empuja.
+    /// `clear` / `cls` / Clear-Host (`ESC[H ESC[2J ESC[3J`): se va lo de la shell, el cover vuelve
+    /// arriba y la fila 1 de ConPTY es la de abajo del cover hasta que la salida lo empuja.
     #[test]
-    fn clear_keeps_the_splash() {
-        let (mut e, rx) = with_splash();
+    fn clear_keeps_the_cover() {
+        let (mut e, rx) = with_cover();
         e.feed(b"\x1b[1;1H\x1b[H\x1b[2J\x1b[3J$ ");
-        assert_eq!((text(&e, 0), text(&e, 1), text(&e, 2), text(&e, 3)), ("SPLASH-A".into(), "SPLASH-B".into(), String::new(), "$".into()));
+        assert_eq!((text(&e, 0), text(&e, 1), text(&e, 2), text(&e, 3)), ("COVER-A".into(), "COVER-B".into(), String::new(), "$".into()));
         assert_eq!(e.term.grid().history_size(), 0);
         // PSReadLine escribe con la fila de ConPTY.
         e.feed(b"\x1b[1;3Hx");
@@ -1622,11 +1622,11 @@ mod tests {
         e.feed(b"\x1b[6n");
         assert_eq!(rx.try_recv().unwrap(), b"\x1b[1;4R");
         assert!(rx.try_recv().is_err());
-        // Siete lineas: ConPTY va por su fila 8, la grilla por la 11 -> subio una (el splash tambien).
+        // Siete lineas: ConPTY va por su fila 8, la grilla por la 11 -> subio una (el cover tambien).
         for i in 0..7 {
             e.feed(format!("\r\nl{i}").as_bytes());
         }
-        assert_eq!(text(&e, 0), "SPLASH-B");
+        assert_eq!(text(&e, 0), "COVER-B");
         assert_eq!(cursor(&e), (9, 2));
         // Lo que vuelve a la fila 1 de ConPTY cae donde quedo esa fila.
         e.feed(b"\x1b[1;1HZ");
@@ -1634,7 +1634,7 @@ mod tests {
         // Un CUP mas abajo de lo que entra sube la grilla lo que falta.
         e.feed(b"\x1b[9;1HY");
         assert_eq!((text(&e, 9), text(&e, 0), text(&e, 1)), ("Y".into(), String::new(), "Z x".into()));
-        // Queda la fila de la marca: la fila 1 de ConPTY es la 2. Una linea mas y el splash entero esta
+        // Queda la fila de la marca: la fila 1 de ConPTY es la 2. Una linea mas y el cover entero esta
         // en el historial: todo 1:1.
         e.feed(b"\x1b[1;1HV");
         assert_eq!(text(&e, 1), "V x");
@@ -1646,64 +1646,64 @@ mod tests {
     /// Ctrl+L de PSReadLine (`ESC[2J` con el cursor abajo y despues `ESC[1;1H`), partido entre dos
     /// lecturas; y cmd (`ESC[H ESC[2J ESC[3J ESC[1;1H` y una linea vacia antes del prompt).
     #[test]
-    fn ctrl_l_and_cmd_keep_the_splash() {
-        let (mut e, _rx) = with_splash();
+    fn ctrl_l_and_cmd_keep_the_cover() {
+        let (mut e, _rx) = with_cover();
         for i in 0..12 {
             e.feed(format!("out {i}\r\n").as_bytes());
         }
         e.feed(b"$ ");
         e.feed(b"\x1b[2");
         e.feed(b"J\x1b[?25l\x1b[1;1H$ ");
-        assert_eq!((text(&e, 0), text(&e, 1), text(&e, 3)), ("SPLASH-A".into(), "SPLASH-B".into(), "$".into()));
+        assert_eq!((text(&e, 0), text(&e, 1), text(&e, 3)), ("COVER-A".into(), "COVER-B".into(), "$".into()));
         assert_eq!(cursor(&e), (3, 2));
-        let (mut e, _rx) = with_splash();
+        let (mut e, _rx) = with_cover();
         e.feed(b"\x1b[H\x1b[2J\x1b[3J\x1b[1;1H\r\nC:\\>");
-        assert_eq!((text(&e, 0), text(&e, 3), text(&e, 4)), ("SPLASH-A".into(), String::new(), "C:\\>".into()));
+        assert_eq!((text(&e, 0), text(&e, 3), text(&e, 4)), ("COVER-A".into(), String::new(), "C:\\>".into()));
     }
 
     /// Sin la opcion, el clear de siempre; en la pantalla alternativa (vim) `ESC[2J` no es un clear.
     #[test]
     fn plain_clear_without_the_option_or_in_vim() {
-        let (mut e, _rx) = with_splash();
-        e.configure(Arc::new(Options { keep_splash: false, ..Options::default() }));
+        let (mut e, _rx) = with_cover();
+        e.configure(Arc::new(Options { keep_cover: false, ..Options::default() }));
         e.feed(b"\x1b[H\x1b[2J\x1b[3J$ ");
         assert_eq!((text(&e, 0), text(&e, 1)), ("$".into(), String::new()));
-        let (mut e, _rx) = with_splash();
+        let (mut e, _rx) = with_cover();
         e.feed(b"\x1b[?1049h\x1b[2J\x1b[1;1Hvim");
         assert_eq!(text(&e, 0), "vim");
         e.feed(b"\x1b[?1049l");
-        assert_eq!((text(&e, 0), text(&e, 3)), ("SPLASH-A".into(), "$ ls".into()));
+        assert_eq!((text(&e, 0), text(&e, 3)), ("COVER-A".into(), "$ ls".into()));
     }
 
-    /// Una grilla mas chica que la del splash guardado: clear comun. Mas grande: entra.
+    /// Una grilla mas chica que la del cover guardado: clear comun. Mas grande: entra.
     #[test]
-    fn a_splash_that_does_not_fit_is_not_redrawn() {
-        let (mut e, _rx) = with_splash();
+    fn a_cover_that_does_not_fit_is_not_redrawn() {
+        let (mut e, _rx) = with_cover();
         e.term.resize(Size { cols: 30, rows: 10 });
         e.feed(b"\x1b[H\x1b[2J$ ");
         assert_eq!(text(&e, 0), "$");
         // Ya corrida por un clear anterior: el `ESC[1;1H` de antes del clear fue a la fila de abajo
-        // del splash, pero el prompt va en la fila 1, como la de ConPTY.
-        let (mut e, _rx) = with_splash();
+        // del cover, pero el prompt va en la fila 1, como la de ConPTY.
+        let (mut e, _rx) = with_cover();
         e.feed(b"\x1b[H\x1b[2J$ ");
         e.term.resize(Size { cols: 30, rows: 10 });
         e.feed(b"\x1b[1;1H\x1b[H\x1b[2J\x1b[3J$ ");
         assert_eq!((text(&e, 0), cursor(&e)), ("$".into(), (0, 2)));
         e.feed(b"\x1b[1;3Hx");
         assert_eq!(text(&e, 0), "$ x");
-        let (mut e, _rx) = with_splash();
+        let (mut e, _rx) = with_cover();
         e.term.resize(Size { cols: 60, rows: 12 });
         e.feed(b"\x1b[H\x1b[2J$ ");
-        assert_eq!((text(&e, 0), text(&e, 3)), ("SPLASH-A".into(), "$".into()));
+        assert_eq!((text(&e, 0), text(&e, 3)), ("COVER-A".into(), "$".into()));
     }
 
     /// Lo raro (SU, regiones) sube la grilla hasta quedar 1:1; ESC M en la fila 1 de ConPTY inserta una
-    /// fila sin tocar el splash; la marca no se dibuja.
+    /// fila sin tocar el cover; la marca no se dibuja.
     #[test]
     fn odd_sequences_after_a_clear() {
-        let (mut e, _rx) = with_splash();
+        let (mut e, _rx) = with_cover();
         e.feed(b"\x1b[H\x1b[2J$ a\r\nb\x1b[1;1H\x1bM");
-        assert_eq!((text(&e, 1), text(&e, 3), text(&e, 4), text(&e, 5)), ("SPLASH-B".into(), String::new(), "$ a".into(), "b".into()));
+        assert_eq!((text(&e, 1), text(&e, 3), text(&e, 4), text(&e, 5)), ("COVER-B".into(), String::new(), "$ a".into(), "b".into()));
         assert!(is_mark_char(LIFT_MARK));
         e.feed(b"\x1b[1S");
         assert!(!e.lift.on);
@@ -1715,7 +1715,7 @@ mod tests {
     /// Al cambiar el tamaño la marca se mueve con la grilla: lo de ConPTY sigue en su lugar.
     #[test]
     fn resize_after_a_clear() {
-        let (mut e, rx) = with_splash();
+        let (mut e, rx) = with_cover();
         e.feed(b"\x1b[H\x1b[2J\x1b[3J$ ");
         // Mas chica: el cursor (fila 4) no entra en 3, la grilla sube 1.
         e.term.resize(Size { cols: 40, rows: 3 });
@@ -1723,11 +1723,11 @@ mod tests {
         e.feed(b"\x1b[6n");
         assert_eq!(rx.try_recv().unwrap(), b"\x1b[1;3R");
         e.feed(b"\x1b[1;3Hy");
-        assert_eq!((text(&e, 0), text(&e, 2)), ("SPLASH-B".into(), "$ y".into()));
+        assert_eq!((text(&e, 0), text(&e, 2)), ("COVER-B".into(), "$ y".into()));
         // Mas grande: la fila que habia subido vuelve del historial.
         e.term.resize(Size { cols: 40, rows: 10 });
         e.feed(b"\x1b[1;4Hz");
-        assert_eq!((text(&e, 0), text(&e, 3)), ("SPLASH-A".into(), "$ yz".into()));
+        assert_eq!((text(&e, 0), text(&e, 3)), ("COVER-A".into(), "$ yz".into()));
     }
 
     /// `cargo test --release -p etherm bench_marks -- --ignored --nocapture`: la lista de marcas

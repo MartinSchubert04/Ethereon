@@ -54,7 +54,7 @@ fn psreadline_line() -> String {
     ) + &format!("{E}[38;5;242m  # big logs{E}[0m")
 }
 
-/// Solo el prompt, para abajo de la vista previa del splash: el de oh-my-posh o, sin el, el de
+/// Solo el prompt, para abajo de la vista previa del cover: el de oh-my-posh o, sin el, el de
 /// PowerShell.
 pub fn prompt_only(prompt: Option<&[u8]>, cwd: Option<&str>) -> Vec<u8> {
     match prompt.filter(|p| !p.is_empty()) {

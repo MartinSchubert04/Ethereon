@@ -52,7 +52,7 @@ Cost: S < half a day, M 1–2 days, L 3–5 days, for one agent in this codebase
 | M3 | Color schemes: built-in catalog (Ethereon Neovim, Dark+, athanor's palettes live from `palettes.json`, Ethereon's 51 `termschemes.json`), user files in `schemes/`, import WT JSON / iTerm2 `.itermcolors` / base16 YAML / Ghostty / Alacritty; separate light/dark scheme following Windows | WT, Ghostty, iTerm2 | Most visible customization; the importers are ~40 lines each, no deps | M | A |
 | M4 | Fonts: family (picker of installed monospace families, each drawn in its own face), fallback list, size, weight / bold weight, line height, cell width, rendering (xterm-like / native), antialias (grayscale / aliased) | All | Needed for the "custom" feel; today hard-coded per preset | M | B |
 | M5 | Cursor: shape, blink and rate, color and text color, unfocused style | All | Cheap, visible | S | B |
-| M6 | Window: initial cols/rows, panel margin/padding/border/radius (Ethereon's pane), scrollbar (auto/always/never), splash on/off, start folder rule | WT, Ghostty | Today constants in `chrome.rs`/`config.rs` | S | B (visual) / A (startup keys) |
+| M6 | Window: initial cols/rows, panel margin/padding/border/radius (Ethereon's pane), scrollbar (auto/always/never), cover on/off, start folder rule | WT, Ghostty | Today constants in `chrome.rs`/`config.rs` | S | B (visual) / A (startup keys) |
 | M7 | Tabs and title bar extras: tab icon per shell (pwsh/bash/wsl/cmd glyphs), close button policy, title source (folder / OSC title / process / template), folder delay (15 s), "New tab" label or icon only, menu button, tab color per profile, activity / bell / running-command / exit-code badges | WT, Konsole, Warp | Tabs already exist; badges reuse OSC 133 state | M | B |
 | M8 | Highlighting: groups as toggles (IPs, MACs, URLs, errors, warnings, success, times, paths, prompts, interfaces, systemd, ping, permissions, log levels), Ethereon's "network" profile (switch/router config lines, missing in Etherm), profile per shell, tone → color mapping, user regex rules with fg/bg/bold/italic/underline style and capture group | iTerm2 triggers (highlight part), Ethereon | Sysadmin output is the daily work; today rules are hard-coded | M | C |
 | M9 | Keybindings: every action rebindable, `send` text actions (WT `sendInput`), unbind; recorder in the UI with conflict detection (Etherm actions, the global hotkey, PSReadLine chords Etherm uses) | All | Today the table is code | M | A |
@@ -269,7 +269,7 @@ toggle_height = 0.45       # fraction of the monitor, toggle mode
 autostart = false          # mirrors HKCU Run "Etherm"; the UI writes the registry, not just this key
 
 [startup]
-splash = "auto"            # auto (what [splash] says: nothing by default) | off
+cover = "auto"             # auto (what [cover] says: nothing by default) | off
 start_dir = "home"         # home | desktop-if-home | inherit | a path
 gpu = "auto"               # auto (WARP first frames, then GPU) | gpu | warp
 
@@ -325,7 +325,7 @@ drag-and-drop of a file onto the window while settings are open.
 ### 3.3 Presets
 
 `preset = "modern"` (default since 0.10) is a plain shell that reads nothing from athanor and has no
-splash. `preset = "athanor"` (called `auto` before 0.10, and still read) is the user's own look: athanor theme → `ethereon`; athanor with
+cover. `preset = "athanor"` (called `auto` before 0.10, and still read) is the user's own look: athanor theme → `ethereon`; athanor with
 `ETHERM_STYLE=athanor` → `athanor-pxplus`; illusi0n or no athanor files → `dark-plus`.
 
 | Key | modern | ethereon | athanor-pxplus | dark-plus |

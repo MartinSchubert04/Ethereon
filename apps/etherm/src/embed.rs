@@ -506,11 +506,11 @@ pub struct Pane {
     /// Ya se mostro alguna vez.
     pub shown: bool,
     /// Ethereon pidio mostrarlo por primera vez y espera (desde entonces) a que el overlay del diseño
-    /// y el splash esten, para que el primer cuadro que se ve ya los tenga (`App::embed_reveal`).
+    /// y el cover esten, para que el primer cuadro que se ve ya los tenga (`App::embed_reveal`).
     pub reveal_at: Option<Instant>,
 }
 
-/// Lo mas que un panel nuevo espera su overlay y su splash antes de mostrarse igual (lo que llegue
+/// Lo mas que un panel nuevo espera su overlay y su cover antes de mostrarse igual (lo que llegue
 /// despues aparece de a poco). Mientras, se ve el fondo de la pestaña de Ethereon.
 const REVEAL_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -678,11 +678,11 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         None => crate::start_dir(&cfg, &shell, None),
     };
     let host = with_host(|h| h.hwnd).unwrap_or_default();
-    // El splash de athanor, como en la primera pestaña de una ventana suelta: el perfil no lo dibuja
+    // El cover de athanor, como en la primera pestaña de una ventana suelta: el perfil no lo dibuja
     // dentro de Etherm (cuenta con que ya lo dibujo Etherm), asi que sin esto no sale nunca.
-    let splash_on = tab_cfg.startup.splash != config::sections::window::Splash::Off;
-    // La receta queda en el panel: un clear vuelve a dibujar el splash (`[splash] keep_on_clear`).
-    let recipe = if splash_on { crate::splash::fetch::recipe(&tab_cfg, &style, &shell, dir.as_deref()) } else { None };
+    let cover_on = tab_cfg.startup.cover != config::sections::window::Cover::Off;
+    // La receta queda en el panel: un clear vuelve a dibujar el cover (`[cover] keep_on_clear`).
+    let recipe = if cover_on { crate::cover::fetch::recipe(&tab_cfg, &style, &shell, dir.as_deref()) } else { None };
     let pre: Option<crate::pty::Pre> = recipe.as_ref().map(|r| {
         let sp = r.start(cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16);
         Box::new(move || sp.wait()) as crate::pty::Pre
@@ -691,7 +691,7 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
     let session = Session::spawn(id as usize, shell.clone(), dir.as_deref(), cols, rows, style.palette.clone(), v, Target::new(host), crate::WM_WAKE, crate::WM_EXIT, pre);
     let session = match session {
         Ok(s) => {
-            s.emu.lock().unwrap().set_splash_recipe(recipe);
+            s.emu.lock().unwrap().set_cover_recipe(recipe);
             s
         }
         Err(e) => {
@@ -840,7 +840,7 @@ fn visible(id: u64, visible: bool) -> Result<(), String> {
     let app = app_rc(id).ok_or_else(|| format!("no pane {id}"))?;
     let hwnd = hwnd_of(id);
     if let Ok(mut a) = app.try_borrow_mut() {
-        // La primera vez, si falta el overlay o el splash, se espera un poco (`embed_reveal`).
+        // La primera vez, si falta el overlay o el cover, se espera un poco (`embed_reveal`).
         let wait = visible && a.embed.as_ref().is_some_and(|e| !e.shown) && !a.embed_complete();
         if let Some(e) = a.embed.as_mut() {
             e.visible = visible;
@@ -1190,14 +1190,14 @@ pub fn run(parent: u64, loading: Option<std::thread::JoinHandle<config::Loaded>>
     let kind = if loaded.cfg.startup.gpu == Gpu::Warp { render::Kind::Warp } else { render::Kind::Gpu };
     let style = crate::scaled(&loaded.style, 0);
     // El overlay del diseño se empieza a preparar apenas esta el dispositivo, asi la primera pestaña
-    // lo tiene en su primer cuadro (splash/overlay.rs).
-    let early = crate::splash::overlay::chosen(&loaded.cfg).ok().flatten().map(|d| (d, loaded.style.palette.clone()));
+    // lo tiene en su primer cuadro (cover/overlay.rs).
+    let early = crate::cover::overlay::chosen(&loaded.cfg).ok().flatten().map(|d| (d, loaded.style.palette.clone()));
     let prep = std::thread::Builder::new()
         .name("renderer".into())
         .spawn(move || -> Result<render::Prepared, String> {
             let p = Renderer::prepare(&style, dpi, kind).map_err(|e| format!("Could not start Direct3D: {e}"))?;
             if let (Some(dev), Some((dir, pal))) = (p.gpu_device(), early) {
-                crate::splash::overlay::prewarm(dev, dir, pal);
+                crate::cover::overlay::prewarm(dev, dir, pal);
             }
             Ok(p)
         })
@@ -1289,13 +1289,13 @@ fn message_loop() {
 }
 
 impl App {
-    /// Esta todo lo del primer cuadro: el overlay del diseño (o no hay, o no anda) y el splash.
+    /// Esta todo lo del primer cuadro: el overlay del diseño (o no hay, o no anda) y el cover.
     fn embed_complete(&self) -> bool {
         !self.renderer.over.loading() && self.tabs[self.active].pty.pre_ready()
     }
 
     /// Un panel que espera para mostrarse por primera vez (`visible`): se muestra cuando tiene su
-    /// overlay y su splash, o pasado `REVEAL_WAIT` igual.
+    /// overlay y su cover, o pasado `REVEAL_WAIT` igual.
     pub(crate) fn embed_reveal(&mut self) {
         let Some(at) = self.embed.as_ref().and_then(|e| e.reveal_at) else { return };
         if !self.embed_complete() && at.elapsed() < REVEAL_WAIT {

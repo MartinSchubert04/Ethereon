@@ -1,10 +1,10 @@
 # Etherm designs
 
-A **design** is a folder with a `design.json` and its files (images, shaders). It can draw the splash of
+A **design** is a folder with a `design.json` and its files (images, shaders). It can draw the cover of
 new tabs, put shaders over the whole terminal (a pet, rain, a CRT), or both. Making or changing one never
 needs a new version of Etherm: shaders are compiled when they are used, and edits show by themselves.
 
-This is also the guide for an agent asked to "make me a splash / a pet / an effect": write the folder, run
+This is also the guide for an agent asked to "make me a cover / a pet / an effect": write the folder, run
 `--check-design`, look at the pictures, and give the user the two lines of config.
 
 ```
@@ -14,11 +14,11 @@ This is also the guide for an agent asked to "make me a splash / a pet / an effe
 ```
 
 ```toml
-# etherm.toml (or Settings → Splash)
-[splash]
+# etherm.toml (or Settings → Cover)
+[cover]
 preset = "design"
 design = "ethereon"      # a folder of designs, or the path of one
-overlay = "auto"         # auto: the design's own. A design's name: that one's, with any splash. off
+overlay = "auto"         # auto: the design's own. A design's name: that one's, with any cover. off
 ```
 
 [`apps/etherm/designs/ethereon`](../apps/etherm/designs/ethereon) is a complete example: engravings that
@@ -33,8 +33,8 @@ the terminal ([below](#a-mascot-without-writing-a-shader)).
 etherm --check-design <name or folder> --size 164x46 --at 0,14.5,15.5,40 --out C:\some\folder
 ```
 
-It prints every problem of the JSON and the shaders with its place (`splash.layers[3].color`,
-`cat.hlsl(41,12)`), draws the terminal at each second of `--at` with the real renderer (splash, a prompt
+It prints every problem of the JSON and the shaders with its place (`cover.layers[3].color`,
+`cat.hlsl(41,12)`), draws the terminal at each second of `--at` with the real renderer (cover, a prompt
 and the overlay, all with a simulated clock) into PNG files, and says how long each frame takes. Exit code
 0 means it will show. **Always run it before using a design**: a shader that hangs the graphics card takes
 this process down instead of the open tabs.
@@ -43,13 +43,13 @@ Use times inside a transition (`hold` to `hold + move`) to see it, and several f
 
 Compiled shaders are kept in `%LOCALAPPDATA%\Etherm\shader-cache` (the newest 256), so `--check-design` also
 leaves the design ready: its tab opens with the drawing at once. A shader that was never compiled takes from
-one to twenty seconds the first time it is shown, and the tab shows the splash without its drawing meanwhile;
+one to twenty seconds the first time it is shown, and the tab shows the cover without its drawing meanwhile;
 the drawing fades in when it is ready. Opening Settings compiles every design in the background, one at a time.
 
 Etherm (and Ethereon's tabs, when Etherm starts with Ethereon) prepares the chosen design's overlay as soon as
 it starts: shaders from that cache, images opened and on the graphics card. Every tab after that takes the same
 copy, so a new tab is shown with its drawing in its first frame. A new tab waits up to 0.2 s for the drawing and
-the splash before it shows. Big images cost time once per start (a 4000x3500 PNG takes ~0.4 s to open) and video
+the cover before it shows. Big images cost time once per start (a 4000x3500 PNG takes ~0.4 s to open) and video
 memory per design: make them only as big as they are drawn.
 
 ## `design.json`
@@ -59,24 +59,27 @@ memory per design: make them only as big as they are drawn.
   "name": "Example",
   "about": "One line",
   "colors": { "ink": ["athanor:barfg", "#BAA67F"], "hot": "accent" },
-  "splash": { "min": [120, 43], "cursor": 42, "layers": [] },
+  "cover": { "min": [120, 43], "cursor": 42, "layers": [] },
   "overlay": { "shader": "cat.hlsl" }
 }
 ```
 
 Unknown keys are warnings (keys that start with `$` or `_` are notes). Errors are shown in the tab
-instead of the splash.
+instead of the cover.
 
 **Colors**: `#rrggbb`, `fg`, `bg`, `accent`, `dim`, `cursor`, `ansi:3`, `green`, `bright-blue`, a name from
 `colors`, or `athanor:<key>` from athanor's active palette. A list means the first one that exists.
 
-### `splash`
+### `cover`
+
+Designs made before the rename call it `"splash"`; that is still read the same way (with both, `"cover"`
+wins and `--check-design` warns about the other).
 
 `min` is the smallest window (columns, rows) that shows it. `cursor` is the row where the shell starts
 (by default, two below the last thing drawn). In a window wider than what the layers take, the whole
-splash moves right to sit in the center (`"center": false` keeps it at the left); something that already
+cover moves right to sit in the center (`"center": false` keeps it at the left); something that already
 reaches the right edge (an `at` of -1 or 0, a full-width image) keeps it where it is. A clear (`cls`,
-Ctrl+L) draws the splash again with the same rows, columns and marker cells (`[splash] keep_on_clear`, on
+Ctrl+L) draws the cover again with the same rows, columns and marker cells (`[cover] keep_on_clear`, on
 by default), so an overlay that finds its art through them keeps finding it. `layers` are drawn
 in order; every layer takes:
 
@@ -95,11 +98,11 @@ in order; every layer takes:
 | `bar` | `value`: `memory`, `disk`, `battery`, `sun`, `moon`, `day`; `width`, `chars` (`"█░"`), `rest` (color) |
 | `line` | `dir`: `down` / `across`; `length` (0: to the edge), `char` |
 | `box` | `size`, `title`, `style`: `round`, `single`, `double`, `heavy`, `dashed`, `ascii` |
-| `info` | fastfetch-like lines: `modules` (names or `{ "type", "key", "format" }`), `style` (the keys of `[splash.info]`) |
+| `info` | fastfetch-like lines: `modules` (names or `{ "type", "key", "format" }`), `style` (the keys of `[cover.info]`) |
 | `image` | See below |
 
 **Data in texts**: `{cpu.name}`, `{time.hour}:{time.minute}`, `{memory.percent}`... the modules and fields
-of `[[splash.module]]` (README, "The info"), plus `{athanor.*}` (`room`, `folder`, `exits`, `moon`, `sun`,
+of `[[cover.module]]` (README, "The info"), plus `{athanor.*}` (`room`, `folder`, `exits`, `moon`, `sun`,
 `light`, `course`, `sigil`, `memory`, `load`, `disk`, `awake`). `{#color}` changes the color, `{#bold}` and
 `{#italic}` the style, `{#}` goes back to the layer's. A line whose data does not exist on this PC (no
 battery, no git branch) is left out and the rest moves up. Texts are written once, when the tab opens.
@@ -117,7 +120,7 @@ battery, no git branch) is left out and the rest moves up. Texts are written onc
 | `shader` | Instead of `transition`: a `.hlsl` that draws it all the time (images are optional) |
 | `params` | Constants for the shader, see below |
 | `fps`, `passes`, `state` | Shader only |
-| `style`, `effects` | The keys of `[splash.media]` (render, dither, colors...) and the names of `[[splash.effect]]` |
+| `style`, `effects` | The keys of `[cover.media]` (render, dither, colors...) and the names of `[[cover.effect]]` |
 | `still`, `speed` | |
 
 While an image holds, nothing runs. A transition costs a few milliseconds per frame, only while it is seen.
@@ -172,7 +175,7 @@ float4 overlay(float2 px) {          // every pixel of the window, premultiplied
 | `term(px)` | The terminal at that pixel. Reading it elsewhere bends the picture (CRT, waves) |
 | `behind(c, px)` | `c` behind the text, with a clear edge around the letters. **Use it for anything that moves**: the text has to stay readable |
 | `over(c, under)`, `ink(px)` | `c` on top; how much is written there |
-| `Grid`, `Cell`, `Scale` | The text area (left, top, right, bottom), a cell's size, 1 = 96 dpi: multiply sizes by it. With its own design's splash centered, `Grid.x` is where the splash's column 1 went |
+| `Grid`, `Cell`, `Scale` | The text area (left, top, right, bottom), a cell's size, 1 = 96 dpi: multiply sizes by it. With its own design's cover centered, `Grid.x` is where the cover's column 1 went |
 | `Cursor`, `CursorPrev`, `CursorTime` | x, y, width, height; where it was; seconds since it moved |
 | `KeyTime`, `Focus` | Seconds since the last key; 1 with the focus |
 | `Mouse` | x, y, seconds since it moved, 1 while pressed |
@@ -212,14 +215,14 @@ float4 overlay(float2 px) {          // the border breathes with the bass
 ```
 
 `--check-design` plays a pretend song (120 beats per minute) to these overlays, without making a sound. The images
-of the splash do not hear: their frames are made ahead of time. A shader that should also work before Etherm 0.12
+of the cover do not hear: their frames are made ahead of time. A shader that should also work before Etherm 0.12
 can ask `#ifdef ETHERM_AUDIO`.
 
 ### A mascot without writing a shader
 
 Copy the `mascot` design, put your sheet of sprites in it (a PNG with every frame the same size, read left to
 right and top to bottom) and say in `params` which frames are what. With `overlay = "mascot"` it goes with any
-splash.
+cover.
 
 | Animation | Plays |
 |---|---|
@@ -255,7 +258,7 @@ Good manners:
 - `update` runs as a single group on one corner of the graphics card, and the pixels wait for it. A loop
   of hundreds of steps in one thread (`[numthreads(1, 1, 1)]`) costs more than the whole drawing: give it
   256 threads and split the loop (`for (i = id; i < n; i += 256)`, results with `Interlocked*` on
-  `groupshared`), then let thread 0 do the rest. Looking for the splash's marker column that way took
+  `groupshared`), then let thread 0 do the rest. Looking for the cover's marker column that way took
   0.1 to 0.2 ms off every frame of the designs that do it.
 - Only the overlay is drawn again between one output and the next; hidden, minimized and background tabs
   stop, and so does a window covered by a full-screen program (a game). It does not run on PCs without a

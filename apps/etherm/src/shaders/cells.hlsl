@@ -130,7 +130,7 @@ float4 shade(float2 pos) {
 
 float4 ps(float4 pos : SV_Position) : SV_Target {
     if (zoom <= 1) return shade(pos.xy);
-    // La grilla achicada (la vista previa del splash en settings): cada pixel es el promedio de los
+    // La grilla achicada (la vista previa del cover en settings): cada pixel es el promedio de los
     // que cubre, desde el origen.
     uint n = min((uint)ceil(zoom), 4);
     float2 o = (float2)origin + (floor(pos.xy) - (float2)origin) * zoom;

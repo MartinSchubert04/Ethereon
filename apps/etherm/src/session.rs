@@ -102,7 +102,7 @@ impl Session {
     /// Abre la shell en `cwd` (o en la carpeta del usuario) con una grilla de `cols` x `rows`.
     /// La salida avisa a la ventana con `wake_msg` (wparam = id) y el fin de la shell con
     /// `exit_msg` (wparam = codigo, lparam = id). `pre`: bytes que entran en la grilla antes que
-    /// la shell (el splash de la primera pestaña; ConPTY hereda el cursor, debajo de el). La
+    /// la shell (el cover de la primera pestaña; ConPTY hereda el cursor, debajo de el). La
     /// consola se abre en otro hilo: esto vuelve enseguida.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(id: usize, shell: pty::Shell, cwd: Option<&Path>, cols: usize, rows: usize, palette: Palette, v: ViewState, target: Target, wake_msg: u32, exit_msg: u32, pre: Option<pty::Pre>) -> Result<Session, String> {

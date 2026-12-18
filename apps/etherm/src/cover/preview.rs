@@ -1,4 +1,4 @@
-//! La vista previa del splash en settings: el splash de la config de ahora, armado en otro hilo con
+//! La vista previa del cover en settings: el cover de la config de ahora, armado en otro hilo con
 //! el mismo codigo que una ventana nueva (`fetch::compose`), y su imagen, que sigue andando mientras
 //! se le cambia el estilo.
 //!
@@ -20,9 +20,9 @@ use super::live::{self, Frame, Live, Source};
 use super::media::{self, Raw};
 use super::style::{self, Img, Quantizer, Style};
 use super::Peek;
-use crate::config::sections::splash as cs;
+use crate::config::sections::cover as cs;
 
-/// Lo que se ve: los bytes del splash y el tamaño de la ventana que se muestra.
+/// Lo que se ve: los bytes del cover y el tamaño de la ventana que se muestra.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shot {
     pub bytes: Vec<u8>,
@@ -219,14 +219,14 @@ impl State {
         live.ready(Duration::from_secs(2)).then_some(live)
     }
 
-    /// Arma el splash de `w`. `replay`: desde el principio, como otra ventana nueva (el siguiente
+    /// Arma el cover de `w`. `replay`: desde el principio, como otra ventana nueva (el siguiente
     /// grabado de athanor, otro archivo de la carpeta).
     pub fn shoot(&mut self, w: &Want, replay: bool) -> Shot {
         let preset = fetch::chosen(&w.cfg);
         let mut shot = Shot { cols: w.cols, rows: w.rows, ..Default::default() };
         if preset == cs::Preset::Off {
             self.shown = None;
-            shot.note = Some("No splash: a new window starts at the prompt. Pick a preset, an animation or an image.".into());
+            shot.note = Some("No cover: a new window starts at the prompt. Pick a preset, an animation or an image.".into());
             return shot;
         }
         let athanor = preset == cs::Preset::Athanor;
@@ -260,17 +260,17 @@ impl State {
         if asked.is_none() || design.is_some() {
             self.shown = None;
         }
-        let file = w.cfg.splash_media.source.get().map(|s| s.trim()).filter(|s| !s.is_empty());
+        let file = w.cfg.cover_media.source.get().map(|s| s.trim()).filter(|s| !s.is_empty());
         let shader = design.is_some().then(super::anim::problem).flatten();
         shot.note = match (&asked, file) {
             _ if shader.is_some() => shader.map(|s| s.lines().next().unwrap_or("").to_string()),
-            _ if design.is_some_and(|(_, splash)| !splash) => Some("This design has no splash of its own (only an overlay).".into()),
+            _ if design.is_some_and(|(_, cover)| !cover) => Some("This design has no cover of its own (only an overlay).".into()),
             _ if athanor && bytes.is_none() => Some("athanor's files were not found (~\\.config\\athanor).".into()),
             (Some((Src::File(f), false)), _) => Some(format!("Could not read {}.", f.display())),
             (None, Some(s)) if fetch::shows_media(&w.cfg, preset) => Some(format!("No image at {s}.")),
-            _ if w.cfg.startup.splash == crate::config::sections::window::Splash::Off => Some("Splash is off in Startup & hotkey: new windows will not show it.".into()),
+            _ if w.cfg.startup.cover == crate::config::sections::window::Cover::Off => Some("Cover is off in Startup & hotkey: new windows will not show it.".into()),
             _ if !fetch::wants(&w.cfg, &w.shell) => Some(format!("{} tabs do not show it: they are not in Shells.", w.shell.name)),
-            _ if (shot.cols, shot.rows) != (w.cols, w.rows) => Some(format!("{} needs a window of {}×{} or more; this one is {}×{}, so it will not show.", if athanor { "athanor's splash" } else { "This design" }, shot.cols, shot.rows, w.cols, w.rows)),
+            _ if (shot.cols, shot.rows) != (w.cols, w.rows) => Some(format!("{} needs a window of {}×{} or more; this one is {}×{}, so it will not show.", if athanor { "athanor's cover" } else { "This design" }, shot.cols, shot.rows, w.cols, w.rows)),
             _ => None,
         };
         shot.bytes = bytes.unwrap_or_default();
@@ -280,7 +280,7 @@ impl State {
     /// Con una carpeta, el archivo que toca: el mismo entre cambios y el siguiente al repetir.
     fn from_folder(&mut self, w: &Want, m: &mut MediaPlan, replay: bool) {
         let Src::File(f) = &m.src else { return };
-        let Some(dir) = w.cfg.splash_media.source.get().map(|s| fetch::expand_path(s)).filter(|d| d.is_dir()) else {
+        let Some(dir) = w.cfg.cover_media.source.get().map(|s| fetch::expand_path(s)).filter(|d| d.is_dir()) else {
             self.folder = None;
             return;
         };
@@ -365,17 +365,17 @@ mod tests {
     #[test]
     fn restyles_in_place() {
         let mut cfg = Config::default();
-        cfg.splash.preset = cs::Preset::Media;
-        cfg.splash.shells = Vec::new();
-        cfg.splash_media.generator = Auto::Set(cs::Generator::Plasma);
+        cfg.cover.preset = cs::Preset::Media;
+        cfg.cover.shells = Vec::new();
+        cfg.cover_media.generator = Auto::Set(cs::Generator::Plasma);
         let mut st = State::default();
         let a = st.shoot(&want(cfg.clone()), false);
         assert!(a.note.is_none() && !a.bytes.is_empty(), "{a:?}");
         let live = st.shown.as_ref().unwrap().live.clone();
         let (n0, before) = pixels(&live);
 
-        cfg.splash_media.invert = true;
-        cfg.splash_media.speed = 2.0;
+        cfg.cover_media.invert = true;
+        cfg.cover_media.speed = 2.0;
         let b = st.shoot(&want(cfg.clone()), false);
         assert_eq!(a.bytes, b.bytes, "la misma imagen viva en el mismo lugar");
         // El cuadro viejo se ve hasta que llega el nuevo: nunca un hueco (`pixels` fallaria).
@@ -390,13 +390,13 @@ mod tests {
         }
         assert!(lock(&st.shown.as_ref().unwrap().play).t > 1, "sigue por donde iba");
 
-        cfg.splash_media.width = Auto::Set(20);
+        cfg.cover_media.width = Auto::Set(20);
         let c = st.shoot(&want(cfg.clone()), false);
         assert_ne!(b.bytes, c.bytes);
         assert!(live::get(live.id).is_none(), "la de antes se suelta");
 
-        cfg.splash_media.source = Auto::Set("C:/no/such/file.png".into());
-        cfg.splash_media.generator = Auto::Preset;
+        cfg.cover_media.source = Auto::Set("C:/no/such/file.png".into());
+        cfg.cover_media.generator = Auto::Preset;
         let d = st.shoot(&want(cfg), false);
         assert!(d.note.unwrap().contains("No image at"));
         assert!(st.shown.is_none());
@@ -406,9 +406,9 @@ mod tests {
     fn says_why_there_is_nothing() {
         let mut st = State::default();
         let s = st.shoot(&want(Config::default()), false);
-        assert!(s.bytes.is_empty() && s.note.unwrap().starts_with("No splash"));
+        assert!(s.bytes.is_empty() && s.note.unwrap().starts_with("No cover"));
         let mut cfg = Config::default();
-        cfg.splash.preset = cs::Preset::Minimal;
+        cfg.cover.preset = cs::Preset::Minimal;
         let s = st.shoot(&want(cfg), false);
         assert!(!s.bytes.is_empty());
         assert!(s.note.unwrap().starts_with("cmd tabs do not show it"));

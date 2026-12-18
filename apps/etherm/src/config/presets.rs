@@ -1,18 +1,18 @@
 //! Presets: de donde salen las opciones que quedan en `auto` (docs/etherm-settings.md §3.3).
 //!
 //! De fabrica, `modern`: una terminal comun (esquema `etherm-modern`, JetBrains Mono de 11 pt con
-//! Symbols Nerd Font Mono, las dos adentro del exe, 120x30), sin splash y sin mirar nada de athanor.
+//! Symbols Nerd Font Mono, las dos adentro del exe, 120x30), sin cover y sin mirar nada de athanor.
 //!
 //! `preset = "athanor"` (antes `auto`, que se sigue leyendo) depende del tema de athanor del usuario
 //! (`~/.config/athanor/theme`, el que `theme` aplica a Windows Terminal y WezTerm) y trae tambien su
-//! splash (`splash::fetch::chosen`):
+//! cover (`cover::fetch::chosen`):
 //!
 //! - athanor: `ethereon`, la terminal de Ethereon con su tema neovim (`[data-theme="neovim"]` en
 //!   `apps/desktop/src/styles/themes.css` y las opciones de xterm de `TermPane.svelte`): sus colores
 //!   y sus 16 ANSI, JetBrains Mono de 14 px CSS con Symbols Nerd Font Mono para los iconos (las dos
 //!   adentro del exe), con suavizado, celdas medidas como xterm.js en el navegador, bloques y lineas
 //!   de caja dibujados a mano. La paleta de athanor (`palettes.json`) sigue mandando en lo que la
-//!   shell pinta en truecolor (el splash, oh-my-posh, PSReadLine).
+//!   shell pinta en truecolor (el cover, oh-my-posh, PSReadLine).
 //! - athanor con `ETHERM_STYLE=athanor`: `athanor-pxplus`, el estilo de antes, como el PowerShell de
 //!   Windows Terminal: paleta de `palettes.json`, PxPlus IBM VGA 8x16 con Hack Nerd Font Mono, sin
 //!   suavizado.
@@ -120,7 +120,7 @@ fn athanor(dir: Option<&Path>, style_athanor: bool) -> (Preset, Option<Palette>)
 }
 
 impl Preset {
-    /// Los que salen de los archivos de athanor (y con `[splash] preset = "auto"`, su splash).
+    /// Los que salen de los archivos de athanor (y con `[cover] preset = "auto"`, su cover).
     pub fn follows_athanor(self) -> bool {
         matches!(self, Preset::Athanor | Preset::AthanorPxplus)
     }

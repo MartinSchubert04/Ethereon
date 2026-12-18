@@ -184,7 +184,7 @@ pub enum Btn {
     AddSegment(usize),
     /// Elegir el archivo de oh-my-posh de `[prompt] config` (y pasar a `engine = "file"`).
     PickPrompt,
-    /// El splash: verlo desde el principio, elegir su imagen o video, o una carpeta.
+    /// El cover: verlo desde el principio, elegir su imagen o video, o una carpeta.
     Replay,
     PickMedia,
     PickMediaFolder,
@@ -526,11 +526,11 @@ fn rows_of(s: &'static Setting, cfg: &Config, keymap: &keys::Keymap, open: &Hash
             if s.key == "appearance.scheme" {
                 out.push(Row::new(RowKind::Button(Btn::ImportScheme), "Import a color scheme", "Windows Terminal JSON, iTerm2 .itermcolors, base16 YAML, Ghostty or Alacritty. You can also drop the file on the window.", 0));
             }
-            if s.key == "splash.preset" {
+            if s.key == "cover.preset" {
                 out.push(Row::new(RowKind::Button(Btn::PickMedia), "Choose an image or video", "PNG, JPEG, GIF, WebP, MP4, WebM, MOV... It shows right away in the preview; the options below change how it is drawn. You can also drop the file on the window.", 0));
                 out.push(Row::new(RowKind::Button(Btn::Replay), "Replay", "Plays the preview from the start, like opening another window: the next engraving with athanor, the next file of a folder.", 0));
             }
-            if s.key == "splash.media.source" {
+            if s.key == "cover.media.source" {
                 out.push(Row::new(RowKind::Button(Btn::PickMediaFolder), "Choose a folder", "Each new window shows one of its images or videos.", 0));
             }
             if s.key == "prompt.config" {

@@ -24,7 +24,7 @@ a single small process remains in the tray that keeps serving the agent.
 | 4 | Full interface with terminal | Svelte 5: Termius-style hosts by group, keychain, rules with "test a command", approvals, agents, audit with verification and export, settings. xterm.js terminal over PTY. Four themes (Default, Warp, Poolsuite FM, Haze) with 25 palettes. Custom title bar with Termius-style tabs, keyboard shortcuts, and the window comes back with the same position, size and maximized state. Import `~/.ssh/config`, key files and Bitwarden; export OpenSSH (Termius), Bitwarden, CSV, JSON and encrypted backup | `svelte-check` clean. Screenshots of each view and of the four themes driving the WebView through DevTools. Terminal tested through the bastion | Done |
 | 5 | Publishing | GitHub repo, CI (`desktop.yml`: tests, types and build), Release by tag with signed installer and automatic updates (`updater.rs`) | The first push runs the full CI | Done. The `TAURI_SIGNING_PRIVATE_KEY` secret is loaded and releases publish `latest.json` |
 | 6 | Serial console | `serial.rs`: second transport (console cable for switches, APs, routers). `Host::transport` (SSH or Serial, old vaults are read as SSH) with port, baud rate, 8N1, prompt pattern, timeout and login and `enable` credentials. Prompt-based `exec` (no exit code: reads up to the prompt, discards the echo, answers `--More--`), one port per host shared between the terminal and the agent, closed on lock. Same rules, approvals, masking and audit; base read-only list for network gear (`show`, `display`, `get`...), replaceable by the host's or group's. Form with SSH / Serial selector and port list; raw terminal | `serial` tests on a fake in-memory port (prompt, pagers, login, `enable`, timeout, truncation) and an end-to-end one in `broker` (login + `enable` + masked command, read-only, no port in `list_hosts`). **Not tested with real hardware**: see "Pending" | Code done; still needs testing with a cable |
-| 7 | Etherm, native terminal | `apps/etherm`: Win32 window + ConPTY + `alacritty_terminal` + a refterm-style Direct3D 11 renderer (glyph atlas, one pixel shader). PowerShell, Git Bash, WSL, cmd. The user's athanor style with live reload, Sixel, output highlighting, links, search, zoom, performance panel. See [apps/etherm/README.md](../apps/etherm/README.md) | Unit tests (`cargo test -p etherm`). Screenshots of the splash, PSReadLine colors, highlighting, selection, links, Unicode/emoji/Nerd icons, Git Bash, WSL with `less`. 16.5 MB `type`: 10.2 s vs 11.5 s in Windows Terminal, 93 vs 129 MB | Phase 5 done (tags `etherm-v0.5.0`, `v3.2.0`): Etherm runs as tabs inside Ethereon (`etherm --embed`, one host per Ethereon, panes as child windows); waiting for the user's test |
+| 7 | Etherm, native terminal | `apps/etherm`: Win32 window + ConPTY + `alacritty_terminal` + a refterm-style Direct3D 11 renderer (glyph atlas, one pixel shader). PowerShell, Git Bash, WSL, cmd. The user's athanor style with live reload, Sixel, output highlighting, links, search, zoom, performance panel. See [apps/etherm/README.md](../apps/etherm/README.md) | Unit tests (`cargo test -p etherm`). Screenshots of the cover, PSReadLine colors, highlighting, selection, links, Unicode/emoji/Nerd icons, Git Bash, WSL with `less`. 16.5 MB `type`: 10.2 s vs 11.5 s in Windows Terminal, 93 vs 129 MB | Phase 5 done (tags `etherm-v0.5.0`, `v3.2.0`): Etherm runs as tabs inside Ethereon (`etherm --embed`, one host per Ethereon, panes as child windows); waiting for the user's test |
 
 ### Pending
 
@@ -49,9 +49,9 @@ Windows Terminal) and phase 2 were built on the `etherm` branch; phase 3 merged 
 - Looks like the user's PowerShell inside Ethereon (Neovim theme): Ethereon's title bar with tabs and the
   bordered panel (`chrome.rs`), one shell per tab (`session.rs`), `#0c0c0c` with JetBrains Mono 14 px
   embedded, xterm-like cell metrics and box/block glyphs (`glyphs.rs`).
-- The athanor splash is drawn by Etherm itself (`splash.rs`, `sysinfo.rs`), byte for byte what
+- The athanor cover is drawn by Etherm itself (`cover.rs`, `sysinfo.rs`), byte for byte what
   `splash.ps1` prints, before the shell exists; pwsh starts below it.
-- Startup: 113 ms to splash on screen vs 1962 ms for Windows Terminal + pwsh (17x), prompt 1275 vs 2219 ms;
+- Startup: 113 ms to cover on screen vs 1962 ms for Windows Terminal + pwsh (17x), prompt 1275 vs 2219 ms;
   with a spare waiting (`etherm --resident`) 34 ms and 102 ms (58x, 22x). 100x is not reachable by a new
   process on this machine: `CreateProcess` alone takes 33 ms. Full method and proof in
   [etherm-perf.md](etherm-perf.md).
@@ -60,7 +60,7 @@ Phase 3 (December 2026, measured on the desktop: i5-12600KF, local session, 143 
 
 - Global hotkey (Ctrl+Alt+T, `~/.config/etherm/hotkey` or `ETHERM_HOTKEY`) answered by the spare
   (`hotkey.rs`): it re-presents the window it already built, no process is created. Against Windows
-  Terminal + pwsh (438 / 1231 / 1456 ms): window 3.4 ms, splash 3.6 ms (342x), prompt on screen 3.6 ms
+  Terminal + pwsh (438 / 1231 / 1456 ms): window 3.4 ms, cover 3.6 ms (342x), prompt on screen 3.6 ms
   (399x), prompt plus a typed key 13.9 ms (105x; p90 84x, most of it is pwsh's own echo). Without the
   hotkey a new process still can't pass ~19x for the first frame (23 ms to `main`). Second-machine
   section in [etherm-perf.md](etherm-perf.md).
@@ -70,7 +70,7 @@ Phase 3 (December 2026, measured on the desktop: i5-12600KF, local session, 143 
 - Shell-integration marks (OSC 133, from oh-my-posh's `shell_integration`): a gray/green/red line
   by each prompt and on the scrollbar, Ctrl+Up/Down jump between prompts, a click selects the output.
 - Underline color (SGR 58/59), tabs reordered by dragging.
-- Fixed: `splash.ps1` took `[Math]::Min(1, $x)` as integers (every day lasted 12 h), and `splash.rs`
+- Fixed: `splash.ps1` took `[Math]::Min(1, $x)` as integers (every day lasted 12 h), and `cover.rs`
   copied it; test runs and the spare's minute refresh no longer advance the engraving playlist.
 
 Phase 4 (December 2026): everything configurable from inside Etherm, with the change visible in the
@@ -105,7 +105,7 @@ Phase 5 (December 2026): Etherm inside Ethereon. Design, protocol and gaps in
 Phase 6 (December 2026): designs, so a new look needs no release. How to write them in
 [etherm-designs.md](etherm-designs.md).
 
-- A design is a folder (`design.json`, images, HLSL): the splash in layers, images that change with a
+- A design is a folder (`design.json`, images, HLSL): the cover in layers, images that change with a
   transition drawn by a shader, and shaders over the whole terminal. Edits show in the open tabs.
 - First one: [`apps/etherm/designs/ethereon`](../apps/etherm/designs/ethereon), athanor's layout with
   engravings that turn to dust into the next one, and a cat that lives at the bottom of the terminal.
@@ -119,7 +119,7 @@ Phase 6 (December 2026): designs, so a new look needs no release. How to write t
 | Startup leftovers | The spare's memory (~310 MB, not trimmed); fewer WARP frames before the switch (the prompt arrives 18 ms later with WARP); oh-my-posh cost per prompt; EcoQoS still on `oh-my-posh.exe` |
 | Embed leftovers | The `focus` op and focus restored by Windows not checked on screen; square corners under the pane; Etherm background is its own theme; panes not dimmed behind dialog backdrops; not tested: workspaces with Etherm members, session restore after an update, mixed-DPI monitors; GPU reset not recovered in panes |
 | Settings leftovers | No slide animation for the dropdown; no folder picker for start folders; prompt segment edits are not in undo; a custom prompt costs ~100 ms at startup (a second `oh-my-posh init`); background image not built (an overlay shader can draw one) |
-| Later | SSH hosts from the vault (through Ethereon, never a credential to Etherm), tab context menu, splits, default terminal (`ITerminalHandoff`), IME position, UI Automation, splash image stripes when narrowing (reflow) |
+| Later | SSH hosts from the vault (through Ethereon, never a credential to Etherm), tab context menu, splits, default terminal (`ITerminalHandoff`), IME position, UI Automation, cover image stripes when narrowing (reflow) |
 | Releases | Ethereon's installer (`v*`, `desktop.yml`) ships `etherm.exe` next to `ethereon.exe`; `etherm-v*` tags (`etherm.yml`) publish `Etherm-X.Y.Z-setup.exe` (NSIS, `apps/etherm/installer`) and a portable zip, never marked as the repo's latest release (Ethereon's updater reads `releases/latest`). Both installers replace a running Etherm's files by renaming them aside and restart the resident one when autostart points to their folder. Still to check with the first real tags: the runner's NSIS and the bundled `etherm.exe` |
 
 ### Stage 3, how to approach it
@@ -137,7 +137,7 @@ Phase 6 (December 2026): designs, so a new look needs no release. How to write t
 
 | Decision | Discarded alternative | Reason |
 |---|---|---|
-| Etherm draws the athanor splash natively and feeds it to the emulator before spawning the shell; the profile skips its own splash under `TERM_PROGRAM=Etherm` | Letting `splash.ps1` draw it | The script runs after .NET, oh-my-posh and the profile: ~2 s. Natively it costs ~3 ms and is in the first frame. ConPTY's `INHERIT_CURSOR` puts the shell below it |
+| Etherm draws the athanor cover natively and feeds it to the emulator before spawning the shell; the profile skips its own cover under `TERM_PROGRAM=Etherm` | Letting `splash.ps1` draw it | The script runs after .NET, oh-my-posh and the profile: ~2 s. Natively it costs ~3 ms and is in the first frame. ConPTY's `INHERIT_CURSOR` puts the shell below it |
 | Etherm copies Ethereon's Neovim theme (the user's reference), athanor's PxPlus style stays behind `ETHERM_STYLE=athanor` | Athanor's PxPlus look | The screenshot the user asked to match is Ethereon with the Neovim theme |
 | Fonts embedded in the exe (JetBrains Mono, Symbols Nerd Font Mono) and box/block glyphs drawn in software like xterm's customGlyphs | Installed fonts | The look doesn't depend on what's installed; the pixel clock, sigil and bars are seamless |
 | Startup work in parallel (shell thread first, Direct3D and atlases on a thread), shaders compiled in `build.rs`, EcoQoS off for the shell | Sequential init | 248 → 113 ms to the first frame; the background pwsh ran ~3x slower under EcoQoS |
@@ -147,8 +147,8 @@ Phase 6 (December 2026): designs, so a new look needs no release. How to write t
 | Etherm: first frames with WARP, then the GPU device | Waiting for the hardware device | Creating the NVIDIA device takes ~190 ms; WARP ~44 ms, with no blank frame at the switch |
 | Etherm: prompt marks from oh-my-posh's `shell_integration` | Emitting OSC 133 from the profile | The theme already knows where the prompt starts and ends; the profile stays as it was |
 | Exit with `TerminateProcess` | Normal process exit | A DLL sometimes hung on unload and left unkillable processes that locked `etherm.exe` |
-| Etherm: the default is a plain modern shell with no splash; the athanor look is a preset | Following athanor's files when they exist | That look is the user's own; a default has to make sense on any PC |
-| Etherm: the splash preview is the real grid of a new window, shrunk in the pixel shader | Drawing the splash straight into the open tab, or a smaller grid | The tab has the user's work in it, and with fewer columns the layout would not be the one that opens |
+| Etherm: the default is a plain modern shell with no cover; the athanor look is a preset | Following athanor's files when they exist | That look is the user's own; a default has to make sense on any PC |
+| Etherm: the cover preview is the real grid of a new window, shrunk in the pixel shader | Drawing the cover straight into the open tab, or a smaller grid | The tab has the user's work in it, and with fewer columns the layout would not be the one that opens |
 | Etherm: `alacritty_terminal` for the emulation | Writing a VT parser and grid | The renderer is the part worth owning; a complete, tested xterm emulation is months of work |
 | Etherm: Direct3D 11 + DirectWrite, one full-screen pixel shader over a cell buffer (refterm) | wgpu, or Direct2D drawing text runs | No per-glyph geometry, no breaks per color: the frame cost does not depend on the content (0.3 ms) |
 | Etherm: Sixel stored as private-use cells (plane 16) carrying the image id in the foreground color | A separate image list anchored to lines | The image scrolls, goes to history and is erased with the text without tracking anything. Plane 15 is taken by Nerd Font's Material icons |

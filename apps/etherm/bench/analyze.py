@@ -2,8 +2,8 @@
 #   python analyze.py final.jsonl
 # (a) primer cuadro: Etherm = su marca first-present; Windows Terminal = cuando aparece la ventana
 #     (cota inferior: su primer cuadro es despues).
-# (b) splash: Etherm = splash-shown (cuadro presentado con el splash); WT = el splash entero en la
-#     consola (cota inferior de cuando se ve).
+# (b) cover: Etherm = cover-shown (cuadro presentado con el cover); WT = el cover entero en la
+#     consola (cota inferior de cuando se ve). Las series de antes lo llaman splash (splash-shown).
 # (c) prompt listo: la `x` que el banco tipea al pegarse a la consola, ya dibujada despues del prompt.
 #     Etherm = echo-shown; WT = echo en la consola (cota inferior).
 import json
@@ -34,7 +34,7 @@ metrics = [
     ("a first frame", lambda r: r["marks"].get("first-present") if "marks" in r and "first-present" in r["marks"] else r.get("show")),
     ("window shown", lambda r: r.get("show")),
     ("composed", lambda r: r.get("marks", {}).get("first-composed")),
-    ("b splash", lambda r: r["marks"].get("splash-shown", r["seen"].get("splash"))),
+    ("b cover", lambda r: next((x for x in (r["marks"].get("cover-shown"), r["marks"].get("splash-shown"), r["seen"].get("cover"), r["seen"].get("splash")) if x is not None), None)),
     ("prompt", lambda r: r["marks"].get("prompt-shown", r["seen"].get("prompt"))),
     ("c prompt+key", lambda r: r["marks"].get("echo-shown", r["seen"].get("echo"))),
     ("busy %", lambda r: r.get("busy")),

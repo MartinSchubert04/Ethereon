@@ -18,7 +18,7 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value as J};
 
-use super::file::{is_table, lookup, Issue};
+use super::file::{is_old, is_table, lookup, Issue};
 use super::schema::{Kind, Value};
 use super::{sections, Config};
 
@@ -91,11 +91,14 @@ fn issue(line: usize, col: usize, message: String, error: bool) -> Issue {
 }
 
 fn walk(o: &Map<String, J>, prefix: &str, cfg: &mut Config, issues: &mut Vec<Issue>) {
-    for (k, v) in o {
+    // Primero los nombres viejos (`"splash"`): si tambien esta el nuevo, gana el nuevo.
+    let full = |k: &str| if prefix.is_empty() { k.to_string() } else { format!("{prefix}.{k}") };
+    let (old, new): (Vec<_>, Vec<_>) = o.iter().partition(|(k, _)| is_old(&full(k)));
+    for (k, v) in old.into_iter().chain(new) {
         if prefix.is_empty() && k == "$schema" {
             continue;
         }
-        let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+        let key = full(k);
         if let Some(s) = lookup(&key) {
             if let Err(e) = from_j(v).and_then(|val| (s.set)(cfg, &val)) {
                 issues.push(issue(0, 0, format!("{key}: {e}"), true));
@@ -241,7 +244,7 @@ mod tests {
 
     fn sample() -> Config {
         let (cfg, issues) = super::super::file::parse(
-            "[font]\nsize = 13.5\nfallback = [\"Consolas\"]\n[startup]\nsplash = \"off\"\n[prompt]\nengine = \"off\"\n[prompt.show]\ngit = false\n[keys]\n\"ctrl+shift+t\" = \"new_tab\"\n\"shift+enter\" = { send = \"\\u001b\\r\" }\n[profile.lab]\ncommand = \"ssh lab\"\n[profile.lab.font]\nsize = 14\n[[highlight.rule]]\nregex = 'ERR'\nfg = \"ansi:1\"\n",
+            "[font]\nsize = 13.5\nfallback = [\"Consolas\"]\n[startup]\ncover = \"off\"\n[prompt]\nengine = \"off\"\n[prompt.show]\ngit = false\n[keys]\n\"ctrl+shift+t\" = \"new_tab\"\n\"shift+enter\" = { send = \"\\u001b\\r\" }\n[profile.lab]\ncommand = \"ssh lab\"\n[profile.lab.font]\nsize = 14\n[[highlight.rule]]\nregex = 'ERR'\nfg = \"ansi:1\"\n",
         );
         assert!(issues.is_empty(), "{issues:?}");
         cfg
@@ -299,7 +302,7 @@ mod tests {
             assert!(cur.get("description").is_some() && cur.get("default").is_some(), "{}", set.key);
         }
         assert_eq!(s["properties"]["font"]["properties"]["size"]["anyOf"][1], json!({ "const": "auto" }));
-        assert_eq!(s["properties"]["startup"]["properties"]["splash"]["enum"], json!(["auto", "off"]));
+        assert_eq!(s["properties"]["startup"]["properties"]["cover"]["enum"], json!(["auto", "off"]));
         assert_eq!(s["properties"]["prompt"]["properties"]["engine"]["enum"], json!(["athanor", "custom", "file", "off"]));
     }
 
@@ -348,5 +351,19 @@ mod tests {
         assert!(l4.message().unwrap().starts_with("etherm.json:1:"), "{:?}", l4.message());
         assert_eq!(std::fs::read_to_string(&tp).unwrap(), "[font]\nsize = 11\n");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `"splash"` (el nombre de antes) se lee igual que `"cover"`; con los dos gana `"cover"`, y al
+    /// escribir sale `"cover"`.
+    #[test]
+    fn old_names_in_json() {
+        let (a, ia) = parse(r#"{"splash": {"design": "crypt", "gap": 2, "media": {"width": 30}}, "startup": {"splash": "off"}}"#);
+        let (b, ib) = parse(r#"{"cover": {"design": "crypt", "gap": 2, "media": {"width": 30}}, "startup": {"cover": "off"}}"#);
+        assert!(ia.is_empty() && ib.is_empty(), "{ia:?} {ib:?}");
+        assert!(a == b && a.cover.design == "crypt");
+        let (c, _) = parse(r#"{"cover": {"gap": 5}, "splash": {"gap": 2, "padding_top": 3}}"#);
+        assert_eq!((c.cover.gap, c.cover.padding_top), (Auto::Set(5), Auto::Set(3)));
+        let t = to_text(&a);
+        assert!(t.contains("\"cover\"") && !t.contains("splash"), "{t}");
     }
 }

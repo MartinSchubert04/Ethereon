@@ -1,7 +1,7 @@
-//! Los datos del equipo que muestra el splash de athanor (la ficha del personaje, las barras y la
+//! Los datos del equipo que muestra el cover de athanor (la ficha del personaje, las barras y la
 //! sala), leidos con llamadas directas a Win32: registro, `GlobalMemoryStatusEx`,
 //! `GetDiskFreeSpaceExW`, `GetTickCount64` y la version del ejecutable de la shell. Sin WMI ni
-//! procesos, asi todo junto cuesta un par de milisegundos (ver el test `timing` de splash.rs).
+//! procesos, asi todo junto cuesta un par de milisegundos (ver el test `timing` de cover.rs).
 //!
 //! Cada valor sale igual que en `~/.config/athanor/splash.ps1`; donde el script usa algo de .NET, el
 //! comentario dice que llamada de Windows le corresponde.
@@ -277,7 +277,7 @@ pub fn now() -> (i64, i32) {
         let mut utc = SYSTEMTIME::default();
         let mut local = SYSTEMTIME::default();
         let offset = if FileTimeToSystemTime(&ft, &mut utc).is_ok() && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok() {
-            let mins = |s: &SYSTEMTIME| crate::splash::days_from_civil(s.wYear as i64, s.wMonth as u32, s.wDay as u32) * 1440 + s.wHour as i64 * 60 + s.wMinute as i64;
+            let mins = |s: &SYSTEMTIME| crate::cover::days_from_civil(s.wYear as i64, s.wMonth as u32, s.wDay as u32) * 1440 + s.wHour as i64 * 60 + s.wMinute as i64;
             (mins(&local) - mins(&utc)) as i32
         } else {
             0

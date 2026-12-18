@@ -1,7 +1,7 @@
 //! Decodificador de Sixel (DCS P1;P2;P3 q ... ST). Devuelve la imagen en BGRA premultiplicado
 //! (lo que sube el renderer tal cual) con transparente donde no se pinto nada.
 //!
-//! Soporta lo que usan img2sixel, chafa y los splash de athanor: atributos de raster (`"`),
+//! Soporta lo que usan img2sixel, chafa y los cover de athanor: atributos de raster (`"`),
 //! registros de color RGB y HLS (`#`), repeticion (`!`), retorno de carro (`$`) y nueva banda (`-`).
 
 pub struct Image {

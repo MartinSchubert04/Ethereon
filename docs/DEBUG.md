@@ -44,7 +44,7 @@ copying and pasting. Playwright tests against the same vite also write there.
 ## Solved cases
 
 - **Black terminal on losing focus** (click on the current tab, dragging a tab):
-  it only happened with a Sixel image on screen (the athanor splash). The image addon
+  it only happened with a Sixel image on screen (the athanor engraving). The image addon
   drew on a `desynchronized` canvas and WebView2 left the terminal black. Fixed in
   `vite.config.ts` (`imageCanvasSynchronized`). What revealed it: the `focus` switch, and that the
   draw counter didn't go up on losing focus only when there was an image.

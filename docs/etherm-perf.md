@@ -1,7 +1,7 @@
 # Etherm startup speed
 
 Goal (phases 2 and 3): Etherm should open and show everything 100x faster
-than PowerShell. "Everything" means the window is up, the athanor splash is drawn (engraving,
+than PowerShell. "Everything" means the window is up, the athanor cover is drawn (engraving,
 sigil, clock, sheet, bars, card) and the prompt is ready to take a keystroke. This document has the
 method, the numbers, what was tried, the floors of this machine, and the verdict.
 
@@ -18,11 +18,11 @@ a faster key echo.
 ### Verdict (second machine)
 
 **With the hotkey, 100x is reached at the median for all of them:** (a) first frame 129x, (b)
-splash 342x, prompt on screen 399x and (c) prompt + a keystroke echoed 105x. (c) is borderline. Its
+cover 342x, prompt on screen 399x and (c) prompt + a keystroke echoed 105x. (c) is borderline. Its
 p90 is 84x, and most of its 14 ms is pwsh's own key echo (see "How close (c) is to its floor"). Without
 the hotkey, a new process can't reach 100x, as on the notebook (see "Floors").
 
-| ms, median / p90 (10 interleaved rounds) | (a) first frame | (b) splash on screen | prompt on screen | (c) prompt + key echoed |
+| ms, median / p90 (10 interleaved rounds) | (a) first frame | (b) cover on screen | prompt on screen | (c) prompt + key echoed |
 |---|---|---|---|---|
 | PowerShell in Windows Terminal (baseline, lower bounds) | 438 / 519 | 1231 / 1341 | 1436 / 1524 | 1456 / 1546 |
 | 100x would need | 4.4 | 12.3 | 14.4 | 14.6 |
@@ -80,7 +80,7 @@ time with WT's window-shown time anyway gives 44x for (a).
 | echo on screen | 12.7–17.5 |
 
 While hidden, the spare renders itself the way it will look when shown: focused, with the current
-minute's clock. It refreshes the splash and the prompt clock every minute. So a press only shows
+minute's clock. It refreshes the cover and the prompt clock every minute. So a press only shows
 the window and presents the frame it already has. Before the cached frame, the first present took
 6–9 ms.
 
@@ -145,7 +145,7 @@ reaches 22 ms. This is why only the hotkey, which doesn't start a process, gets 
 
 | Change | Result | Kept |
 |---|---|---|
-| **Hotkey in the spare** (`src/hotkey.rs`, `RegisterHotKey`, Ctrl+Alt+T by default) | 3.4–3.6 ms to the first frame, splash and prompt; 13.9 ms with a key echoed | yes |
+| **Hotkey in the spare** (`src/hotkey.rs`, `RegisterHotKey`, Ctrl+Alt+T by default) | 3.4–3.6 ms to the first frame, cover and prompt; 13.9 ms with a key echoed | yes |
 | **Cached frame when the spare is shown** (present the last built frame again, no rebuild) | hotkey first present 6–9 → 2.6–5 ms | yes |
 | **WARP first frame** (`render::Kind::Warp`). The hardware device takes ~190 ms on this NVIDIA driver (the notebook's Intel iGPU took ~40), WARP takes ~44. Etherm draws the first frames with WARP, prepares the GPU renderer on a thread, and switches the window to it as soon as it is ready (`Renderer::adopt`, about 14 ms on the UI thread, at ~220–320 ms) | normal start (a) and (b) 203 → 58 ms. The prompt is 18 ms later (692 vs 674 median), because WARP frames cost ~10 ms of CPU each until the switch. No blank frame at the switch (PrintWindow captures every ~13 ms during it, 4 runs, all with the full content). The spare and the hotkey keep the GPU from the start | yes |
 | **Wait for the end of a ConPTY paint** (`pty::paint_edge`: OpenConsole wraps each paint in `ESC[?25l` … `ESC[?25h` and sends it in several writes ~3 ms apart; Etherm waits up to 6 ms for the closing edge instead of presenting the first piece and the rest a refresh later) | steady-state key echo on screen 17–18 → 10–11 ms | yes |
@@ -177,7 +177,7 @@ reaches 22 ms. This is why only the hotkey, which doesn't start a process, gets 
 - **Spare memory** was not trimmed (about 310 MB working set, measured on the notebook). Trimming the
   working set of a hidden spare would make the hotkey's first frame page memory back in. It was not
   measured, so it was not done.
-- **A pre-built WARP frame for the normal start.** WARP rasterizes the splash in ~10 ms per frame.
+- **A pre-built WARP frame for the normal start.** WARP rasterizes the cover in ~10 ms per frame.
   Fewer frames before the GPU switch, or a smaller first frame, could win back the 18 ms that the
   prompt loses.
 - **The first key after a show** is pwsh's 11–16 ms. Making it faster is up to PSReadLine, or a shell
@@ -190,7 +190,7 @@ Measured on branch `etherm-perf` rebased on `origin/etherm` at **4c1980b** (the 
 **100x was not reached, and it cannot be reached on this machine by a terminal that is started as a new process.**
 The numbers below are medians of 10 interleaved runs per variant. The baseline is Windows Terminal + pwsh with the original profile.
 
-| | (a) first frame | (b) splash on screen | (c) prompt ready, key taken |
+| | (a) first frame | (b) cover on screen | (c) prompt ready, key taken |
 |---|---|---|---|
 | PowerShell in Windows Terminal (baseline, lower bounds) | 610 ms | 1962 ms | 2219 ms |
 | Etherm, normal start (this branch + profile block) | 113 ms (**5.4x**) | 113 ms (**17x**) | 1275 ms (**1.7x**) |
@@ -224,7 +224,7 @@ before `CreateProcessW`:
 - **Console**: as soon as the shell process exists (child of the launched process or of the window
   owner), the bench attaches to its console (`AttachConsole`), types an `x` into its input buffer
   (`WriteConsoleInputW`, like someone typing the moment the window opens) and polls the visible
-  buffer every 1 ms for: the splash (`The card of the day`), the prompt (`❯ `) and the echo
+  buffer every 1 ms for: the cover (`The card of the day`), the prompt (`❯ `) and the echo
   (`❯ x`: PSReadLine read the key and drew it, i.e. the prompt is ready and took a keystroke).
   This is what the shell wrote to its console; a terminal shows it later, so for Windows Terminal
   it is a **lower bound** of what the user sees. Earlier pixel-based runs (before the no-focus rule)
@@ -241,7 +241,7 @@ Metrics in the tables:
 | | Windows Terminal | Etherm |
 |---|---|---|
 | (a) first frame | window shown (lower bound: WT paints later) | `first-present` |
-| (b) splash on screen | splash complete in the console (lower bound) | `splash-shown` |
+| (b) cover on screen | cover complete in the console (lower bound) | `cover-shown` |
 | (c) prompt ready, keystroke taken | `x` echoed after the prompt in the console (lower bound) | `echo-shown` |
 
 Medians and p90 (nearest rank) over interleaved runs (`bench/series.ps1`, `bench/analyze.py`).
@@ -252,7 +252,7 @@ Final series: 10 rounds, each running the six variants once in the same order (`
 battery (62% → 57%, Balanced), CPU busy 46–49% median before each run (other agents compiling).
 Times are in ms from `CreateProcess`, shown as median / p90.
 
-| Variant | (a) first frame | (b) splash | prompt drawn | (c) prompt + key |
+| Variant | (a) first frame | (b) cover | prompt drawn | (c) prompt + key |
 |---|---|---|---|---|
 | `wt-orig`: WT, original profile | 610 / 648 ¹ | 1962 / 2014 ² | 2180 / 2257 ² | 2219 / 2288 ² |
 | `wt-block`: WT, profile with the etherm-perf block | 604 / 631 ¹ | 1689 / 1743 ² | 1946 / 1987 ² | 1988 / 2031 ² |
@@ -263,7 +263,7 @@ Times are in ms from `CreateProcess`, shown as median / p90.
 
 ¹ Window shown, not painted: a lower bound for WT.
 ² Text in the console buffer: a lower bound. Earlier pixel runs put WT's screen 0.5–0.9 s later.
-³ The upstream build has no trace, so the time is when the window was shown. Its first frame, which already contains the splash, comes a few ms later.
+³ The upstream build has no trace, so the time is when the window was shown. Its first frame, which already contains the cover, comes a few ms later.
 ⁴ The bench types the key only after it has found the shell and attached to its console (41 ms). The key reached the grid at 54 ms, and the frame with it was presented one 32 Hz interval later.
 
 Etherm's trace, `etherm` variant (medians, ms). The critical path is in **bold**:
@@ -273,20 +273,20 @@ Etherm's trace, `etherm` variant (medians, ms). The critical path is in **bold**
 | **process start → `main`** | **21** | kernel + EDR |
 | config loaded, shell thread started | 24–25 | main |
 | **window created** | **31** | main |
-| splash rendered / fed into the grid | 45 / 47 | splash, pty-spawn |
+| cover rendered / fed into the grid | 45 / 47 | cover, pty-spawn |
 | ConPTY created | 58 | pty-spawn |
 | **D3D device** | **71** | renderer |
 | shaders (precompiled), D2D, embedded fonts, fonts, atlas, UI atlas | 72–83 | renderer |
 | **swapchain attached, renderer ready** | **86** | main |
 | **frame built (`view::build`)** | **90** | main |
-| **glyphs rasterized (splash, `glyphs.rs` + DirectWrite)** | **97 → 112** | main |
-| **first present, splash on screen**, window shown | **113** | main |
+| **glyphs rasterized (cover, `glyphs.rs` + DirectWrite)** | **97 → 112** | main |
+| **first present, cover on screen**, window shown | **113** | main |
 | pwsh process created | 117 | pty-spawn |
 | first byte from pwsh | 127 | pty-read |
 | prompt in the grid / on screen | 1205 / 1212 | |
 | key echoed in the grid / on screen | 1245 / 1276 | |
 
-Etherm before this work, same machine, earlier rebase (splash branch, median of 4). The shell
+Etherm before this work, same machine, earlier rebase (cover branch, median of 4). The shell
 was created after the window, the shaders were compiled at runtime, and everything ran on the main
 thread: `d3d-device` 77, `shaders` 116, `atlas` 127, `conpty-created` 140, `shell-process` 232,
 `first-present` 266, prompt 3.8–4.5 s.
@@ -313,7 +313,7 @@ Terminal-Icons loads on idle, after the prompt, so it costs nothing here.
 
 ### Etherm before this work (upstream, same commit)
 
-The shell already started after the window; the splash is drawn natively (no `splash.ps1`), and the
+The shell already started after the window; the cover is drawn natively (no `splash.ps1`), and the
 profile skips `Clear-Host` and the greeting under Etherm. What was left: everything ran one after
 another on the main thread (window, D3D device ~45 ms, runtime shader compile ~35 ms, fonts,
 atlas, ConPTY, `CreateProcess` of pwsh), and pwsh ran **2–3x slower than in Windows Terminal**.
@@ -340,7 +340,7 @@ ConPTY build.
 | Change | Result | Kept |
 |---|---|---|
 | **Shell out of EcoQoS** (`pty::full_speed` on pwsh right after `CreateProcess`, and on Etherm itself) | pwsh to prompt ~3x faster in the minimized/background case; Etherm prompt 3.8–4.5 s → ~1.7–2.2 s | yes |
-| **Shell spawned first, on its own thread** (`pty::spawn` returns at once; ConPTY + `CreateProcess` + the splash feed run on `pty-spawn`; `session::Target` queues the wake messages until the window exists) | `CreateProcess` of pwsh (50–110 ms with the EDR) leaves the first-frame path; the shell starts ~100 ms earlier | yes |
+| **Shell spawned first, on its own thread** (`pty::spawn` returns at once; ConPTY + `CreateProcess` + the cover feed run on `pty-spawn`; `session::Target` queues the wake messages until the window exists) | `CreateProcess` of pwsh (50–110 ms with the EDR) leaves the first-frame path; the shell starts ~100 ms earlier | yes |
 | **Renderer prepared on a thread while the window is created** (`Renderer::prepare` = device, shaders, D2D, DirectWrite, embedded fonts, atlas, UI atlas; `Prepared::attach(hwnd)` = swapchain) | window creation (~10 ms) overlaps the device; first present ~266 → ~110 ms together with the rest of this table | yes |
 | **Shaders compiled at build time** (`build.rs` calls `D3DCompile` from `d3dcompiler_47.dll` via raw-dylib for both pairs, `vs/ps` and `qvs/qps`; runtime compile only as fallback) | −33 to −37 ms on the critical path (`shaders` phase 33–37 ms → <1 ms) | yes |
 | Highlighter regexes compiled on a thread | a few ms off the main thread | yes |
@@ -350,19 +350,19 @@ ConPTY build.
 | — skip `chcp 65001` | `[Console]::InputEncoding/OutputEncoding` already call `SetConsoleCP/SetConsoleOutputCP`; the block turns that one call into a no-op | yes (a few tens of ms, inside the noise) |
 | — `Ctrl+Alt+Shift+F12` redraws the prompt (Etherm only) | used by the spare to refresh its prompt clock | yes |
 | **Spare / resident Etherm** (`etherm --resident`, `src/spare.rs`) | see below | yes, opt-in |
-| Avoid `Clear-Host` | already done upstream under Etherm (splash agent) | — |
+| Avoid `Clear-Host` | already done upstream under Etherm (cover agent) | — |
 | Instant prompt (cached prompt drawn by Etherm while pwsh loads, keys buffered) | **not built.** ConPTY already buffers keys typed before the prompt, so it would only change what is painted, not when the shell can act; the athanor rprompt has a clock and git state that would be painted stale; and the spare gives the real prompt in less time. | no |
 | Static CRT, fewer DLLs, fewer `windows` features | not worth it: process start to `main` is 15–20 ms warm, the same as an empty Rust exe (floor below); the time is in the kernel and the EDR, not in Etherm's imports | no |
-| Fewer font fallback lookups, atlas preloading | fonts are now in-memory collections (`embedded()`, 3–5 ms on the renderer thread, overlapping the D3D device). Rasterizing the splash glyphs takes 12–16 ms after the renderer is ready (`draw-start` → `raster`); moving it earlier would need CPU rasterization in parallel with device creation | left on the table |
+| Fewer font fallback lookups, atlas preloading | fonts are now in-memory collections (`embedded()`, 3–5 ms on the renderer thread, overlapping the D3D device). Rasterizing the cover glyphs takes 12–16 ms after the renderer is ready (`draw-start` → `raster`); moving it earlier would need CPU rasterization in parallel with device creation | left on the table |
 
 ### The spare (resident) Etherm
 
-`etherm --resident` builds a whole Etherm with its window hidden: renderer, splash, pwsh started and
+`etherm --resident` builds a whole Etherm with its window hidden: renderer, cover, pwsh started and
 sitting at its prompt. It listens on a named pipe (`\\.\pipe\etherm-spare-<session>-<user>`, local
 clients only, first instance only). A plain `etherm` (no arguments) first tries that pipe; if a
 spare answers, the spare shows its window (with `AllowSetForegroundWindow` from the launcher so it
 may take the foreground) and the launcher exits. The shown window then launches the next spare.
-While hidden, the spare refreshes its splash (clock, bars, card) and its prompt clock once a minute.
+While hidden, the spare refreshes its cover (clock, bars, card) and its prompt clock once a minute.
 `etherm --resident=off` closes it; `ETHERM_NO_SPARE=1` makes a launch ignore it.
 
 Cost of accepting it: one hidden Etherm + one pwsh + one OpenConsole running all the time
@@ -374,7 +374,7 @@ Recommendation: **accept it if opening a terminal instantly matters to the user.
 way to get below the shell's own startup time (1.2 s with this profile). It costs about a quarter of a
 gigabyte of a 16 GB machine. It is opt-in and fails safe: with no spare, `etherm` starts normally.
 Without it, the normal start is already 1.7x faster than Windows Terminal to a usable prompt and
-17x faster to the splash.
+17x faster to the cover.
 
 ## Floors
 
@@ -421,8 +421,8 @@ on-screen times (0.5–0.9 s later), (c) ≤ 27–31 ms.
    (another process, 250–400 ms under the EDR, once per prompt). So for a terminal that starts a new shell, (c) can never beat
    2219 / 700 = **3.2x**. With the user's prompt, the measured 1275 ms gives 1.7x.
 3. **A GPU renderer has a floor too.** A bare window + D3D11 device + clear + `Present` takes 99 ms
-   (device creation alone is about 40 ms). Etherm's first frame with the whole splash takes 113 ms, 14 ms above that
-   floor. Of those 14 ms, 12–16 ms is rasterizing the splash's glyphs. A GDI window paints in 55 ms, so even a GDI
+   (device creation alone is about 40 ms). Etherm's first frame with the whole cover takes 113 ms, 14 ms above that
+   floor. Of those 14 ms, 12–16 ms is rasterizing the cover's glyphs. A GDI window paints in 55 ms, so even a GDI
    terminal would reach (a) 610 / 55 = 11x at most.
 
 So 100x needs no `CreateProcess` at all on the hot path. The spare would have to own the
@@ -435,11 +435,11 @@ frame already built). That would give about 2219 / 10 ≈ 200x for (c). This was
   `RegisterHotKey`. A press shows the pre-built window, and the next spare is built in the background. Expected: one
   frame, 5–10 ms. Ethereon already has `hotkey.rs`. Etherm has no hotkey yet, and this changes how the user opens
   the terminal, so it is a product decision.
-- **Glyph rasterization off the critical path** (12–16 ms of the 113 ms first frame). The splash glyphs could be
+- **Glyph rasterization off the critical path** (12–16 ms of the 113 ms first frame). The cover glyphs could be
   rasterized on the CPU (DirectWrite glyph runs + `glyphs.rs`) while the D3D device is created, and
   uploaded to the atlas when it exists.
 - **A GDI or blank first frame before D3D** (the floor is 55 ms instead of 99). It only helps (a), because the
-  splash still needs the atlas.
+  cover still needs the atlas.
 - **The oh-my-posh prompt** (250–400 ms per prompt, every prompt, not just the first). oh-my-posh's
   `serve` daemon or streaming mode could avoid one process launch per prompt. A native prompt could too. That is a change to
   the user's prompt setup, not to Etherm.

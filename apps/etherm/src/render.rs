@@ -303,7 +303,7 @@ pub struct Renderer {
     /// Busca y deja su atlas en `SHARED` al cambiar de fuente (los paneles de embed.rs).
     share: bool,
     images: Option<ImageAtlas>,
-    /// Imagenes vivas (splash/live.rs): el cuadro subido de cada una, las que ya se miraron en este
+    /// Imagenes vivas (cover/live.rs): el cuadro subido de cada una, las que ya se miraron en este
     /// cuadro y cuando toca el proximo.
     live_n: HashMap<u32, u64>,
     live_seen: HashMap<u32, Option<(u32, u32)>>,
@@ -315,9 +315,9 @@ pub struct Renderer {
     pub atlas_full: bool,
     /// La barra de titulo y el panel (ver ui.rs).
     pub(crate) ui: Ui,
-    /// Los shaders de un diseño sobre la terminal (splash/overlay.rs), y la celda del cursor del
+    /// Los shaders de un diseño sobre la terminal (cover/overlay.rs), y la celda del cursor del
     /// ultimo cuadro (columna, fila, de dos celdas) que ellos miran.
-    pub over: crate::splash::overlay::Overlay,
+    pub over: crate::cover::overlay::Overlay,
     pub cursor_cell: Option<(usize, usize, bool)>,
     /// Sin ventana (`offscreen`): donde queda lo dibujado.
     canvas: Option<ID3D11Texture2D>,
@@ -357,7 +357,7 @@ unsafe impl Send for Prepared {}
 
 impl Prepared {
     /// El dispositivo de la placa de video (None con WARP, que no dibuja overlays): para dejar listo el
-    /// overlay del diseño mientras se crea la ventana (`splash::overlay::prewarm`).
+    /// overlay del diseño mientras se crea la ventana (`cover::overlay::prewarm`).
     pub fn gpu_device(&self) -> Option<&ID3D11Device> {
         (!self.warp).then_some(&self.device)
     }
@@ -777,7 +777,7 @@ impl Renderer {
 
     /// Origen en el atlas del cuadro actual de la imagen viva; sube el cuadro si cambio desde el
     /// ultimo y anota cuando toca el proximo (`live_due`).
-    pub fn live(&mut self, l: &crate::splash::live::Live) -> Option<(u32, u32)> {
+    pub fn live(&mut self, l: &crate::cover::live::Live) -> Option<(u32, u32)> {
         if let Some(o) = self.live_seen.get(&l.id) {
             return *o;
         }
@@ -786,7 +786,7 @@ impl Renderer {
         o
     }
 
-    fn live_frame(&mut self, l: &crate::splash::live::Live) -> Option<(u32, u32)> {
+    fn live_frame(&mut self, l: &crate::cover::live::Live) -> Option<(u32, u32)> {
         let cur = l.current(std::time::Instant::now())?;
         if let Some(n) = cur.next {
             self.live_due = Some(self.live_due.map_or(n, |d| d.min(n)));
@@ -1038,7 +1038,7 @@ impl Renderer {
     }
 
     /// Le dice al overlay donde quedaron la grilla y el cursor del ultimo `view::build`. `shift`: las
-    /// columnas que se corrio el splash del diseño para quedar centrado (splash/design.rs); el overlay
+    /// columnas que se corrio el cover del diseño para quedar centrado (cover/design.rs); el overlay
     /// ve la grilla empezar ahi, asi lo que busca en la columna 1 lo encuentra.
     pub fn place_over(&mut self, c: &Consts, scale: f32, shift: u16) {
         let (grid, cell, scale, cursor) = over_place(c, scale, shift, self.cursor_cell);
@@ -1069,7 +1069,7 @@ impl Renderer {
     }
 
     /// Lo dibujado en `canvas`, opaco. Espera a la placa de video.
-    pub fn read_back(&self) -> Result<crate::splash::style::Img> {
+    pub fn read_back(&self) -> Result<crate::cover::style::Img> {
         let Some(src) = &self.canvas else { return Err(windows::core::Error::empty()) };
         unsafe {
             let mut d = D3D11_TEXTURE2D_DESC::default();
@@ -1087,7 +1087,7 @@ impl Renderer {
                 px.extend(row.iter().map(|p| p | 0xFF00_0000));
             }
             self.ctx.Unmap(&t, 0);
-            Ok(crate::splash::style::Img { w: d.Width, h: d.Height, px })
+            Ok(crate::cover::style::Img { w: d.Width, h: d.Height, px })
         }
     }
 
@@ -1111,7 +1111,7 @@ impl Renderer {
 /// settings va achicada: `zoom` son pixeles de la grilla por pixel de la pantalla (cells.hlsl), asi
 /// que en la pantalla una celda mide `cell / zoom` y `Scale` tambien se achica (lo que se dibuja con
 /// `DOT * Scale`, una mascota, queda del tamaño que tendria en esa ventana). Multiplicar por `zoom`
-/// corria `Grid.x` (con el splash centrado) a la mitad del dibujo: el overlay no encontraba sus
+/// corria `Grid.x` (con el cover centrado) a la mitad del dibujo: el overlay no encontraba sus
 /// celdas marca y no dibujaba nada.
 fn over_place(c: &Consts, scale: f32, shift: u16, cursor_cell: Option<(usize, usize, bool)>) -> ([f32; 4], [f32; 2], f32, Option<[f32; 4]>) {
     let z = if c.zoom > 0.0 { c.zoom.max(1.0) } else { 1.0 };
@@ -1760,7 +1760,7 @@ mod tests {
     }
 
     /// La vista previa achicada: el overlay ve las celdas y `Scale` del tamaño que salen en la
-    /// pantalla, y la grilla corrida lo mismo que el splash centrado (ahi estan las celdas marca de
+    /// pantalla, y la grilla corrida lo mismo que el cover centrado (ahi estan las celdas marca de
     /// la columna 1).
     #[test]
     fn overlay_sees_the_shrunk_preview() {

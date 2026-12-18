@@ -46,7 +46,7 @@ mod settings;
 mod shell;
 mod sixel;
 mod spare;
-mod splash;
+mod cover;
 mod sysinfo;
 mod tabdrag;
 mod trace;
@@ -97,7 +97,7 @@ const WM_TAKE_HOTKEY: u32 = WM_APP + 7;
 const WM_GPU_READY: u32 = WM_APP + 8;
 /// Settings: termino algo de otro hilo (la lista de fuentes).
 const WM_SETTINGS_WAKE: u32 = WM_APP + 9;
-/// El hilo que leia el overlay de un diseño termino (splash/overlay.rs): ponerlo ya, sin esperar al tick.
+/// El hilo que leia el overlay de un diseño termino (cover/overlay.rs): ponerlo ya, sin esperar al tick.
 const WM_OVERLAY: u32 = WM_APP + 10;
 /// Solo con ETHERM_TEST=1: las pruebas abren settings y la paleta y mandan teclas con sus
 /// modificadores (los atajos con Ctrl no se pueden probar con mensajes: miran GetKeyState).
@@ -112,7 +112,7 @@ const TIMER_BLINK: usize = 1;
 const TIMER_TICK: usize = 2;
 /// Fin del destello de la campana (bell.rs).
 const TIMER_FLASH: usize = 3;
-/// El repuesto oculto pone al dia el reloj del splash y del prompt cada minuto.
+/// El repuesto oculto pone al dia el reloj del cover y del prompt cada minuto.
 const TIMER_SPARE: usize = 4;
 /// El repuesto vuelve a probar de registrar el atajo global (lo tenia otro).
 const TIMER_HOTKEY: usize = 5;
@@ -122,7 +122,7 @@ const TIMER_SAVE: usize = 6;
 const TIMER_ANIM: usize = 7;
 /// La muestra de settings pide el prompt a oh-my-posh (150 ms despues del ultimo cambio).
 const TIMER_PREVIEW: usize = 8;
-/// Un panel de embed que espera su overlay y su splash para mostrarse (`App::embed_reveal`).
+/// Un panel de embed que espera su overlay y su cover para mostrarse (`App::embed_reveal`).
 const TIMER_REVEAL: usize = 9;
 /// Lo maximo que se espera a que ConPTY termine un cuadro suyo antes de dibujar (ver
 /// `request_frame`); sus cuadros tardan hasta ~3.5 ms en llegar enteros aca.
@@ -224,7 +224,7 @@ struct App {
     /// monitor (lo que llega entre medio se junta en el proximo cuadro); una tecla sola se
     /// dibuja enseguida porque el cuadro anterior ya quedo lejos.
     frame_timer: HANDLE,
-    /// Es el repuesto oculto (spare.rs): el minuto que muestran su splash y su prompt.
+    /// Es el repuesto oculto (spare.rs): el minuto que muestran su cover y su prompt.
     spare: Option<u64>,
     /// El atajo global configurado (solo en el repuesto y en la ventana que fue repuesto), si esta
     /// ventana lo tiene registrado y cuantas veces se probo sin poder.
@@ -236,7 +236,7 @@ struct App {
     frame_pending: bool,
     /// El timer de cuadros espera el proximo cuadro de una imagen viva (la salida nueva lo adelanta).
     live_armed: bool,
-    /// El proximo cuadro es solo del overlay (splash/overlay.rs): la terminal no se arma de nuevo.
+    /// El proximo cuadro es solo del overlay (cover/overlay.rs): la terminal no se arma de nuevo.
     over_only: bool,
     /// Una ventana de otro programa en pantalla completa la tapa entera (`os::covered`,
     /// mirado cada 250 ms): el overlay y las imagenes vivas no dibujan cuadros que nadie ve.
@@ -360,7 +360,7 @@ impl App {
         }
     }
 
-    /// Una imagen viva (splash/live.rs) se vio en este cuadro, o hay un overlay: el proximo cuadro
+    /// Una imagen viva (cover/live.rs) se vio en este cuadro, o hay un overlay: el proximo cuadro
     /// cuando le toque cambiar al primero. Solo con la ventana visible (el repuesto oculto no anima).
     fn arm_live(&mut self) {
         // Tapada: sigue cuando se destape (TIMER_TICK).
@@ -434,7 +434,7 @@ impl App {
         let wake = move || unsafe {
             let _ = PostMessageW(Some(HWND(h as *mut _)), WM_OVERLAY, WPARAM(0), LPARAM(0));
         };
-        let r = match splash::overlay::chosen(&self.cfg) {
+        let r = match cover::overlay::chosen(&self.cfg) {
             Ok(dir) => self.renderer.over.sync(&dev, dir, &self.style.palette, wake),
             Err(e) => {
                 let off = self.renderer.over.sync(&dev, None, &self.style.palette, wake);
@@ -479,16 +479,16 @@ impl App {
             e.stale = false;
         }
         let pal = self.style.palette.clone();
-        // "Sample" o la vista previa del splash de settings en vez de la pestaña.
+        // "Sample" o la vista previa del cover de settings en vez de la pestaña.
         let shown = self.sample_view();
-        // `shift`: cuanto se corrio el splash del diseño para quedar centrado (para su overlay).
+        // `shift`: cuanto se corrio el cover del diseño para quedar centrado (para su overlay).
         let (history, offset, shift) = if let (Some(_), Some((emu, v))) = (&shown, self.drawer.as_mut().and_then(|d| d.grid_shown())) {
             view::build(emu, &mut self.renderer, v, &pal, &mut self.cells);
             if self.renderer.atlas_full {
                 self.renderer.clear_glyphs();
                 view::build(emu, &mut self.renderer, v, &pal, &mut self.cells);
             }
-            (0, 0, emu.splash_shift)
+            (0, 0, emu.cover_shift)
         } else {
             let t = &mut self.tabs[self.active];
             let mut emu = t.emu.lock().unwrap();
@@ -502,7 +502,7 @@ impl App {
                 view::build(&mut emu, &mut self.renderer, &mut t.v, &pal, &mut self.cells);
             }
             self.renderer.over.prompt(emu.at_prompt);
-            (emu.term.grid().history_size(), emu.term.grid().display_offset(), emu.splash_shift)
+            (emu.term.grid().history_size(), emu.term.grid().display_offset(), emu.cover_shift)
         };
         self.after_output();
         self.live_at = self.renderer.live_due.map(|d| Instant::now() + d);
@@ -571,7 +571,7 @@ impl App {
         }
 
         self.last_consts = Some(consts);
-        let shift = if splash::overlay::with_splash(&self.cfg) { shift } else { 0 };
+        let shift = if cover::overlay::with_cover(&self.cfg) { shift } else { 0 };
         self.renderer.place_over(&consts, self.dpi as f32 / 96.0, shift);
         let drawn = self.renderer.draw(&self.cells, &consts, &self.quads);
         if drawn.is_ok() {
@@ -675,8 +675,8 @@ impl App {
         for t in &self.tabs {
             t.emu.lock().unwrap().term.resize(Size { cols, rows });
             t.pty.resize(cols as u16, rows as u16);
-            // El splash que vuelve con un clear, rehecho para este tamaño.
-            emu::refit_splash(&t.emu, cols, rows);
+            // El cover que vuelve con un clear, rehecho para este tamaño.
+            emu::refit_cover(&t.emu, cols, rows);
         }
     }
 
@@ -968,10 +968,10 @@ impl App {
         let v = self.view_state(&shell);
         self.next_id += 1;
         let look = self.style_for(&shell.profile);
-        // `[splash] tabs = "all"`: tambien en las pestañas nuevas.
+        // `[cover] tabs = "all"`: tambien en las pestañas nuevas.
         let tab_cfg = self.tab_cfg(&shell.profile).into_owned();
-        let recipe = if tab_cfg.splash.tabs == config::sections::splash::Tabs::All {
-            splash::fetch::recipe(&tab_cfg, &look, &shell, cwd.as_deref().or(start_dir(&tab_cfg, &shell, None).as_deref()))
+        let recipe = if tab_cfg.cover.tabs == config::sections::cover::Tabs::All {
+            cover::fetch::recipe(&tab_cfg, &look, &shell, cwd.as_deref().or(start_dir(&tab_cfg, &shell, None).as_deref()))
         } else {
             None
         };
@@ -982,7 +982,7 @@ impl App {
         let pal = look.palette;
         match Session::spawn(self.next_id, shell, cwd.as_deref(), self.cols, self.rows, pal, v, Target::new(self.hwnd), WM_WAKE, WM_EXIT, pre) {
             Ok(t) => {
-                t.emu.lock().unwrap().set_splash_recipe(recipe);
+                t.emu.lock().unwrap().set_cover_recipe(recipe);
                 let m = self.metrics();
                 *t.shared.size.lock().unwrap() = alacritty_terminal::event::WindowSize { num_lines: self.rows as u16, num_cols: self.cols as u16, cell_width: m.cell_w as u16, cell_height: m.cell_h as u16 };
                 let at = (self.active + 1).min(self.tabs.len());
@@ -1716,7 +1716,7 @@ impl App {
         self.render();
     }
 
-    /// El repuesto se muestra: con el splash al dia (el reloj y la carta), le pide a la shell que
+    /// El repuesto se muestra: con el cover al dia (el reloj y la carta), le pide a la shell que
     /// vuelva a dibujar el prompt (su hora) si cambio el minuto y lanza el repuesto siguiente.
     fn go(&mut self, test: bool, trace: Option<&std::ffi::OsStr>, mark: &str) {
         if let Some(path) = trace {
@@ -1816,13 +1816,13 @@ impl App {
         }
     }
 
-    /// Pone al dia el splash (reloj, barras, carta) y el prompt del repuesto.
+    /// Pone al dia el cover (reloj, barras, carta) y el prompt del repuesto.
     fn refresh_spare(&mut self) {
         if self.spare.is_some() {
             self.spare = Some(spare_minute());
         }
         let t = self.tab();
-        if !splash::is_powershell(&t.shell.name) || t.exited.is_some() {
+        if !cover::is_powershell(&t.shell.name) || t.exited.is_some() {
             return;
         }
         // PSReadLine vuelve a dibujar el prompt con esta tecla (Ctrl+Alt+Shift+F12, ver el
@@ -1834,14 +1834,14 @@ impl App {
         let cfg = self.tab_cfg(&shell.profile).into_owned();
         let look = self.style_for(&shell.profile);
         std::thread::spawn(move || {
-            if let Some(bytes) = splash::start(&cfg, &look, &shell, cwd.as_deref(), cols, rows).wait() {
+            if let Some(bytes) = cover::start(&cfg, &look, &shell, cwd.as_deref(), cols, rows).wait() {
                 // En el mismo lugar, sin mover el cursor de la shell.
                 let mut wrapped = b"\x1b7".to_vec();
                 wrapped.extend_from_slice(&bytes);
                 wrapped.extend_from_slice(b"\x1b8");
                 let mut e = emu.lock().unwrap();
                 e.feed(&wrapped);
-                e.keep_splash(bytes, cols as usize, rows as usize);
+                e.keep_cover(bytes, cols as usize, rows as usize);
                 drop(e);
                 unsafe {
                     let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_WAKE, WPARAM(id), LPARAM(0));
@@ -2155,7 +2155,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             a.palette_fonts();
             a.settings_fonts();
             a.prompt_arrived();
-            a.splash_arrived();
+            a.cover_arrived();
             a.render();
         }),
         WM_TEST if test_mode() => with_app_for(hwnd, |a| a.on_test(wp.0, lp.0)),
@@ -2364,7 +2364,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 }
 
 /// ETHERM_TEST=1: ventana de prueba, nunca toma el foco (ver `run`).
-/// Minutos desde 1970 (lo que cambia el reloj del splash y del prompt).
+/// Minutos desde 1970 (lo que cambia el reloj del cover y del prompt).
 fn spare_minute() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 60).unwrap_or(0)
 }
@@ -2554,11 +2554,11 @@ fn run() -> Result<(), String> {
         config::json::refresh(&dir, &cfg);
         return Ok(());
     }
-    // --check-design <nombre|carpeta>: prueba un diseño de splash y overlay (splash/check.rs). El
+    // --check-design <nombre|carpeta>: prueba un diseño de cover y overlay (cover/check.rs). El
     // resultado es el codigo de salida: sin cuadros de dialogo.
     if let Some(i) = args.iter().position(|a| a == "--check-design") {
         let l = loaded(&mut loading);
-        let (text, ok) = splash::check::run(&args[i + 1..], &l.cfg, &l.style);
+        let (text, ok) = cover::check::run(&args[i + 1..], &l.cfg, &l.style);
         os::print(&text);
         std::process::exit(if ok { 0 } else { 1 });
     }
@@ -2617,17 +2617,17 @@ fn run() -> Result<(), String> {
     // El arranque en paralelo (docs/etherm-perf.md): lo mas lento es la shell (PowerShell tarda
     // en tener prompt) y despues Direct3D, asi que van primero y en otros hilos; la ventana se
     // crea mientras tanto y el primer cuadro sale apenas esta el renderer.
-    // 1. Splash de athanor en otro hilo (ver splash.rs); la shell lo espera para abrir debajo.
+    // 1. Cover de athanor en otro hilo (ver cover.rs); la shell lo espera para abrir debajo.
     let cwd = start_dir(&loaded.cfg, &shell, cwd);
-    let splash_on = loaded.cfg.startup.splash != config::sections::window::Splash::Off && !settings_only;
-    // La receta queda en la pestaña: un clear vuelve a dibujar el splash (`[splash] keep_on_clear`).
-    let recipe = if splash_on { splash::fetch::recipe(own.as_ref().unwrap_or(&loaded.cfg), &style, &shell, cwd.as_deref()) } else { None };
-    let splash = recipe.as_ref().map(|r| r.start(style.cols, style.rows));
+    let cover_on = loaded.cfg.startup.cover != config::sections::window::Cover::Off && !settings_only;
+    // La receta queda en la pestaña: un clear vuelve a dibujar el cover (`[cover] keep_on_clear`).
+    let recipe = if cover_on { cover::fetch::recipe(own.as_ref().unwrap_or(&loaded.cfg), &style, &shell, cwd.as_deref()) } else { None };
+    let cover = recipe.as_ref().map(|r| r.start(style.cols, style.rows));
     // 2. La shell de la primera pestaña: avisa a la ventana cuando exista (Target).
     let target = Target::later();
     let notice = loaded.message();
     let v = ViewState { focused: true, cursor_on: true, link: None, search: None, highlighter: None, hud: None, message: None, notice: notice.clone(), hints: None };
-    let pre: Option<pty::Pre> = match splash {
+    let pre: Option<pty::Pre> = match cover {
         Some(sp) => Some(Box::new(move || sp.wait())),
         None => None,
     };
@@ -2641,14 +2641,14 @@ fn run() -> Result<(), String> {
     };
     // El overlay del diseño, para empezar a prepararlo apenas este la placa de video (`prewarm`):
     // la misma carpeta y los mismos colores que va a pedir `sync_overlay`.
-    let early = if settings_only { None } else { splash::overlay::chosen(&loaded.cfg).ok().flatten().map(|d| (d, style.palette.clone())) };
+    let early = if settings_only { None } else { cover::overlay::chosen(&loaded.cfg).ok().flatten().map(|d| (d, style.palette.clone())) };
     // `[startup] load_time`: la primera pestaña cuenta desde que arranco el proceso.
     let mut first_shell = shell.clone();
     if own.as_ref().unwrap_or(&loaded.cfg).startup.load_time {
         pty::timed(&mut first_shell, pty::process_start());
     }
     let mut first = Session::spawn(0, first_shell, cwd.as_deref(), cols, rows, first_pal, v, target.clone(), WM_WAKE, WM_EXIT, pre)?;
-    first.emu.lock().unwrap().set_splash_recipe(recipe);
+    first.emu.lock().unwrap().set_cover_recipe(recipe);
     trace::mark("shell-started");
     // 3. Direct3D, DirectWrite y los atlas, con la escala del monitor principal (donde abre la ventana).
     let dpi0 = primary_dpi();
@@ -2669,7 +2669,7 @@ fn run() -> Result<(), String> {
         .spawn(move || {
             let p = Renderer::prepare(&style2, dpi0, kind);
             if let (Ok(Some(dev)), Some((dir, pal))) = (p.as_ref().map(|p| p.gpu_device()), early.clone()) {
-                splash::overlay::prewarm(dev, dir, pal);
+                cover::overlay::prewarm(dev, dir, pal);
             }
             // Despues de WARP, no al mismo tiempo: crear los dos dispositivos a la vez los pone en
             // fila (un lock del runtime) y el primer cuadro esperaba al de la placa de video.
@@ -2678,7 +2678,7 @@ fn run() -> Result<(), String> {
                     if let Ok(p) = Renderer::prepare(&style2, dpi0, render::Kind::Gpu) {
                         trace::mark("gpu-prepared");
                         if let (Some(dev), Some((dir, pal))) = (p.gpu_device(), early) {
-                            splash::overlay::prewarm(dev, dir, pal);
+                            cover::overlay::prewarm(dev, dir, pal);
                         }
                         *GPU.lock().unwrap() = Some(p);
                         gpu_target.post(WM_GPU_READY, WPARAM(0), LPARAM(0));
@@ -2728,7 +2728,7 @@ fn run() -> Result<(), String> {
         os::backdrop(hwnd, true);
     }
     first.v.highlighter = hl.join().ok();
-    // El primer cuadro ya con el splash adentro.
+    // El primer cuadro ya con el cover adentro.
     first.pty.wait_pre(1000);
     target.set(hwnd);
 
@@ -2894,7 +2894,7 @@ fn startup_shell(args: &[String], cfg: &Config) -> Result<pty::Shell, String> {
 fn start_dir(cfg: &Config, shell: &pty::Shell, cwd: Option<PathBuf>) -> Option<PathBuf> {
     let cwd = cwd.or_else(|| shell.cwd.clone());
     match cfg.startup.start_dir.as_str() {
-        "desktop-if-home" => splash::start_dir(shell, cwd),
+        "desktop-if-home" => cover::start_dir(shell, cwd),
         "home" | "" => cwd.or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from)),
         "inherit" => cwd.or_else(|| std::env::current_dir().ok()),
         p => cwd.or_else(|| Some(pty::expand(p))),

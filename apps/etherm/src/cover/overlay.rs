@@ -30,13 +30,13 @@ use super::fx::{self, Globals};
 use super::media;
 use super::style::Img;
 use crate::config::schema::Auto;
-use crate::config::sections::splash as cs;
+use crate::config::sections::cover as cs;
 use crate::config::{Config, Palette};
 
 /// El diseño cuyo overlay va con esta config. Err: no existe.
 pub fn chosen(cfg: &Config) -> std::result::Result<Option<PathBuf>, String> {
-    let name = match &cfg.splash.overlay {
-        Auto::Preset if super::fetch::chosen(cfg) == cs::Preset::Design => return Ok(design::find(&cfg.splash.design)),
+    let name = match &cfg.cover.overlay {
+        Auto::Preset if super::fetch::chosen(cfg) == cs::Preset::Design => return Ok(design::find(&cfg.cover.design)),
         Auto::Preset => return Ok(None),
         Auto::Set(s) => s.trim(),
     };
@@ -46,14 +46,14 @@ pub fn chosen(cfg: &Config) -> std::result::Result<Option<PathBuf>, String> {
     design::find(name).map(Some).ok_or_else(|| format!("Overlay: no design {name:?}."))
 }
 
-/// El overlay es el del diseño del splash (el suyo, `auto`, o el mismo por nombre): ve la grilla
-/// corrida como el splash centrado (`Renderer::place_over`). Otro (una mascota con cualquier splash),
+/// El overlay es el del diseño del cover (el suyo, `auto`, o el mismo por nombre): ve la grilla
+/// corrida como el cover centrado (`Renderer::place_over`). Otro (una mascota con cualquier cover),
 /// la grilla entera.
-pub fn with_splash(cfg: &Config) -> bool {
+pub fn with_cover(cfg: &Config) -> bool {
     super::fetch::chosen(cfg) == cs::Preset::Design
-        && match &cfg.splash.overlay {
+        && match &cfg.cover.overlay {
             Auto::Preset => true,
-            Auto::Set(s) => s.trim() == cfg.splash.design.trim(),
+            Auto::Set(s) => s.trim() == cfg.cover.design.trim(),
         }
 }
 
@@ -745,7 +745,7 @@ mod tests {
 
     fn cfg(preset: cs::Preset, design: &str, overlay: Auto<String>) -> Config {
         let mut c = Config::default();
-        (c.splash.preset, c.splash.design, c.splash.overlay) = (preset, design.into(), overlay);
+        (c.cover.preset, c.cover.design, c.cover.overlay) = (preset, design.into(), overlay);
         c
     }
 

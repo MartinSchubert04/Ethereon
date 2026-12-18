@@ -1,7 +1,7 @@
 //! `etherm --check-design <nombre|carpeta> [--size 164x46] [--at 0,14.5,15.5] [--out carpeta]`: prueba
 //! un diseño (design.rs) sin abrir ninguna ventana. Dice todos los problemas del JSON y de los shaders
 //! (con su linea), cuanto tarda cada cuadro y, con `--out`, deja una foto de la terminal en cada
-//! segundo de `--at`, dibujada con el renderer de verdad: el splash, un prompt y el overlay.
+//! segundo de `--at`, dibujada con el renderer de verdad: el cover, un prompt y el overlay.
 //!
 //! Es como se arma un diseño sin verlo en vivo (Claude), y conviene pasarlo antes de usar uno: un
 //! shader que se cuelga se lleva puesto a este proceso y no a las pestañas.
@@ -46,7 +46,7 @@ pub fn save_png(path: &Path, img: &Img) -> Result<()> {
     }
 }
 
-/// Una imagen del splash con el reloj a mano.
+/// Una imagen del cover con el reloj a mano.
 struct Reel {
     src: Box<dyn Source>,
     now: Option<Frame>,
@@ -131,7 +131,7 @@ pub fn run(args: &[String], cfg: &Config, look: &Style) -> (String, bool) {
         let _ = writeln!(log, "error   {e}");
         false
     });
-    let _ = writeln!(log, "{}", if ok { "OK" } else { "Not OK: the splash or the overlay will not show." });
+    let _ = writeln!(log, "{}", if ok { "OK" } else { "Not OK: the cover or the overlay will not show." });
     (log, ok)
 }
 
@@ -179,8 +179,8 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
     if !ok {
         return Ok(false);
     }
-    if d.root.contains_key("splash") && (a.cols < first.min.0 || a.rows < first.min.1) {
-        let _ = writeln!(log, "warning the splash needs a window of {}x{}: nothing at {}x{}", first.min.0, first.min.1, a.cols, a.rows);
+    if d.cover().is_some() && (a.cols < first.min.0 || a.rows < first.min.1) {
+        let _ = writeln!(log, "warning the cover needs a window of {}x{}: nothing at {}x{}", first.min.0, first.min.1, a.cols, a.rows);
     }
 
     // El renderer de verdad, sobre una textura.
@@ -240,7 +240,7 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
             scroll_color: pal.dim,
             ..Default::default()
         };
-        r.place_over(&consts, 1.0, emu.splash_shift);
+        r.place_over(&consts, 1.0, emu.cover_shift);
         // El overlay, cuadro por cuadro hasta ese segundo (lo que recuerda depende de eso).
         while r.over.active() && clock + 1.0 / 30.0 < t {
             clock += 1.0 / 30.0;

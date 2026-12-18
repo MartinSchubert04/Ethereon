@@ -1,4 +1,4 @@
-//! Estilos de imagen para el splash: de una imagen cualquiera (un cuadro de video, un GIF, una
+//! Estilos de imagen para el cover: de una imagen cualquiera (un cuadro de video, un GIF, una
 //! animacion) a un cuadro del tamaño de las celdas (10x20 pixeles por celda), en la CPU.
 //!
 //! El camino de cada cuadro:

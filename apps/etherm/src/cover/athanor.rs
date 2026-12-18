@@ -1,4 +1,4 @@
-//! El splash de athanor, nativo: la misma salida que `~/.config/athanor/splash.ps1` en Windows
+//! El cover de athanor, nativo: la misma salida que `~/.config/athanor/splash.ps1` en Windows
 //! Terminal (la rama `wt`), byte por byte, para meterla en la emulacion antes de que exista la
 //! shell. PowerShell tarda en dibujarlo porque primero carga el perfil y oh-my-posh; Etherm lo
 //! tiene en los primeros cuadros.
@@ -10,14 +10,14 @@
 //!
 //! `render` es una funcion pura de (datos, columnas, filas, hora) -> bytes VT, para probarla;
 //! `prepare` junta los datos (lee archivos, elige la imagen y actualiza `splash-seen.txt` igual que
-//! el script, asi el splash de PowerShell y el de Etherm comparten la lista de reproduccion).
+//! el script, asi el cover de PowerShell y el de Etherm comparten la lista de reproduccion).
 //!
 //! Lo que el script hace raro se copia tal cual, para que los dos digan lo mismo. (Hasta diciembre
 //! de 2026 el script hacia `[Math]::Min(1, $x)`, que elige la sobrecarga de enteros y redondeaba
 //! `$x`: el dia duraba siempre 12 horas. Se corrigio en los dos, ver `sun_times`.)
 //!
 //! Con ETHERM_TEST=1 no se toca `splash-seen.txt` (las pruebas no avanzan la lista), y un mismo
-//! proceso elige el grabado una sola vez: el repuesto, que rehace el splash cada minuto, sigue con
+//! proceso elige el grabado una sola vez: el repuesto, que rehace el cover cada minuto, sigue con
 //! el mismo en vez de avanzar la lista.
 
 use std::fmt::Write as _;
@@ -139,7 +139,7 @@ fn weekday(days: i64) -> usize {
     (days + 4).rem_euclid(7) as usize
 }
 
-/// El momento del splash: UTC y la diferencia con la hora local. Se usa la misma diferencia para
+/// El momento del cover: UTC y la diferencia con la hora local. Se usa la misma diferencia para
 /// amanecer y atardecer (en Argentina no hay horario de verano; en otro lado solo cambia algo la
 /// noche del cambio de hora).
 #[derive(Clone, Copy, Debug)]
@@ -319,7 +319,7 @@ fn fg(hex: &str) -> String {
     format!("\x1b[38;2;{r};{g};{b}m")
 }
 
-/// Los colores de la paleta activa que usa el splash (de `palettes.json`).
+/// Los colores de la paleta activa que usa el cover (de `palettes.json`).
 #[derive(Clone, Debug)]
 pub struct Palette {
     pub active: String,
@@ -363,7 +363,7 @@ pub struct Inputs {
     pub image: String,
     /// El `.six` elegido (o `.ink.six` en paletas claras), sin recolorear.
     pub six: Vec<u8>,
-    /// En lugar del grabado (`[splash.media]` con el preset athanor): una imagen viva.
+    /// En lugar del grabado (`[cover.media]` con el preset athanor): una imagen viva.
     pub art: Option<Vec<u8>>,
 }
 
@@ -380,7 +380,7 @@ pub(super) fn recolor(six: &[u8], pal: &Palette) -> Vec<u8> {
     re.replace_all(six, regex::bytes::NoExpand(to.as_bytes())).into_owned()
 }
 
-/// La salida del splash: el texto con posiciones absolutas, el grabado arriba a la izquierda y el
+/// La salida del cover: el texto con posiciones absolutas, el grabado arriba a la izquierda y el
 /// cursor en la fila `IMG_ROWS + 2`. None si la ventana es mas chica que 120x43 (el script no
 /// dibuja nada).
 pub fn render(inp: &Inputs, cols: usize, rows: usize, now: Now) -> Option<Vec<u8>> {
@@ -612,7 +612,7 @@ fn athanor_theme(dir: &Path) -> bool {
     first_line(&dir.join("theme")).unwrap_or_else(|| "athanor".into()) == "athanor"
 }
 
-/// Junta los datos del splash. `start` es la carpeta donde arranca la shell. Elige la imagen y
+/// Junta los datos del cover. `start` es la carpeta donde arranca la shell. Elige la imagen y
 /// actualiza `splash-seen.txt` (como el script, aunque despues falte el `.six`; ver `choose`).
 /// Con `any`, aunque el tema de athanor sea otro (el preset athanor elegido a mano). Con `peek`
 /// (la vista previa) no cambia ni la lista ni el grabado del proceso.
@@ -624,9 +624,10 @@ pub fn prepare(program: &Path, shell_name: &str, start: &Path, cols: usize, rows
     if !any && !athanor_theme(&dir) {
         return None;
     }
-    let splash = dir.join("splash");
+    // La carpeta de grabados de athanor (`splash/`, el nombre es de athanor).
+    let engravings = dir.join("splash");
     // Get-ChildItem -Filter *.png, en el orden del sistema de archivos.
-    let images: Vec<String> = std::fs::read_dir(&splash)
+    let images: Vec<String> = std::fs::read_dir(&engravings)
         .ok()?
         .filter_map(Result::ok)
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -670,7 +671,7 @@ pub fn prepare(program: &Path, shell_name: &str, start: &Path, cols: usize, rows
         }
     };
     let stem = &chosen[..chosen.len() - 4];
-    let six = std::fs::read(splash.join(format!("{stem}{}", if pal.light { ".ink.six" } else { ".six" }))).ok()?;
+    let six = std::fs::read(engravings.join(format!("{stem}{}", if pal.light { ".ink.six" } else { ".six" }))).ok()?;
     Some(Inputs { sys, pal, room: room_name, image: stem.to_string(), six, art: None })
 }
 
@@ -684,7 +685,7 @@ pub fn is_powershell(name: &str) -> bool {
 }
 
 /// Carpeta donde arranca la shell: si es PowerShell y arrancaria en $HOME, el escritorio (lo mismo
-/// que hace el perfil con `cd desktop`, pero antes, para que el splash y el prompt ya digan Desktop).
+/// que hace el perfil con `cd desktop`, pero antes, para que el cover y el prompt ya digan Desktop).
 pub fn start_dir(shell: &crate::pty::Shell, cwd: Option<PathBuf>) -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
     let start = cwd.clone().filter(|d| d.is_dir()).or(home.clone());
@@ -694,7 +695,7 @@ pub fn start_dir(shell: &crate::pty::Shell, cwd: Option<PathBuf>) -> Option<Path
     }
 }
 
-/// El splash que se esta armando en otro hilo.
+/// El cover que se esta armando en otro hilo.
 pub struct Pending(pub(super) Option<std::thread::JoinHandle<Option<Vec<u8>>>>);
 
 impl Pending {
@@ -942,7 +943,7 @@ mod tests {
         assert!(s.contains("#1;2;17;14;11#1"));
     }
 
-    /// Lo que cuesta armar el splash de verdad (`cargo test -p etherm timing -- --ignored --nocapture`).
+    /// Lo que cuesta armar el cover de verdad (`cargo test -p etherm timing -- --ignored --nocapture`).
     #[test]
     #[ignore]
     fn timing() {

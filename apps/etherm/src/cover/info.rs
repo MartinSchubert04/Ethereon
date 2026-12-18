@@ -1,8 +1,8 @@
-//! Los datos de las lineas del splash (`[[splash.module]]`), como fastfetch: cada modulo tiene una
+//! Los datos de las lineas del cover (`[[cover.module]]`), como fastfetch: cada modulo tiene una
 //! clave y un formato por defecto y unos `{campos}` que el formato puede usar.
 //!
 //! Todo sale de llamadas directas (registro, `GlobalMemoryStatusEx`, `EnumDisplaySettingsW`...),
-//! nada de WMI ni procesos: juntar todo cuesta un par de milisegundos y pasa en el hilo del splash,
+//! nada de WMI ni procesos: juntar todo cuesta un par de milisegundos y pasa en el hilo del cover,
 //! mientras se crea la ventana. Cada dato se lee solo si algun modulo lo pide.
 
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ const NT_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 const BIOS_KEY: &str = r"HARDWARE\DESCRIPTION\System\BIOS";
 const GPU_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000";
 
-/// Lo que se sabe del lugar donde corre el splash.
+/// Lo que se sabe del lugar donde corre el cover.
 pub struct Ctx {
     pub sys: SysInfo,
     pub cwd: PathBuf,
@@ -295,7 +295,7 @@ impl Ctx {
                 let sky = athanor::sky(self.now);
                 o("Hour", "Day of {day}, hour of {hour}", vec![("day", sky.day_planet.into()), ("hour", sky.hour_planet.into()), ("time", if sky.is_day { "day" } else { "night" }.into())])
             }
-            // Lo que cuenta el splash de athanor, para usarlo en un diseño.
+            // Lo que cuenta el cover de athanor, para usarlo en un diseño.
             "athanor" => {
                 let sky = athanor::sky(self.now);
                 let moon = if matches!(sky.phase, "new" | "full") { format!("Moon {}", sky.phase) } else { format!("Moon {}, {} days old", sky.phase, sky.age.floor() as i64) };
@@ -520,7 +520,7 @@ mod tests {
     fn modules_read_fast_and_say_something() {
         let c = ctx();
         let t = std::time::Instant::now();
-        for (k, _) in crate::config::sections::splash::MODULES {
+        for (k, _) in crate::config::sections::cover::MODULES {
             if let Some(o) = c.module(k) {
                 let v = expand(o.format, &o.fields, |_| None);
                 println!("{k:10} {:12} {v:?}", o.key);

@@ -1,7 +1,7 @@
 //! Los shaders de los diseños ya compilados, para no compilarlos de nuevo en cada pestaña.
 //!
 //! Compilar uno grande con d3dcompiler tarda de uno a veinte segundos, y mientras tanto la pestaña
-//! muestra el splash sin su dibujo. La clave es el SHA-256 del texto entero (common.hlsl, los
+//! muestra el cover sin su dibujo. La clave es el SHA-256 del texto entero (common.hlsl, los
 //! `params`, el archivo y lo que Etherm le agrega), la funcion y el perfil: cualquier cambio en el
 //! diseño es otra clave, y lo viejo queda hasta que se lo lleva la poda.
 //!

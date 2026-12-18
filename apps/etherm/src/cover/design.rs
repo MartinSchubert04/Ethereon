@@ -1,12 +1,12 @@
 //! Un diseño: una carpeta con un `design.json` y sus archivos (imagenes, shaders), para cambiar la
 //! estetica sin tocar Etherm (docs/etherm-designs.md).
 //!
-//! - `splash`: capas con su lugar en la grilla (textos con datos del equipo, numeros grandes, barras,
+//! - `cover`: capas con su lugar en la grilla (textos con datos del equipo, numeros grandes, barras,
 //!   cajas, lineas tipo fastfetch, imagenes con transiciones o shaders). Los textos se escriben una
 //!   vez; las imagenes son imagenes vivas (live.rs).
 //! - `overlay`: shaders sobre la terminal entera (overlay.rs).
 //!
-//! Se lee de nuevo en cada pestaña. Con un error, la pestaña dice cual y donde en vez del splash;
+//! Se lee de nuevo en cada pestaña. Con un error, la pestaña dice cual y donde en vez del cover;
 //! `--check-design` (check.rs) dice todos y saca fotos.
 
 use std::cell::RefCell;
@@ -26,12 +26,15 @@ use super::live;
 use super::media;
 use super::style::Fit;
 use crate::config::schemes::resolve_color;
-use crate::config::sections::splash as cs;
+use crate::config::sections::cover as cs;
 use crate::config::{Config, Palette};
 
 pub const FILE: &str = "design.json";
+/// La clave del cover en `design.json`, y la de antes (`"splash"`), que se sigue leyendo.
+pub const KEY: &str = "cover";
+pub const OLD_KEY: &str = "splash";
 
-/// Un problema del diseño: donde (`splash.layers[2].color`) y que.
+/// Un problema del diseño: donde (`cover.layers[2].color`) y que.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Issue {
     pub at: String,
@@ -55,6 +58,8 @@ pub struct Design {
     pub root: Map<String, J>,
     /// Cambia si cambia cualquier archivo de la carpeta.
     pub stamp: u64,
+    /// Donde esta el cover: `KEY`, o `OLD_KEY` en un diseño de antes (sin `KEY`).
+    key: &'static str,
     colors: HashMap<String, u32>,
     pal: Palette,
 }
@@ -227,13 +232,20 @@ impl Design {
             Issue { at: format!("{FILE}:{}:{}", e.line(), e.column()), text: m.split(" at line ").next().unwrap_or(&m).to_string(), error: true }
         })?;
         let J::Object(root) = root else { return Err(Issue { at: FILE.into(), text: "expected an object { }".into(), error: true }) };
-        let mut d = Design { dir: dir.to_path_buf(), root, stamp: stamp(dir), colors: HashMap::new(), pal: pal.clone() };
+        let key = if !root.contains_key(KEY) && root.contains_key(OLD_KEY) { OLD_KEY } else { KEY };
+        let mut d = Design { dir: dir.to_path_buf(), root, stamp: stamp(dir), key, colors: HashMap::new(), pal: pal.clone() };
         let issues = RefCell::new(Vec::new());
         {
             let root = d.root.clone();
             let top = Obj::new(&root, "", &issues);
-            for k in ["name", "about", "splash", "overlay"] {
+            for k in ["name", "about", KEY, "overlay"] {
                 top.get(k);
+            }
+            if root.contains_key(OLD_KEY) {
+                top.get(OLD_KEY);
+                if key == KEY {
+                    top.issue(OLD_KEY, format!("ignored: it is the old name of \"{KEY}\", which is here too"), false);
+                }
             }
             if let Some(c) = top.obj("colors") {
                 // En orden: un color puede usar los de arriba.
@@ -247,6 +259,11 @@ impl Design {
             top.done();
         }
         Ok((d, issues.into_inner()))
+    }
+
+    /// El cover del diseño (`"cover"`, o `"splash"` en uno de antes).
+    pub fn cover(&self) -> Option<&J> {
+        self.root.get(self.key)
     }
 
     /// `#rrggbb`, uno de `colors`, `fg`, `accent`, `ansi:3`, `green`, `athanor:active` (la paleta de
@@ -292,7 +309,7 @@ impl Design {
         out
     }
 
-    /// `style` (las claves de `[splash.media]`) y `effects` de una imagen, como config.
+    /// `style` (las claves de `[cover.media]`) y `effects` de una imagen, como config.
     fn style(&self, o: &Obj) -> Config {
         let mut cfg = Config::default();
         if let Some(s) = o.obj("style") {
@@ -302,13 +319,13 @@ impl Design {
                     _ => v.clone(),
                 };
                 let own = matches!(k.as_str(), "source" | "generator" | "width" | "height" | "fps" | "speed" | "animate");
-                match crate::config::file::lookup(&format!("splash.media.{k}")).filter(|_| !own) {
+                match crate::config::file::lookup(&format!("cover.media.{k}")).filter(|_| !own) {
                     Some(x) => {
                         if let Err(e) = crate::config::json::from_j(&v).and_then(|v| (x.set)(&mut cfg, &v)) {
                             s.issue(k, e, true);
                         }
                     }
-                    None => s.issue(k, "unknown key (the ones of [splash.media]: render, colors, dither, fit, contrast...)", false),
+                    None => s.issue(k, "unknown key (the ones of [cover.media]: render, colors, dither, fit, contrast...)", false),
                 }
             }
         }
@@ -318,7 +335,7 @@ impl Design {
                 J::Array(a) => J::Array(a.iter().map(|x| if x.is_string() { serde_json::json!({ "name": x }) } else { x.clone() }).collect()),
                 x => x.clone(),
             };
-            if let Err(e) = crate::config::json::from_j(&list).and_then(|v| set_key(&mut cfg, "splash.effect", &v)) {
+            if let Err(e) = crate::config::json::from_j(&list).and_then(|v| set_key(&mut cfg, "cover.effect", &v)) {
                 o.issue("effects", e, true);
             }
         }
@@ -370,7 +387,7 @@ impl Design {
         let speed = o.num("speed", 1.0, 0.1, 4.0);
         let still = o.flag("still", false);
         let cfg = self.style(o);
-        let fit = match cfg.splash_media.fit.or(cs::Fit::Contain) {
+        let fit = match cfg.cover_media.fit.or(cs::Fit::Contain) {
             cs::Fit::Contain => Fit::Contain,
             cs::Fit::Cover => Fit::Cover,
             cs::Fit::Stretch => Fit::Stretch,
@@ -428,7 +445,7 @@ fn athanor_color(k: &str) -> Option<u32> {
     u32::from_str_radix(s.strip_prefix('#')?, 16).ok()
 }
 
-// --- El splash ---
+// --- El cover ---
 
 /// Los datos de los `{campos}`, leidos una vez cada uno.
 struct Data<'a> {
@@ -549,7 +566,7 @@ fn place(v: i64, all: i64, len: i64) -> i64 {
     }
 }
 
-/// Lo que sale de armar un splash.
+/// Lo que sale de armar un cover.
 pub struct Built {
     /// None: la ventana es mas chica que `min`, o no hay nada que mostrar.
     pub bytes: Option<Vec<u8>>,
@@ -558,11 +575,11 @@ pub struct Built {
     pub min: (u16, u16),
 }
 
-/// Arma el splash del diseño para una ventana de `cols` x `rows`.
+/// Arma el cover del diseño para una ventana de `cols` x `rows`.
 pub fn build(d: &Design, ctx: &Ctx, cols: u16, rows: u16, art: &mut Art) -> Built {
     let issues = RefCell::new(Vec::new());
     let root = Obj::new(&d.root, "", &issues);
-    let Some(sp) = root.obj("splash") else { return Built { bytes: None, issues: issues.into_inner(), min: (0, 0) } };
+    let Some(sp) = root.obj(d.key) else { return Built { bytes: None, issues: issues.into_inner(), min: (0, 0) } };
     let min = sp.size("min").unwrap_or([20, 5]);
     let min = (min[0] as u16, min[1] as u16);
     let cursor = sp.int("cursor", 0, 0, 1000);
@@ -580,7 +597,7 @@ pub fn build(d: &Design, ctx: &Ctx, cols: u16, rows: u16, art: &mut Art) -> Buil
     let mut images: Vec<(i64, i64, i64, u32)> = Vec::new();
     let mut bottom = 0i64;
     for (i, l) in layers.iter().enumerate() {
-        let at = format!("splash.layers[{i}]");
+        let at = format!("{}.layers[{i}]", d.key);
         let Some(l) = l.as_object() else {
             issues.borrow_mut().push(Issue { at, text: "expected an object { }".into(), error: true });
             continue;
@@ -697,7 +714,7 @@ pub fn build(d: &Design, ctx: &Ctx, cols: u16, rows: u16, art: &mut Art) -> Buil
                 }
             }
             "info" => {
-                // Las lineas tipo fastfetch, con las opciones de [splash.info].
+                // Las lineas tipo fastfetch, con las opciones de [cover.info].
                 let mut cfg = Config::default();
                 if let Some(s) = o.obj("style") {
                     for (k, v) in s.o {
@@ -705,7 +722,7 @@ pub fn build(d: &Design, ctx: &Ctx, cols: u16, rows: u16, art: &mut Art) -> Buil
                             Some(c) if k.ends_with("color") => J::String(format!("#{c:06x}")),
                             _ => v.clone(),
                         };
-                        if let Err(e) = crate::config::json::from_j(&v).and_then(|v| set_key(&mut cfg, &format!("splash.info.{k}"), &v)) {
+                        if let Err(e) = crate::config::json::from_j(&v).and_then(|v| set_key(&mut cfg, &format!("cover.info.{k}"), &v)) {
                             s.issue(k, e, true);
                         }
                     }
@@ -715,11 +732,11 @@ pub fn build(d: &Design, ctx: &Ctx, cols: u16, rows: u16, art: &mut Art) -> Buil
                         J::Array(a) => J::Array(a.iter().map(|x| if x.is_string() { serde_json::json!({ "type": x }) } else { x.clone() }).collect()),
                         x => x.clone(),
                     };
-                    if let Err(e) = crate::config::json::from_j(&list).and_then(|v| set_key(&mut cfg, "splash.module", &v)) {
+                    if let Err(e) = crate::config::json::from_j(&list).and_then(|v| set_key(&mut cfg, "cover.module", &v)) {
                         o.issue("modules", e, true);
                     }
                 }
-                cfg.splash.layout = crate::config::schema::Auto::Set(cs::Layout::Info);
+                cfg.cover.layout = crate::config::schema::Auto::Set(cs::Layout::Info);
                 out = fetch::info_rows(&fetch::plan(&cfg, cs::Preset::Fetch, &d.pal), ctx).into_iter().map(|r| r.text).collect();
             }
             "image" => {
@@ -771,7 +788,7 @@ pub fn build(d: &Design, ctx: &Ctx, cols: u16, rows: u16, art: &mut Art) -> Buil
     let spans = lines.iter().map(|(_, c, _, l)| (*c, columns(l) as i64)).chain(images.iter().map(|&(_, c, n, _)| (c, n)));
     let dx = if center { shift(spans, w) } else { 0 };
     let mut text = String::new();
-    // Cuanto se corrio, para el overlay del diseño (emu.rs, `splash_shift`): siempre, tambien 0.
+    // Cuanto se corrio, para el overlay del diseño (emu.rs, `cover_shift`): siempre, tambien 0.
     text.push_str(&live::shift_osc(dx as u16));
     for (row, col, base, l) in &lines {
         let col = col + dx;
@@ -787,7 +804,7 @@ pub fn build(d: &Design, ctx: &Ctx, cols: u16, rows: u16, art: &mut Art) -> Buil
     Built { bytes: (fits && bottom > 0).then_some(bytes), issues: issues.into_inner(), min }
 }
 
-/// Cuantas columnas correr el splash para centrarlo en `w`: lo que sobra a la derecha de lo que ocupa
+/// Cuantas columnas correr el cover para centrarlo en `w`: lo que sobra a la derecha de lo que ocupa
 /// (`spans`: columna y ancho de cada cosa), repartido a los dos lados. Lo que ya llega al borde (algo
 /// puesto con `at` negativo o 0, una imagen de todo el ancho) no se corre.
 ///
@@ -812,9 +829,9 @@ fn columns(s: &str) -> usize {
     info::width(s) + jump
 }
 
-/// El splash para una pestaña. Con un error en el diseño, dice cual.
+/// El cover para una pestaña. Con un error en el diseño, dice cual.
 pub fn compose(w: &Want, art: &mut Art) -> Option<Vec<u8>> {
-    let name = w.cfg.splash.design.trim();
+    let name = w.cfg.cover.design.trim();
     let say = |lines: Vec<String>| {
         let mut s = String::from("\x1b[H");
         for l in lines.iter().take(8) {
@@ -823,18 +840,18 @@ pub fn compose(w: &Want, art: &mut Art) -> Option<Vec<u8>> {
         Some(format!("{s}\r\n").into_bytes())
     };
     if name.is_empty() {
-        return say(vec!["Splash: pick a design ([splash] design).".into()]);
+        return say(vec!["Cover: pick a design ([cover] design).".into()]);
     }
     let Some(dir) = find(name) else {
-        return say(vec![format!("Splash: no design {name:?} in {}.", home().unwrap_or_default().display())]);
+        return say(vec![format!("Cover: no design {name:?} in {}.", home().unwrap_or_default().display())]);
     };
     let (d, mut issues) = match Design::load(&dir, &w.pal) {
         Ok(x) => x,
-        Err(e) => return say(vec![format!("Splash {name}: {e}")]),
+        Err(e) => return say(vec![format!("Cover {name}: {e}")]),
     };
     let b = build(&d, &w.ctx(), w.cols, w.rows, art);
     issues.extend(b.issues);
-    let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| format!("Splash {name}: {i}")).collect();
+    let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| format!("Cover {name}: {i}")).collect();
     if errors.is_empty() {
         b.bytes
     } else {
@@ -842,10 +859,10 @@ pub fn compose(w: &Want, art: &mut Art) -> Option<Vec<u8>> {
     }
 }
 
-/// La ventana mas chica en la que se ve el diseño de `cfg`, y si tiene splash (para la vista previa).
+/// La ventana mas chica en la que se ve el diseño de `cfg`, y si tiene cover (para la vista previa).
 pub fn glance(cfg: &Config, pal: &Palette) -> ((u16, u16), bool) {
-    let Some((d, _)) = find(&cfg.splash.design).and_then(|dir| Design::load(&dir, pal).ok()) else { return ((0, 0), true) };
-    let Some(s) = d.root.get("splash") else { return ((0, 0), false) };
+    let Some((d, _)) = find(&cfg.cover.design).and_then(|dir| Design::load(&dir, pal).ok()) else { return ((0, 0), true) };
+    let Some(s) = d.cover() else { return ((0, 0), false) };
     let n = |i: usize| s.get("min").and_then(|m| m.get(i)).and_then(J::as_u64).map_or(0, |n| n.min(400) as u16);
     ((n(0), n(1)), true)
 }
@@ -940,7 +957,7 @@ mod tests {
 
     #[test]
     fn places_text_from_both_ends_and_the_center() {
-        let j = r##"{"colors": {"gold": "#FBB829", "soft": ["athanor:nope", "gold"]}, "splash": {"layers": [
+        let j = r##"{"colors": {"gold": "#FBB829", "soft": ["athanor:nope", "gold"]}, "cover": {"layers": [
             {"at": [3, 2], "color": "soft", "text": "a{#gold}b"},
             {"at": [-1, -1], "text": "end"},
             {"at": [0, 4], "text": ["four", "no"], "align": "right"},
@@ -958,22 +975,42 @@ mod tests {
     #[test]
     fn centers_in_a_wide_window() {
         // Una marca en la columna 1 y un panel de la 11 a la 30: en 50 columnas sobran 20, 10 a cada lado.
-        let j = r##"{"splash": {"layers": [{"at": [1, 1], "text": "{##1a1701}█"}, {"at": [11, 2], "text": "12345678901234567890"}]}}"##;
+        let j = r##"{"cover": {"layers": [{"at": [1, 1], "text": "{##1a1701}█"}, {"at": [11, 2], "text": "12345678901234567890"}]}}"##;
         let (s, i) = built("center", j, 50, 10);
         assert!(i.is_empty(), "{i:?}");
-        assert!(s.starts_with(&crate::splash::live::shift_osc(10)), "{s:?}");
+        assert!(s.starts_with(&crate::cover::live::shift_osc(10)), "{s:?}");
         assert!(s.contains("\x1b[1;11H") && s.contains("\x1b[2;21H"), "{s:?}");
         // Justo del ancho: no se corre (y lo dice, para el overlay).
         let (s, _) = built("center-fits", j, 30, 10);
-        assert!(s.starts_with(&crate::splash::live::shift_osc(0)) && s.contains("\x1b[1;1H"), "{s:?}");
+        assert!(s.starts_with(&crate::cover::live::shift_osc(0)) && s.contains("\x1b[1;1H"), "{s:?}");
         // `"center": false`: a la izquierda.
-        let j = r##"{"splash": {"center": false, "layers": [{"at": [1, 1], "text": "x"}]}}"##;
+        let j = r##"{"cover": {"center": false, "layers": [{"at": [1, 1], "text": "x"}]}}"##;
         let (s, i) = built("center-off", j, 50, 10);
         assert!(i.is_empty(), "{i:?}");
         assert!(s.contains("\x1b[1;1H"), "{s:?}");
         // Lo que llega al borde derecho no se mueve.
-        let (s, _) = built("center-edge", r##"{"splash": {"layers": [{"at": [1, 1], "text": "a"}, {"at": [-1, 2], "text": "z"}]}}"##, 50, 10);
+        let (s, _) = built("center-edge", r##"{"cover": {"layers": [{"at": [1, 1], "text": "a"}, {"at": [-1, 2], "text": "z"}]}}"##, 50, 10);
         assert!(s.contains("\x1b[1;1H") && s.contains("\x1b[2;50H"), "{s:?}");
+    }
+
+    /// Un diseño de antes, con `"splash"` en vez de `"cover"`, se ve igual; los problemas dicen la
+    /// clave como esta escrita. Con las dos, gana `"cover"` y avisa.
+    #[test]
+    fn the_old_key_still_works() {
+        let new = r##"{"name": "x", "cover": {"min": [30, 4], "layers": [{"at": [2, 2], "text": "hola"}]}}"##;
+        let (a, ia) = built("old-new", new, 50, 10);
+        let (b, ib) = built("old-old", &new.replace("\"cover\"", "\"splash\""), 50, 10);
+        assert!(ia.is_empty() && ib.is_empty(), "{ia:?} {ib:?}");
+        assert!(a == b && a.contains("hola"), "{a:?}");
+        let (_, i) = built("old-wrong", r##"{"splash": {"layers": [{"at": "x"}]}}"##, 50, 10);
+        assert!(i.iter().any(|x| x.starts_with("splash.layers[0].at: expected")), "{i:?}");
+        let (s, i) = built("old-both", r##"{"cover": {"layers": [{"text": "new"}]}, "splash": {"layers": [{"text": "old"}]}}"##, 50, 10);
+        assert!(s.contains("new") && !s.contains("old"), "{s:?}");
+        assert!(i.len() == 1 && i[0].starts_with("splash: ignored"), "{i:?}");
+        let d = folder("old-glance", r##"{"splash": {"min": [90, 30]}}"##);
+        let (x, _) = Design::load(&d, &pal()).unwrap();
+        assert!(x.cover().is_some());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -981,24 +1018,24 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let l = crate::emu::Listener { tx, shared: std::sync::Arc::new(crate::emu::Shared::new(pal())) };
         let mut e = crate::emu::Emu::new(40, 5, l);
-        e.feed(crate::splash::live::shift_osc(7).as_bytes());
-        assert_eq!(e.splash_shift, 7);
+        e.feed(crate::cover::live::shift_osc(7).as_bytes());
+        assert_eq!(e.cover_shift, 7);
         e.feed(b"\x1b]9271;shift;0\x1b\\");
-        assert_eq!(e.splash_shift, 0);
+        assert_eq!(e.cover_shift, 0);
     }
 
     #[test]
     fn says_what_is_wrong_and_where() {
-        let j = r##"{"splash": {"layers": [{"at": [1, 1], "text": "{cpu.nope} {#nocolor}x", "colour": "red"}, {"type": "bar", "value": "what"}, {"at": "x"}]}, "extra": 1}"##;
+        let j = r##"{"cover": {"layers": [{"at": [1, 1], "text": "{cpu.nope} {#nocolor}x", "colour": "red"}, {"type": "bar", "value": "what"}, {"at": "x"}]}, "extra": 1}"##;
         let (_, i) = built("wrong", j, 80, 24);
         let has = |t: &str| assert!(i.iter().any(|x| x.contains(t)), "{t}: {i:#?}");
-        has("splash.layers[0].text: {cpu.nope}: no such data");
-        has("splash.layers[0].text: {#nocolor} is not a color");
-        has("splash.layers[0].colour: unknown key (here: ");
-        has("splash.layers[1].value: expected memory");
-        has("splash.layers[2].at: expected [column, row]");
+        has("cover.layers[0].text: {cpu.nope}: no such data");
+        has("cover.layers[0].text: {#nocolor} is not a color");
+        has("cover.layers[0].colour: unknown key (here: ");
+        has("cover.layers[1].value: expected memory");
+        has("cover.layers[2].at: expected [column, row]");
         has("extra: unknown key");
-        let d = folder("syntax", "{\n  \"splash\": {,}\n}");
+        let d = folder("syntax", "{\n  \"cover\": {,}\n}");
         let e = Design::load(&d, &pal()).err().unwrap().to_string();
         assert!(e.starts_with("design.json:2:"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
@@ -1006,7 +1043,7 @@ mod tests {
 
     #[test]
     fn every_layer_type_stays_inside() {
-        let j = r##"{"splash": {"layers": [
+        let j = r##"{"cover": {"layers": [
             {"type": "big", "at": [1, 1], "text": "{time.h}:{time.minute}"}, {"type": "sigil", "at": [-1, 1]},
             {"type": "bar", "at": [1, 12], "value": "disk"}, {"type": "line", "at": [30, 1]}, {"type": "line", "at": [1, 14], "dir": "across"},
             {"type": "box", "at": [1, 15], "size": [0, 4], "title": "{os.name}"},
@@ -1021,7 +1058,7 @@ mod tests {
             }
         }
         // Muy chica para `min`: nada.
-        assert!(built("min", r#"{"splash": {"min": [100, 30], "layers": [{"text": "x"}]}}"#, 80, 24).0.is_empty());
+        assert!(built("min", r#"{"cover": {"min": [100, 30], "layers": [{"text": "x"}]}}"#, 80, 24).0.is_empty());
     }
 
     #[test]
@@ -1036,7 +1073,7 @@ mod tests {
         for d in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/designs")).unwrap().filter_map(|e| e.ok()) {
             let (x, mut i) = Design::load(&d.path(), &pal()).map_err(|e| e.to_string()).unwrap();
             let b = build(&x, &ctx(), 200, 60, &mut |_, _, _| None);
-            assert!(b.bytes.is_some() || x.root.get("splash").is_none());
+            assert!(b.bytes.is_some() || x.cover().is_none());
             i.extend(b.issues);
             i.extend(overlays(&x).1);
             i.retain(|i| i.error || !(i.text.starts_with("no images at") || i.text == "could not be read"));

@@ -147,7 +147,7 @@ fn idle(t: &Session) -> bool {
 /// un prompt ocioso; si no, cuando vuelva a uno (`poll`). Solo PowerShell; sin el bloque en el
 /// perfil la tecla no hace nada.
 pub fn reapply(tab: &Session) {
-    if !crate::splash::is_powershell(&tab.shell.name) || tab.exited.is_some() {
+    if !crate::cover::is_powershell(&tab.shell.name) || tab.exited.is_some() {
         return;
     }
     if idle(tab) {

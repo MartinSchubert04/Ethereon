@@ -49,7 +49,7 @@ pub fn highlight(f: &mut Frame, h: &Highlighter, pal: &Palette, r: &mut Renderer
     for row in 0..rows {
         let base = row * cols;
         // Sin texto sin color propio no hay nada que resaltar (los espacios no cuentan: el
-        // splash es todo color y sin esto pasaba las reglas por sus 44 lineas).
+        // cover es todo color y sin esto pasaba las reglas por sus 44 lineas).
         if !(0..cols).any(|c| f.plain[base + c] && f.chars[base + c] != ' ') {
             continue;
         }

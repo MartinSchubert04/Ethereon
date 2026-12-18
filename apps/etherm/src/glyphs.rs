@@ -1,6 +1,6 @@
 //! Bloques, sombreados y lineas de caja dibujados a mano, como `customGlyphs` de xterm.js
 //! (addon-webgl, `CustomGlyphs.ts`), con sus mismas definiciones: asi los relojes de pixeles, el
-//! sigilo y las barras del splash quedan nitidos y sin costuras entre celdas, igual que en Ethereon.
+//! sigilo y las barras del cover quedan nitidos y sin costuras entre celdas, igual que en Ethereon.
 //! Las fuentes casi nunca llenan la celda justa (y el subconjunto latin de JetBrains Mono ni los trae).
 //!
 //! Se rasteriza en software, una vez por glifo: cada pixel se muestrea con 16x16 puntos, asi los

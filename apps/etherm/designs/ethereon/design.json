@@ -10,7 +10,7 @@
     "green":  ["athanor:terra",  "#8F9A5A"],
     "verdigris": ["athanor:aqua", "#7AA08C"]
   },
-  "splash": {
+  "cover": {
     "min": [120, 43],
     "cursor": 42,
     "layers": [

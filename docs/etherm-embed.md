@@ -27,7 +27,7 @@ installer) but is not the main path anymore.
 One Etherm **host process per Ethereon process**: `etherm.exe --embed <parent-hwnd>` started by
 Ethereon's Rust side with piped stdin/stdout. It hosts any number of **panes**; each pane is a
 `WS_CHILD | WS_CLIPSIBLINGS` window of Ethereon's top-level HWND (cross-process child windows are
-legal Win32) with one session, no title bar, no tab strip, no window frame, no splash/resize of the
+legal Win32) with one session, no title bar, no tab strip, no window frame, no cover/resize of the
 parent. Rendering, ConPTY, config, highlighting, search, hints, settings drawer: the same code as a
 normal Etherm tab. Shared glyph atlas and device across panes (fast open: target < 30 ms from `open`
 to first frame with the host already running; the host is started lazily on the first pane, or at
@@ -44,7 +44,7 @@ Ethereon → Etherm (stdin):
 |---|---|---|
 | `open` | `id` (u64), `shell` (Ethereon local shell id or null = default), `cwd` (string or null), `rect` [x,y,w,h], `visible` bool, `focus` bool | create a pane |
 | `bounds` | `id`, `rect` | move / resize (coalesce: only the last per id per tick matters) |
-| `visible` | `id`, `visible` | show / hide (tab switched away, workspace member hidden). The first show of a pane waits up to 0.2 s for its design's overlay and its splash, so the first frame seen already has them |
+| `visible` | `id`, `visible` | show / hide (tab switched away, workspace member hidden). The first show of a pane waits up to 0.2 s for its design's overlay and its cover, so the first frame seen already has them |
 | `holes` | `id`, `rects` [[x,y,w,h]...] (parent client coords) | Ethereon overlays covering the pane: exclude them with `SetWindowRgn` so the webview shows through. Empty list = whole pane |
 | `focus` | `id` | give keyboard focus to the pane |
 | `blur` | — | Ethereon took focus back (webview); stop drawing the focused cursor. Ignored by the pane that holds the keyboard focus again by the time it arrives |

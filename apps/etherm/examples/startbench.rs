@@ -1,4 +1,4 @@
-//! startbench: cuanto tarda una terminal en abrir hasta el splash y el prompt de PowerShell.
+//! startbench: cuanto tarda una terminal en abrir hasta el cover y el prompt de PowerShell.
 //!
 //! ```text
 //! cargo run -p etherm --release --example startbench -- --name wt --class CASCADIA_HOSTING_WINDOW_CLASS --runs 10 --key -- wt.exe -w new
@@ -12,7 +12,7 @@
 //!   (si no quedo minimizada y no es Etherm, la minimiza sin activarla).
 //! - Apenas existe la shell (hija del proceso lanzado o del dueño de la ventana) el banco se pega a
 //!   su consola (`AttachConsole`) y lee el buffer visible cada ~1 ms buscando textos: por defecto
-//!   `splash` = "The card of the day" (el splash ya escrito entero), `prompt` = "❯ " y, con
+//!   `cover` = "The card of the day" (el cover ya escrito entero), `prompt` = "❯ " y, con
 //!   `--key`, `echo` = "❯ x": al pegarse escribe una `x` en el buffer de entrada, como alguien que
 //!   tipea apenas abre la terminal, y `echo` aparece cuando PSReadLine ya la leyo y la dibujo.
 //!   Es lo que la shell escribio en su consola: la terminal lo muestra despues (para Windows
@@ -394,7 +394,7 @@ fn parse() -> Args {
             "--out" => a.out = Some(PathBuf::from(v(i))),
             // min (minimizada, sin activar) o noact (normal, sin activar: solo Etherm en modo prueba, que se va al fondo).
             "--show" => a.show = if v(i) == "noact" { SW_SHOWNOACTIVATE.0 as u16 } else { SW_SHOWMINNOACTIVE.0 as u16 },
-            // --watch nombre=texto; sin ninguno: splash y prompt.
+            // --watch nombre=texto; sin ninguno: cover y prompt.
             "--watch" => {
                 let s = v(i);
                 let (n, t) = s.split_once('=').expect("--watch nombre=texto");
@@ -443,7 +443,7 @@ fn parse() -> Args {
         i += step;
     }
     if a.watch.is_empty() {
-        a.watch = vec![("splash".into(), "The card of the day".into()), ("prompt".into(), "\u{276F} ".into())];
+        a.watch = vec![("cover".into(), "The card of the day".into()), ("prompt".into(), "\u{276F} ".into())];
     }
     if a.key && !a.watch.iter().any(|w| w.0 == "echo") {
         a.watch.push(("echo".into(), "\u{276F} x".into()));

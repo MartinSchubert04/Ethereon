@@ -598,7 +598,7 @@ mod tests {
 #[cfg(test)]
 mod bench {
     use super::*;
-    use crate::splash::style::{self, Mode, Quantizer, Style};
+    use crate::cover::style::{self, Mode, Quantizer, Style};
 
     /// Cuanto cuesta un cuadro de cada animacion, generada y con estilo (correr con --ignored).
     #[test]

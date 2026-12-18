@@ -371,10 +371,10 @@ pub struct Ctx<'a> {
     pub pal: &'a Palette,
 }
 
-/// El marco de la vista previa del splash (a la izquierda del cajon) y lo que va abajo: Replay, el
+/// El marco de la vista previa del cover (a la izquierda del cajon) y lo que va abajo: Replay, el
 /// tamaño de la ventana que muestra y por que no se ve o no saldria, si pasa.
-fn splash_frame(d: &Drawer, r: &mut Renderer, p: &mut Pen, hits: &mut Vec<(Hit, [f32; 4])>, th: &Theme) {
-    let Some(v) = d.splash.as_ref().filter(|v| v.on) else { return };
+fn cover_frame(d: &Drawer, r: &mut Renderer, p: &mut Pen, hits: &mut Vec<(Hit, [f32; 4])>, th: &Theme) {
+    let Some(v) = d.cover.as_ref().filter(|v| v.on) else { return };
     let s = p.s;
     let f = v.frame.map(|x| x / s);
     let hair = p.hair() / s;
@@ -396,7 +396,7 @@ fn splash_frame(d: &Drawer, r: &mut Renderer, p: &mut Pen, hits: &mut Vec<(Hit, 
     if let Some(n) = &v.shot.note {
         let cw = char_w(r, FS_SM, s);
         let mut y = cy + 12.0 + 8.0 + LINE / 2.0;
-        for l in wrap(n, ((f[2] - f[0]) / cw).floor().max(8.0) as usize).iter().take(SPLASH_NOTE) {
+        for l in wrap(n, ((f[2] - f[0]) / cw).floor().max(8.0) as usize).iter().take(COVER_NOTE) {
             p.text(r, l, FS_SM, &Face::Regular, f[0], y, OPAQUE | th.c.text2);
             y += LINE;
         }
@@ -404,10 +404,10 @@ fn splash_frame(d: &Drawer, r: &mut Renderer, p: &mut Pen, hits: &mut Vec<(Hit, 
 }
 
 /// Lo que se reserva abajo del marco de la vista previa (px CSS), segun si hay algo que avisar.
-pub fn splash_caption(note: bool) -> f32 {
-    8.0 + 24.0 + if note { 8.0 + SPLASH_NOTE as f32 * LINE } else { 0.0 } + 8.0
+pub fn cover_caption(note: bool) -> f32 {
+    8.0 + 24.0 + if note { 8.0 + COVER_NOTE as f32 * LINE } else { 0.0 } + 8.0
 }
-const SPLASH_NOTE: usize = 4;
+const COVER_NOTE: usize = 4;
 
 /// Arma el cajon en `q`. `g`: la ventana; `t`: cuanto aparecio (0..1).
 pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &Ctx, t: f32) {
@@ -429,7 +429,7 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
     let hair = p.hair() / s;
     p.rect(x0, top, hair, win_h - top, OPAQUE | th.c.line, 0.0);
 
-    splash_frame(d, r, &mut p, &mut hits, &th);
+    cover_frame(d, r, &mut p, &mut hits, &th);
 
     // Encabezado: titulo, This tab / Sample (o Preview) y cerrar.
     let hy = top + HEAD / 2.0;
@@ -441,7 +441,7 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
     hits.push((Hit::Close, rr));
     p.icon(r, Icon::X, 14.0, close_x + 13.0, hy, OPAQUE | if on { th.c.text } else { th.c.text2 });
     {
-        let labels = ["This tab", if d.on_splash() { "Preview" } else { "Sample" }];
+        let labels = ["This tab", if d.on_cover() { "Preview" } else { "Sample" }];
         let ws: Vec<f32> = labels.iter().map(|l| measure(r, l, FS_SM, &Face::Regular, s) + 16.0).collect();
         let total: f32 = ws.iter().sum::<f32>() + 4.0;
         let mut x = close_x - 8.0 - total;

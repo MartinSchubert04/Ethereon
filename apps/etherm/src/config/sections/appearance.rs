@@ -116,7 +116,7 @@ settings! {
     /// [appearance]
     pub struct Appearance in appearance, section Appearance {
         preset: Preset = Preset::Modern, Kind::Choice(Preset::CHOICES), apply PALETTE | FONT | GRID,
-            "Preset", "Where the options left on auto take their values from. Modern: a plain dark terminal. athanor: follows athanor's theme (Ethereon's look with the athanor theme, Dark+ otherwise) and brings its splash.";
+            "Preset", "Where the options left on auto take their values from. Modern: a plain dark terminal. athanor: follows athanor's theme (Ethereon's look with the athanor theme, Dark+ otherwise) and brings its cover.";
         scheme: Auto<String> = Auto::Preset, Kind::Scheme, apply PALETTE,
             "Color scheme", "A built-in scheme, athanor:<palette> (read live from athanor's palettes.json) or a file in schemes/. auto: the preset's.";
         scheme_light: String = String::new(), Kind::Scheme, apply PALETTE,

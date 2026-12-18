@@ -8,7 +8,11 @@
 //! - Escribir (`Doc`) usa `toml_edit`: solo se guarda lo que difiere del valor por defecto
 //!   (`set` con el valor por defecto borra la clave) y se escribe en `etherm.toml.tmp` y despues
 //!   se reemplaza (atomico: la recarga nunca lee medio archivo).
+//! - Nombres viejos (`OLD_NAMES`): `[splash]` es el nombre de antes de `[cover]`. Se lee igual que
+//!   `[cover]` (si estan las dos, `[cover]` gana clave por clave) y al guardar se reescribe como
+//!   `[cover]` (`Doc` lo cambia al abrir, con sus comentarios).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -42,14 +46,37 @@ impl std::fmt::Display for Issue {
     }
 }
 
-/// Una opcion del registro por su clave.
+/// Tablas y claves que cambiaron de nombre: (viejo, nuevo). Las viejas se siguen leyendo como las
+/// nuevas (en `etherm.toml`, `etherm.json`, los perfiles y lo que se pega) y `Doc` las reescribe.
+pub const OLD_NAMES: &[(&str, &str)] = &[("splash", "cover"), ("startup.splash", "startup.cover")];
+
+/// La clave con su nombre de hoy (`splash.media.width` -> `cover.media.width`).
+pub fn canonical(key: &str) -> Cow<'_, str> {
+    for (old, new) in OLD_NAMES {
+        if let Some(rest) = key.strip_prefix(old) {
+            if rest.is_empty() || rest.starts_with('.') {
+                return Cow::Owned(format!("{new}{rest}"));
+            }
+        }
+    }
+    Cow::Borrowed(key)
+}
+
+/// La clave usa un nombre viejo: al leer va antes, asi la nueva gana si estan las dos.
+pub(crate) fn is_old(key: &str) -> bool {
+    matches!(canonical(key), Cow::Owned(_))
+}
+
+/// Una opcion del registro por su clave (tambien con un nombre viejo, ver `OLD_NAMES`).
 pub fn lookup(key: &str) -> Option<&'static Setting> {
     static MAP: OnceLock<HashMap<&'static str, &'static Setting>> = OnceLock::new();
-    MAP.get_or_init(|| sections::all().map(|s| (s.key, s)).collect()).get(key).copied()
+    MAP.get_or_init(|| sections::all().map(|s| (s.key, s)).collect()).get(canonical(key).as_ref()).copied()
 }
 
 /// Hay alguna opcion debajo de esta tabla.
 pub(crate) fn is_table(prefix: &str) -> bool {
+    let prefix = canonical(prefix);
+    let prefix = prefix.as_ref();
     sections::all().any(|s| s.key.len() > prefix.len() && s.key.starts_with(prefix) && s.key.as_bytes()[prefix.len()] == b'.')
 }
 
@@ -79,8 +106,11 @@ fn convert(v: &DeValue) -> Result<Value, String> {
 }
 
 fn walk(table: &DeTable, prefix: &str, text: &str, cfg: &mut Config, issues: &mut Vec<Issue>) {
-    for (k, v) in table.iter() {
-        let key = if prefix.is_empty() { k.get_ref().to_string() } else { format!("{prefix}.{}", k.get_ref()) };
+    // Primero los nombres viejos (`[splash]`): si tambien esta el nuevo, gana el nuevo.
+    let full = |k: &str| if prefix.is_empty() { k.to_string() } else { format!("{prefix}.{k}") };
+    let (old, new): (Vec<_>, Vec<_>) = table.iter().partition(|(k, _)| is_old(&full(k.get_ref())));
+    for (k, v) in old.into_iter().chain(new) {
+        let key = full(k.get_ref());
         if let Some(s) = lookup(&key) {
             let r = convert(v.get_ref()).and_then(|val| (s.set)(cfg, &val));
             if let Err(e) = r {
@@ -191,8 +221,13 @@ impl Doc {
         Doc::from_text(path, &text)
     }
 
+    /// Los nombres viejos (`[splash]`) pasan a los nuevos ya al abrir: lo que se guarde despues
+    /// sale con `[cover]`.
     pub fn from_text(path: &Path, text: &str) -> Result<Doc, String> {
-        let doc = text.parse::<toml_edit::DocumentMut>().map_err(|e| format!("{FILE}: {}", e.message()))?;
+        let mut doc = text.parse::<toml_edit::DocumentMut>().map_err(|e| format!("{FILE}: {}", e.message()))?;
+        for (old, new) in OLD_NAMES {
+            rename(doc.as_item_mut(), old, new);
+        }
         Ok(Doc { path: path.to_path_buf(), doc })
     }
 
@@ -330,6 +365,66 @@ pub fn save_changes(path: &Path, old: &Config, new: &Config) -> Result<(), Strin
     doc.save()
 }
 
+/// Cambia el nombre de una clave (`startup.splash` -> `startup.cover`) en el lugar: conserva su
+/// comentario, su posicion y, si es una tabla, las suyas. Si ya esta la nueva, se juntan y en lo que
+/// dicen las dos gana la nueva (igual que al leer).
+fn rename(root: &mut toml_edit::Item, old: &str, new: &str) {
+    let (parents, from) = old.rsplit_once('.').unwrap_or(("", old));
+    let to = new.rsplit_once('.').map_or(new, |(_, n)| n);
+    let mut cur = root;
+    for p in parents.split('.').filter(|p| !p.is_empty()) {
+        match cur.as_table_like_mut().and_then(|t| t.get_mut(p)) {
+            Some(i) => cur = i,
+            None => return,
+        }
+    }
+    let Some(t) = cur.as_table_like_mut() else { return };
+    if t.get(from).is_none() {
+        return;
+    }
+    if t.get(to).is_some() {
+        if let Some(gone) = t.remove(from) {
+            if let Some(have) = t.get_mut(to) {
+                merge(have, gone);
+            }
+        }
+        return;
+    }
+    match cur {
+        // Una tabla comun: la clave nueva con la decoracion de la vieja, en el mismo orden.
+        toml_edit::Item::Table(t) => {
+            let order: Vec<String> = t.iter().map(|(k, _)| if k == from { to.to_string() } else { k.to_string() }).collect();
+            let Some((k, item)) = t.remove_entry(from) else { return };
+            let mut nk = toml_edit::Key::new(to);
+            *nk.leaf_decor_mut() = k.leaf_decor().clone();
+            *nk.dotted_decor_mut() = k.dotted_decor().clone();
+            t.insert_formatted(&nk, item);
+            let at = |k: &toml_edit::Key| order.iter().position(|o| o == k.get()).unwrap_or(usize::MAX);
+            t.sort_values_by(|a, _, b, _| at(a).cmp(&at(b)));
+        }
+        other => {
+            if let Some(t) = other.as_table_like_mut() {
+                if let Some(item) = t.remove(from) {
+                    t.insert(to, item);
+                }
+            }
+        }
+    }
+}
+
+/// Junta `from` en `into`: lo que `into` no tiene pasa; en lo que tienen los dos gana `into`.
+fn merge(into: &mut toml_edit::Item, from: toml_edit::Item) {
+    let (Some(dst), Some(src)) = (into.as_table_like_mut(), from.as_table_like()) else { return };
+    for (k, v) in src.iter() {
+        match dst.get_mut(k) {
+            Some(have) => merge(have, v.clone()),
+            None => {
+                dst.insert(k, v.clone());
+            }
+        }
+    }
+}
+
 fn edit_value(v: &toml_edit::Value) -> Option<Value> {
     use toml_edit::Value as V;
     Some(match v {
@@ -447,5 +542,96 @@ mod tests {
         assert_eq!(cfg.font.size, Auto::Set(13.0));
         assert_eq!(issues.len(), 1); // otra.x: desconocida, pero queda
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// `[splash]` (el nombre de antes) se lee igual que `[cover]`, con sus subtablas, sus listas y
+    /// `[startup] splash`; tambien en un perfil.
+    #[test]
+    fn old_names_read_as_new() {
+        use crate::config::sections::{cover, window};
+        let old = "[splash]\npreset = \"design\"\ndesign = \"crypt\"\nkeep_on_clear = false\n[splash.media]\nwidth = 30\n[splash.info]\nbox_width = 50\n[[splash.effect]]\nname = \"crt\"\n[[splash.module]]\ntype = \"cpu\"\n[startup]\nsplash = \"off\"\n";
+        let new = old.replace("splash", "cover");
+        let (a, ia) = parse(old);
+        let (b, ib) = parse(&new);
+        assert!(ia.is_empty() && ib.is_empty(), "{ia:?} {ib:?}");
+        assert!(a == b);
+        assert_eq!((a.cover.preset, a.cover.design.as_str(), a.cover.keep_on_clear), (cover::Preset::Design, "crypt", false));
+        assert_eq!((a.cover_media.width, a.cover_info.box_width), (Auto::Set(30), Auto::Set(50)));
+        assert!(matches!(&a.cover_effects.effect, Value::List(l) if l.len() == 1));
+        assert!(matches!(&a.cover_modules.module, Value::List(l) if l.len() == 1));
+        assert_eq!(a.startup.cover, window::Cover::Off);
+        // Con un error, el lugar y la clave como estan escritos.
+        let (_, issues) = parse("[splash]\ngap = \"wide\"\n");
+        assert!(issues.len() == 1 && issues[0].error && issues[0].line == 2, "{issues:?}");
+        assert!(issues[0].message.starts_with("splash.gap:"), "{issues:?}");
+        // En un perfil.
+        let (cfg, issues) = parse("[profile.lab.splash]\ndesign = \"eye\"\n");
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(crate::config::effective(&cfg, "lab").cover.design, "eye");
+        assert_eq!(canonical("splash.media.width"), "cover.media.width");
+        assert_eq!(canonical("startup.splash"), "startup.cover");
+        assert_eq!(canonical("splashy"), "splashy");
+        assert_eq!(canonical("cover.gap"), "cover.gap");
+    }
+
+    /// Con `[splash]` y `[cover]` a la vez, `[cover]` gana clave por clave (en el orden que sea).
+    #[test]
+    fn cover_wins_over_splash() {
+        for text in [
+            "[cover]\ngap = 5\n[splash]\ngap = 2\npadding_top = 3\n[startup]\ncover = \"auto\"\nsplash = \"off\"\n",
+            "[startup]\nsplash = \"off\"\ncover = \"auto\"\n[splash]\ngap = 2\npadding_top = 3\n[cover]\ngap = 5\n",
+        ] {
+            let (cfg, issues) = parse(text);
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!((cfg.cover.gap, cfg.cover.padding_top), (Auto::Set(5), Auto::Set(3)), "{text}");
+            assert_eq!(cfg.startup.cover, crate::config::sections::window::Cover::Auto, "{text}");
+        }
+    }
+
+    /// Guardar un archivo con `[splash]` lo deja con `[cover]`: el mismo lugar, los mismos
+    /// comentarios, las subtablas y `[startup] splash` tambien.
+    #[test]
+    fn saving_renames_splash_to_cover() {
+        let path = std::env::temp_dir().join(format!("etherm-test-cover-{}.toml", std::process::id()));
+        let text = "# mi config\n[font]\nsize = 12.0\n\n# lo de arriba\n[splash]\n# el diseño\ndesign = \"crypt\" # al lado\ngap = 2\n\n[splash.media]\nwidth = 30\n\n[startup]\n# sin nada\nsplash = \"off\" # nunca\nload_time = true\n\n[otra]\nx = 1\n";
+        std::fs::write(&path, text).unwrap();
+        let (old, _) = parse(text);
+        let mut new = old.clone();
+        new.cover.gap = Auto::Set(4);
+        save_changes(&path, &old, &new).unwrap();
+        let out = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            out,
+            "# mi config\n[font]\nsize = 12.0\n\n# lo de arriba\n[cover]\n# el diseño\ndesign = \"crypt\" # al lado\ngap = 4\n\n[cover.media]\nwidth = 30\n\n[startup]\n# sin nada\ncover = \"off\" # nunca\nload_time = true\n\n[otra]\nx = 1\n"
+        );
+        let (back, issues) = parse(&out);
+        assert!(back == new && issues.len() == 1, "{issues:?}"); // otra.x
+        // Sin cambios tambien (guardar es reescribir con los nombres de hoy).
+        std::fs::write(&path, text).unwrap();
+        save_changes(&path, &old, &old).unwrap();
+        let out = std::fs::read_to_string(&path).unwrap();
+        assert!(!out.contains("splash") && parse(&out).0 == old, "{out}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Con las dos tablas en el archivo, guardar las junta en `[cover]` (gana lo de `[cover]`, como
+    /// al leer) y `[splash]` deja de estar.
+    #[test]
+    fn saving_merges_splash_into_cover() {
+        let path = std::env::temp_dir().join(format!("etherm-test-cover-merge-{}.toml", std::process::id()));
+        let text = "[splash]\ngap = 2\npadding_top = 3\n[splash.media]\nwidth = 30\n[cover]\ngap = 5\n[startup]\nsplash = \"off\"\ncover = \"auto\"\n";
+        let (old, _) = parse(text);
+        let mut d = Doc::from_text(&path, text).unwrap();
+        assert!(!d.text().contains("splash"), "{}", d.text());
+        assert_eq!(d.get("cover.gap"), Some(Value::Int(5)));
+        assert_eq!(d.get("cover.padding_top"), Some(Value::Int(3)));
+        assert_eq!(d.get("cover.media.width"), Some(Value::Int(30)));
+        assert_eq!(d.get("startup.cover"), Some(Value::Str("auto".into())));
+        let (back, issues) = parse(&d.text());
+        assert!(issues.is_empty() && back == old, "{issues:?}\n{}", d.text());
+        // Una tabla en linea o claves con puntos tambien.
+        d = Doc::from_text(&path, "splash = { gap = 2 }\nstartup.splash = \"off\"\n").unwrap();
+        assert_eq!((d.get("cover.gap"), d.get("startup.cover")), (Some(Value::Int(2)), Some(Value::Str("off".into()))));
+        assert!(!d.text().contains("splash"), "{}", d.text());
     }
 }

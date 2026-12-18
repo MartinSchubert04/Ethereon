@@ -341,7 +341,7 @@ fn registry() -> &'static Mutex<Registry> {
 
 static NEXT: AtomicU32 = AtomicU32::new(LIVE_BASE);
 
-/// La imagen viva para `key` (la misma fuente y estilo devuelve la misma, asi el splash que se
+/// La imagen viva para `key` (la misma fuente y estilo devuelve la misma, asi el cover que se
 /// rehace cada minuto no crea otra); si no hay, la crea con `make` y arranca su hilo.
 pub fn obtain(key: &str, cols: u16, rows: u16, speed: f32, make: impl FnOnce() -> Option<Box<dyn Source>>) -> Option<Arc<Live>> {
     let mut r = registry().lock().unwrap();
@@ -419,13 +419,13 @@ pub fn osc(id: u32) -> String {
 
 pub const OSC: u32 = 9271;
 
-/// La secuencia que dice cuantas columnas se corrio el splash de un diseño para quedar centrado (la
+/// La secuencia que dice cuantas columnas se corrio el cover de un diseño para quedar centrado (la
 /// guarda emu.rs para el overlay; cualquier otra terminal la ignora).
 pub fn shift_osc(cols: u16) -> String {
     format!("\x1b]{OSC};shift;{cols}\x07")
 }
 
-/// Si el OSC es el del corrimiento del splash: cuantas columnas.
+/// Si el OSC es el del corrimiento del cover: cuantas columnas.
 pub fn parse_shift(osc: &[u8]) -> Option<u16> {
     let s = std::str::from_utf8(osc).ok()?;
     s.strip_prefix("9271;shift;")?.trim_end_matches('\x1b').parse().ok()

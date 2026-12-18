@@ -32,7 +32,7 @@ use crate::keys::{self, Action, Chord};
 use crate::ui::Face;
 use crate::App;
 use crate::shell::{self, prompt};
-use crate::splash::preview;
+use crate::cover::preview;
 use rows::{Btn, Row, RowKind, SegField, Target};
 use textfield::{Edit, TextField};
 
@@ -106,9 +106,9 @@ pub enum Hit {
     Close,
     /// "Compare": mantenido, se ve como antes de abrir settings.
     Compare,
-    /// This tab / Sample (o Preview, en Splash).
+    /// This tab / Sample (o Preview, en Cover).
     Mode(bool),
-    /// Debajo de la vista previa del splash.
+    /// Debajo de la vista previa del cover.
     Replay,
     Search,
     SearchClear,
@@ -193,25 +193,25 @@ pub struct Shown {
 
 /// Las opciones de texto que se eligen de una lista que cambia (perfiles, diseños).
 pub fn picks(key: &str) -> bool {
-    matches!(key, "profiles.default" | "splash.design" | "splash.overlay")
+    matches!(key, "profiles.default" | "cover.design" | "cover.overlay")
 }
 
 /// Elegir un diseño es usarlo: el preset pasa a ser ese (y sacarlo lo deja en `auto`).
 fn follow_design(key: &str, c: &mut Config) {
-    use config::sections::splash::Preset;
-    if key == "splash.design" {
-        if !c.splash.design.is_empty() {
-            c.splash.preset = Preset::Design;
-        } else if c.splash.preset == Preset::Design {
-            c.splash.preset = Preset::Auto;
+    use config::sections::cover::Preset;
+    if key == "cover.design" {
+        if !c.cover.design.is_empty() {
+            c.cover.preset = Preset::Design;
+        } else if c.cover.preset == Preset::Design {
+            c.cover.preset = Preset::Auto;
         }
     }
 }
 
-/// La vista previa del splash: el ultimo que llego y el pedido en curso. Se pide uno por vez y al
+/// La vista previa del cover: el ultimo que llego y el pedido en curso. Se pide uno por vez y al
 /// llegar se pide otro si la config ya es otra, asi un deslizador se ve mientras se mueve.
 #[derive(Default)]
-pub struct SplashView {
+pub struct CoverView {
     /// Se esta viendo (lo pone `App::sample_view` en cada cuadro).
     pub on: bool,
     pub shot: preview::Shot,
@@ -282,10 +282,10 @@ pub struct Drawer {
     pub prompt_key: u64,
     /// Los colores que pone el perfil con athanor (para la muestra de PSReadLine), leidos una vez.
     pub prof: Option<Option<shell::sample::ProfileColors>>,
-    /// La vista previa del splash (seccion Splash).
-    pub splash: Option<SplashView>,
-    /// En Splash, ver la pestaña en vez de la vista previa.
-    splash_tab: bool,
+    /// La vista previa del cover (seccion Cover).
+    pub cover: Option<CoverView>,
+    /// En Cover, ver la pestaña en vez de la vista previa.
+    cover_tab: bool,
     /// La muestra armada es la de la shell (paginas Prompt y PSReadLine) o la general.
     pub sample_shell: bool,
 }
@@ -328,19 +328,19 @@ impl Drawer {
             prompt_key: 0,
             prof: None,
             sample_shell: false,
-            splash: None,
-            splash_tab: false,
+            cover: None,
+            cover_tab: false,
         }
     }
 
-    /// Se esta en las opciones del splash (la seccion, o una fila suya al buscar).
-    pub fn on_splash(&self) -> bool {
+    /// Se esta en las opciones del cover (la seccion, o una fila suya al buscar).
+    pub fn on_cover(&self) -> bool {
         if self.search.text.trim().is_empty() {
-            return self.section == Section::Splash;
+            return self.section == Section::Cover;
         }
         self.zone == Zone::Rows
             && self.row().is_some_and(|r| match &r.kind {
-                RowKind::Edit { target, .. } | RowKind::Item { target, .. } | RowKind::Add(target) => target.setting().section == Section::Splash,
+                RowKind::Edit { target, .. } | RowKind::Item { target, .. } | RowKind::Add(target) => target.setting().section == Section::Cover,
                 RowKind::Button(b) => matches!(b, Btn::Replay | Btn::PickMedia | Btn::PickMediaFolder),
                 _ => false,
             })
@@ -348,12 +348,12 @@ impl Drawer {
 
     /// Lo que dice el control del encabezado: false, la pestaña; true, la muestra o la vista previa.
     pub fn mode(&self) -> bool {
-        if self.on_splash() { !self.splash_tab } else { self.sample }
+        if self.on_cover() { !self.cover_tab } else { self.sample }
     }
 
     pub fn set_mode(&mut self, on: bool) {
-        if self.on_splash() {
-            self.splash_tab = !on;
+        if self.on_cover() {
+            self.cover_tab = !on;
         } else {
             self.sample = on;
             self.sample_emu = None;
@@ -362,7 +362,7 @@ impl Drawer {
 
     /// La grilla que reemplaza a la pestaña (despues de `App::sample_view`).
     pub fn grid_shown(&mut self) -> Option<(&mut crate::emu::Emu, &mut crate::view::ViewState)> {
-        if let Some(v) = self.splash.as_mut().filter(|v| v.on) {
+        if let Some(v) = self.cover.as_mut().filter(|v| v.on) {
             return v.emu.as_mut().map(|(e, v)| (e, v));
         }
         self.sample_emu.as_mut().map(|(e, v, _, _)| (e, v))
@@ -394,7 +394,7 @@ impl Drawer {
 /// lleva el estilo.
 pub fn effective(key: &str, style: &config::Style, cfg: &Config) -> Option<Value> {
     Some(match key {
-        k if k.starts_with("splash.") => return crate::splash::fetch::auto_value(cfg, k),
+        k if k.starts_with("cover.") => return crate::cover::fetch::auto_value(cfg, k),
         "font.size" => Value::Float(style.size_pt as f64),
         "font.family" => Value::Str(style.fonts.first()?.clone()),
         "font.fallback" => Value::List(style.fonts.iter().skip(1).map(|f| Value::Str(f.clone())).collect()),
@@ -642,8 +642,8 @@ impl App {
         if self.drawer.is_none() {
             // Las fuentes del sistema se buscan ya, en otro hilo: la lista de Font sale completa.
             let _ = fontpick::families(self.hwnd, crate::WM_SETTINGS_WAKE);
-            // Los diseños se compilan ya, de a uno: al elegirlos en Splash la vista previa sale en el acto.
-            crate::splash::overlay::warm(self.style.palette.clone());
+            // Los diseños se compilan ya, de a uno: al elegirlos en Cover la vista previa sale en el acto.
+            crate::cover::overlay::warm(self.style.palette.clone());
             let first = rows::visible_sections().first().copied().unwrap_or(Section::Appearance);
             self.drawer = Some(Box::new(Drawer::new(section.unwrap_or(first))));
             self.renderer.ui_grow(true);
@@ -1343,7 +1343,7 @@ impl App {
             Btn::ImportScheme => self.import_dialog(),
             Btn::ImportWt => self.import_wt(),
             Btn::PickPrompt => self.pick_prompt(),
-            Btn::Replay => self.splash_replay(),
+            Btn::Replay => self.cover_replay(),
             Btn::PickMedia => self.pick_media(false),
             Btn::PickMediaFolder => self.pick_media(true),
             Btn::JsonEdit => self.json_edit(),
@@ -1740,9 +1740,9 @@ impl App {
             }
             // Los diseños que hay en su carpeta.
             Kind::Text if picks(target.setting().key) => {
-                let first: &[(&str, &str, &str)] = if target.setting().key == "splash.overlay" { &[("auto", "Auto", "the design's"), ("off", "Off", "")] } else { &[("", "None", "")] };
+                let first: &[(&str, &str, &str)] = if target.setting().key == "cover.overlay" { &[("auto", "Auto", "the design's"), ("off", "Off", "")] } else { &[("", "None", "")] };
                 let fixed = first.iter().map(|(v, l, h)| item(Value::Str(v.to_string()), l.to_string(), h.to_string()));
-                fixed.chain(crate::splash::design::list().into_iter().map(|n| item(Value::Str(n.clone()), n, String::new()))).collect()
+                fixed.chain(crate::cover::design::list().into_iter().map(|n| item(Value::Str(n.clone()), n, String::new()))).collect()
             }
             _ => choices(Some(target.setting()), kind).into_iter().map(|(v, l)| {
                 let hint = v.as_str().unwrap_or("").to_string();
@@ -1774,8 +1774,8 @@ impl App {
         let cur = self.row_value(&target);
         let sel = items.iter().position(|it| it.value == cur || (it.value.is_none() && cur.is_none())).unwrap_or(0);
         let before = self.cfg.clone();
-        // Las del splash se ven en su vista previa.
-        let preview = matches!(kind, Kind::Scheme | Kind::Font) || (matches!(kind, Kind::Choice(_)) || picks(target.setting().key)) && target.setting().section == Section::Splash;
+        // Las del cover se ven en su vista previa.
+        let preview = matches!(kind, Kind::Scheme | Kind::Font) || (matches!(kind, Kind::Choice(_)) || picks(target.setting().key)) && target.setting().section == Section::Cover;
         let d = self.drawer.as_mut().unwrap();
         d.popup = Some(Popup::list(row, items, sel, preview, before));
         self.render();
@@ -2161,8 +2161,8 @@ impl App {
         let hit = if inside { d.hit(x, y) } else { None };
         if hit != d.hover {
             d.hover = hit;
-            // En las listas del splash alcanza con pasar por encima para verla.
-            if let (Some(Hit::Pop(k)), true) = (hit, d.on_splash()) {
+            // En las listas del cover alcanza con pasar por encima para verla.
+            if let (Some(Hit::Pop(k)), true) = (hit, d.on_cover()) {
                 if let Some(Popup::List { sel, preview: true, .. }) = d.popup.as_mut() {
                     *sel = k;
                     self.preview_list();
@@ -2216,7 +2216,7 @@ impl App {
             Hit::Mode(s) => {
                 d.set_mode(s);
             }
-            Hit::Replay => self.splash_replay(),
+            Hit::Replay => self.cover_replay(),
             Hit::Search => d.zone = Zone::Search,
             Hit::SearchClear => {
                 d.search.clear();
@@ -2418,10 +2418,10 @@ impl App {
         self.render();
     }
 
-    /// "Choose an image or video" / "Choose a folder", para el splash.
+    /// "Choose an image or video" / "Choose a folder", para el cover.
     fn pick_media(&mut self, folder: bool) {
         if crate::test_mode() {
-            self.drawer_message(Some("Splash image: file dialogs are off in test mode.".into()));
+            self.drawer_message(Some("Cover image: file dialogs are off in test mode.".into()));
             return;
         }
         let path = if folder { crate::os_open_folder(self.hwnd) } else { crate::os_open_file(self.hwnd, crate::FILTER_MEDIA) };
@@ -2430,39 +2430,39 @@ impl App {
         }
     }
 
-    /// El archivo (o la carpeta) pasa a ser la imagen del splash y se ve en la vista previa. Lo que
-    /// la taparia (una animacion, el splash apagado, una disposicion sin imagen) deja de estar.
+    /// El archivo (o la carpeta) pasa a ser la imagen del cover y se ve en la vista previa. Lo que
+    /// la taparia (una animacion, el cover apagado, una disposicion sin imagen) deja de estar.
     fn use_media(&mut self, path: &std::path::Path) {
-        use crate::config::sections::{splash as cs, window};
+        use crate::config::sections::{cover as cs, window};
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
-        if path.is_dir() && crate::splash::media::folder(path).is_empty() {
+        if path.is_dir() && crate::cover::media::folder(path).is_empty() {
             self.drawer_message(Some(format!("{name}: no images or videos in this folder.")));
             self.render();
             return;
         }
         let p = path.to_string_lossy().into_owned();
         self.commit("", move |c| {
-            c.splash_media.source = Auto::Set(p);
-            c.splash_media.generator = Auto::Preset;
-            if c.splash.preset == cs::Preset::Off {
-                c.splash.preset = cs::Preset::Auto;
+            c.cover_media.source = Auto::Set(p);
+            c.cover_media.generator = Auto::Preset;
+            if c.cover.preset == cs::Preset::Off {
+                c.cover.preset = cs::Preset::Auto;
             }
-            if c.splash.layout == Auto::Set(cs::Layout::Info) {
-                c.splash.layout = Auto::Preset;
+            if c.cover.layout == Auto::Set(cs::Layout::Info) {
+                c.cover.layout = Auto::Preset;
             }
-            if c.splash.preset == cs::Preset::Minimal && c.splash.layout == Auto::Preset {
-                c.splash.layout = Auto::Set(cs::Layout::Left);
+            if c.cover.preset == cs::Preset::Minimal && c.cover.layout == Auto::Preset {
+                c.cover.layout = Auto::Set(cs::Layout::Left);
             }
-            c.startup.splash = window::Splash::Auto;
+            c.startup.cover = window::Cover::Auto;
             Ok(())
         });
-        if self.drawer.as_ref().is_some_and(|d| !d.on_splash()) {
-            self.set_section(Section::Splash);
+        if self.drawer.as_ref().is_some_and(|d| !d.on_cover()) {
+            self.set_section(Section::Cover);
         }
         if let Some(d) = self.drawer.as_mut() {
-            d.splash_tab = false;
+            d.cover_tab = false;
         }
-        self.drawer_message(Some(format!("The splash image is now {name}.")));
+        self.drawer_message(Some(format!("The cover image is now {name}.")));
         self.render();
     }
 
@@ -2477,8 +2477,8 @@ impl App {
                 return;
             }
         }
-        // Una imagen, un video o una carpeta: la imagen del splash.
-        if let Some(p) = paths.iter().find(|p| p.is_dir() || crate::splash::media::supported(p)) {
+        // Una imagen, un video o una carpeta: la imagen del cover.
+        if let Some(p) = paths.iter().find(|p| p.is_dir() || crate::cover::media::supported(p)) {
             self.use_media(p);
             return;
         }
@@ -2562,18 +2562,18 @@ impl App {
     /// en las demas, la general. El prompt es el que dibuja oh-my-posh con la config de ahora
     /// (`prompt_preview`, 150 ms despues del ultimo cambio); mientras no llega, uno parecido.
     ///
-    /// En Splash es la vista previa del splash. None: se ve la pestaña.
+    /// En Cover es la vista previa del cover. None: se ve la pestaña.
     pub(crate) fn sample_view(&mut self) -> Option<Shown> {
-        let splash = self.drawer.as_ref().is_some_and(|d| d.on_splash());
-        if splash {
-            let shown = if self.drawer.as_ref().is_some_and(|d| d.mode()) { self.splash_view() } else { None };
-            if let Some(v) = self.drawer.as_mut().and_then(|d| d.splash.as_mut()) {
+        let cover = self.drawer.as_ref().is_some_and(|d| d.on_cover());
+        if cover {
+            let shown = if self.drawer.as_ref().is_some_and(|d| d.mode()) { self.cover_view() } else { None };
+            if let Some(v) = self.drawer.as_mut().and_then(|d| d.cover.as_mut()) {
                 v.on = shown.is_some();
             }
             return shown;
         }
         if let Some(d) = self.drawer.as_mut() {
-            d.splash = None;
+            d.cover = None;
         }
         let (cols, rows) = (self.cols, self.rows);
         let shell = self.tab().shell.name.clone();
@@ -2610,9 +2610,9 @@ impl App {
         Some(Shown { origin: [self.grid[0], self.grid[1]], grid: [cols as u32, rows as u32], zoom: 1.0 })
     }
 
-    /// La vista previa del splash: una ventana nueva entera (del tamaño de esta), achicada a lo que
-    /// queda a la izquierda del cajon. Pide el splash si cambio algo desde el ultimo.
-    fn splash_view(&mut self) -> Option<Shown> {
+    /// La vista previa del cover: una ventana nueva entera (del tamaño de esta), achicada a lo que
+    /// queda a la izquierda del cajon. Pide el cover si cambio algo desde el ultimo.
+    fn cover_view(&mut self) -> Option<Shown> {
         let (cols, rows, grid) = (self.cols, self.rows, self.grid);
         let (g, m) = (self.geom(), self.metrics());
         let (shell, cwd) = (self.tab().shell.clone(), self.tab().cwd());
@@ -2620,23 +2620,23 @@ impl App {
         let (style, hwnd) = (self.style.clone(), self.hwnd.0 as isize);
         let pal = style.palette.clone();
         let d = self.drawer.as_mut()?;
-        let v = d.splash.get_or_insert_with(SplashView::default);
+        let v = d.cover.get_or_insert_with(CoverView::default);
 
         let key = (cfg, style, cwd, shell.profile.clone(), cols, rows);
         // Solo lo mira un cuadro cada tanto: con algo moviendose son 60 por segundo.
-        if v.looked.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) && crate::splash::fetch::chosen(&key.0) == config::sections::splash::Preset::Design {
+        if v.looked.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) && crate::cover::fetch::chosen(&key.0) == config::sections::cover::Preset::Design {
             v.looked = Some(Instant::now());
-            let stamp = crate::splash::design::find(&key.0.splash.design).map(|d| crate::splash::design::stamp(&d)).unwrap_or(0);
+            let stamp = crate::cover::design::find(&key.0.cover.design).map(|d| crate::cover::design::stamp(&d)).unwrap_or(0);
             if std::mem::replace(&mut v.stamp, stamp) != stamp {
                 v.sent = None;
             }
         }
         if v.rx.is_none() && (v.replay || v.sent.as_ref() != Some(&key)) {
             let dir = key.2.as_ref().map(std::path::PathBuf::from);
-            if let Some(want) = crate::splash::fetch::Want::new(&key.0, &key.1, &shell, dir.as_deref(), cols as u16, rows as u16) {
+            if let Some(want) = crate::cover::fetch::Want::new(&key.0, &key.1, &shell, dir.as_deref(), cols as u16, rows as u16) {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let (state, replay) = (v.state.clone(), std::mem::take(&mut v.replay));
-                let h = std::thread::Builder::new().name("splash-preview".into()).spawn(move || {
+                let h = std::thread::Builder::new().name("cover-preview".into()).spawn(move || {
                     let shot = state.lock().unwrap_or_else(|e| e.into_inner()).shoot(&want, replay);
                     let _ = tx.send(shot);
                     unsafe {
@@ -2658,14 +2658,14 @@ impl App {
                 }
             }
         }
-        let v = d.splash.as_mut()?;
+        let v = d.cover.as_mut()?;
 
         // Donde entra: entre el borde de la grilla y el cajon, con lugar abajo para lo que se avisa.
         let (pc, pr) = if v.shot.cols > 0 { (v.shot.cols as usize, v.shot.rows as usize) } else { (cols, rows) };
         let pad = (12.0 * g.s).round();
         let (x, y) = (grid[0] as f32 + pad, grid[1] as f32 + pad);
         let room_w = g.w as f32 - draw::WIDTH * g.s - pad - x;
-        let room_h = grid[3] as f32 - draw::splash_caption(v.shot.note.is_some()) * g.s - y;
+        let room_h = grid[3] as f32 - draw::cover_caption(v.shot.note.is_some()) * g.s - y;
         if room_w < 160.0 * g.s || room_h < 80.0 * g.s {
             return None;
         }
@@ -2674,7 +2674,7 @@ impl App {
         v.frame = [x, y, x + (w / zoom).round(), y + (h / zoom).round()];
 
         let now = d.prompt.clone();
-        let v = d.splash.as_mut()?;
+        let v = d.cover.as_mut()?;
         if v.emu.is_none() || v.prompt != now {
             let (tx, _rx) = std::sync::mpsc::channel();
             let shared = std::sync::Arc::new(crate::emu::Shared::new(pal));
@@ -2690,9 +2690,9 @@ impl App {
         Some(Shown { origin: [x as u32, y as u32], grid: [pc as u32, pr as u32], zoom })
     }
 
-    /// Llego un splash para la vista previa.
-    pub(crate) fn splash_arrived(&mut self) {
-        let Some(v) = self.drawer.as_mut().and_then(|d| d.splash.as_mut()) else { return };
+    /// Llego un cover para la vista previa.
+    pub(crate) fn cover_arrived(&mut self) {
+        let Some(v) = self.drawer.as_mut().and_then(|d| d.cover.as_mut()) else { return };
         match v.rx.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok(shot)) => {
                 v.rx = None;
@@ -2705,10 +2705,10 @@ impl App {
     }
 
     /// "Replay": la vista previa desde el principio.
-    fn splash_replay(&mut self) {
+    fn cover_replay(&mut self) {
         if let Some(d) = self.drawer.as_mut() {
-            d.splash_tab = false;
-            d.splash.get_or_insert_with(SplashView::default).replay = true;
+            d.cover_tab = false;
+            d.cover.get_or_insert_with(CoverView::default).replay = true;
         }
     }
 }

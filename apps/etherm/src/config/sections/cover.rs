@@ -1,9 +1,9 @@
-//! El splash (splash/): `[splash]`, `[splash.media]`, `[splash.info]`, `[[splash.effect]]` y
-//! `[[splash.module]]`.
+//! El cover (cover/): `[cover]`, `[cover.media]`, `[cover.info]`, `[[cover.effect]]` y
+//! `[[cover.module]]`.
 //!
 //! Como `[appearance] preset`: `preset` elige un punto de partida (athanor, illusi0n, fetch...) y
 //! cada opcion en `auto` sale de el; lo que se pone a mano gana. Las listas vacias (efectos y
-//! modulos) tambien son las del preset. Ver splash/presets.rs.
+//! modulos) tambien son las del preset. Ver cover/presets.rs.
 
 use crate::config::schema::{choice, settings, Auto, ItemField, Value};
 use crate::config::schemes::ColorRef;
@@ -150,7 +150,7 @@ choice! {
     }
 }
 
-/// Los efectos de `[[splash.effect]]` (splash/style.rs).
+/// Los efectos de `[[cover.effect]]` (cover/style.rs).
 pub const EFFECTS: &[(&str, &str)] = &[
     ("crt", "CRT (lines, mask, flicker)"),
     ("scanlines", "Scanlines"),
@@ -173,7 +173,7 @@ pub const EFFECTS: &[(&str, &str)] = &[
     ("pulse", "Pulse"),
 ];
 
-/// Los modulos de `[[splash.module]]` (splash/info.rs).
+/// Los modulos de `[[cover.module]]` (cover/info.rs).
 pub const MODULES: &[(&str, &str)] = &[
     ("title", "user@host"),
     ("separator", "Line"),
@@ -220,14 +220,14 @@ pub const MODULES: &[(&str, &str)] = &[
 ];
 
 settings! {
-    /// [splash]
-    pub struct Splash in splash, section Splash {
+    /// [cover]
+    pub struct Cover in cover, section Cover {
         preset: Preset = Preset::Auto, Kind::Choice(Preset::CHOICES), apply NEW_TABS,
-            "Preset", "Starting point; everything set below wins over it. Auto: no splash, unless the look is the athanor preset (then athanor's or illusi0n's, following its theme) or you set something below.", since "0.9.0";
+            "Preset", "Starting point; everything set below wins over it. Auto: no cover, unless the look is the athanor preset (then athanor's or illusi0n's, following its theme) or you set something below.", since "0.9.0";
         design: String = String::new(), Kind::Text, apply NEW_TABS,
             "Design", "With the preset Design: a folder of ~\\.config\\etherm\\designs with a design.json (texts, data, images, shaders), or the path of one. Edits to its files show in the next tab.", since "0.11.0";
         overlay: Auto<String> = Auto::Preset, Kind::Text, apply NEW_TABS,
-            "Overlay", "Shaders over the whole terminal, always moving (a pet, rain, a CRT). Auto: the ones of the design in use; a design's name: that one's, with any splash; off: none. Edits show at once.", since "0.11.0";
+            "Overlay", "Shaders over the whole terminal, always moving (a pet, rain, a CRT). Auto: the ones of the design in use; a design's name: that one's, with any cover; off: none. Edits show at once.", since "0.11.0";
         layout: Auto<Layout> = Auto::Preset, Kind::Choice(Layout::CHOICES), apply NEW_TABS,
             "Layout", "Where the image goes next to the info.", since "0.9.0";
         valign: Auto<VAlign> = Auto::Preset, Kind::Choice(VAlign::CHOICES), apply NEW_TABS,
@@ -235,19 +235,19 @@ settings! {
         gap: Auto<u16> = Auto::Preset, Kind::Int { min: 0, max: 40, step: 1, unit: "cols" }, apply NEW_TABS,
             "Gap", "Columns between the image and the info.", since "0.9.0";
         padding_top: Auto<u16> = Auto::Preset, Kind::Int { min: 0, max: 20, step: 1, unit: "rows" }, apply NEW_TABS,
-            "Top padding", "Empty rows above the splash.", since "0.9.0";
+            "Top padding", "Empty rows above the cover.", since "0.9.0";
         padding_left: Auto<u16> = Auto::Preset, Kind::Int { min: 0, max: 40, step: 1, unit: "cols" }, apply NEW_TABS,
-            "Left padding", "Empty columns before the splash.", since "0.9.0";
+            "Left padding", "Empty columns before the cover.", since "0.9.0";
         tabs: Tabs = Tabs::First, Kind::Choice(Tabs::CHOICES), apply NEW_TABS,
             "Show in", "The first tab of each window, or every new tab.", since "0.9.0";
         shells: Vec<String> = vec!["pwsh".to_string(), "powershell".to_string()], Kind::Text, apply NEW_TABS,
-            "Shells", "Profiles that get the splash (pwsh, powershell, bash, wsl, cmd or a profile id). Empty: all.", since "0.9.0";
+            "Shells", "Profiles that get the cover (pwsh, powershell, bash, wsl, cmd or a profile id). Empty: all.", since "0.9.0";
         keep_on_clear: bool = true, Kind::Bool, apply NONE,
-            "Keep on clear", "Clearing the screen (clear, cls, Ctrl+L) removes the commands and their output, not the splash: it stays at the top, still moving, with the prompt below it as in a new tab.", since "0.14.0";
+            "Keep on clear", "Clearing the screen (clear, cls, Ctrl+L) removes the commands and their output, not the cover: it stays at the top, still moving, with the prompt below it as in a new tab.", since "0.14.0";
     }
 
-    /// [splash.media]
-    pub struct SplashMedia in splash_media as "splash.media", section Splash {
+    /// [cover.media]
+    pub struct CoverMedia in cover_media as "cover.media", section Cover {
         source: Auto<String> = Auto::Preset, Kind::Path, apply NEW_TABS,
             "Image", "A PNG, JPEG, GIF, WebP, MP4, WebM, MOV or .six file, or a folder (one of its files each time). ~ and %VARS% work.", since "0.9.0";
         generator: Auto<Generator> = Auto::Preset, Kind::Choice(Generator::CHOICES), apply NEW_TABS,
@@ -296,8 +296,8 @@ settings! {
             "Frame rate", "For generated animations and for still images with moving effects.", since "0.9.0";
     }
 
-    /// [[splash.effect]]
-    pub struct SplashEffects in splash_effects as "splash", section Splash {
+    /// [[cover.effect]]
+    pub struct CoverEffects in cover_effects as "cover", section Cover {
         effect: Value = Value::List(Vec::new()), Kind::Items(&[
             ItemField { key: "name", label: "Effect", kind: Kind::Choice(EFFECTS), default: "\"scanlines\"" },
             ItemField { key: "strength", label: "Strength", kind: Kind::Float { min: 0.0, max: 1.0, step: 0.05, unit: "" }, default: "0.5" },
@@ -306,8 +306,8 @@ settings! {
             "Effects", "Effects on the image, applied in order. Empty: the preset's.", since "0.9.0";
     }
 
-    /// [splash.info]
-    pub struct SplashInfo in splash_info as "splash.info", section Splash {
+    /// [cover.info]
+    pub struct CoverInfo in cover_info as "cover.info", section Cover {
         separator: Auto<String> = Auto::Preset, Kind::Text, apply NEW_TABS,
             "Separator", "Between key and value.", since "0.9.0";
         key_width: Auto<u16> = Auto::Preset, Kind::Int { min: 0, max: 40, step: 1, unit: "cols" }, apply NEW_TABS,
@@ -336,8 +336,8 @@ settings! {
             "Bar characters", "Filled then empty, like █░ or ■·.", since "0.9.0";
     }
 
-    /// [[splash.module]]
-    pub struct SplashModules in splash_modules as "splash", section Splash {
+    /// [[cover.module]]
+    pub struct CoverModules in cover_modules as "cover", section Cover {
         module: Value = Value::List(Vec::new()), Kind::Items(&[
             ItemField { key: "type", label: "Module", kind: Kind::Choice(MODULES), default: "\"os\"" },
             ItemField { key: "key", label: "Key", kind: Kind::Text, default: "''" },

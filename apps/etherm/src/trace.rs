@@ -3,7 +3,7 @@
 //! parte del arranque se lleva el tiempo (ver docs/etherm-perf.md).
 //!
 //! Ademas mira la grilla: cada texto de `ETHERM_TRACE_WATCH` (`nombre=texto;...`; por defecto el
-//! splash, el prompt y la `x` que tipea el banco) anota `<nombre>-fed` cuando entra en la
+//! cover, el prompt y la `x` que tipea el banco) anota `<nombre>-fed` cuando entra en la
 //! emulacion y `<nombre>-shown` cuando se presenta el primer cuadro que lo contiene.
 //!
 //! Sin la variable no hace nada: `on()` es una lectura de un `OnceLock`.
@@ -32,7 +32,7 @@ struct Trace {
 static T: OnceLock<Trace> = OnceLock::new();
 
 fn watch_spec() -> Vec<(String, String)> {
-    let spec = std::env::var("ETHERM_TRACE_WATCH").unwrap_or_else(|_| "splash=The card of the day;prompt=\u{276F} ;echo=\u{276F} x".into());
+    let spec = std::env::var("ETHERM_TRACE_WATCH").unwrap_or_else(|_| "cover=The card of the day;prompt=\u{276F} ;echo=\u{276F} x".into());
     spec.split(';').filter_map(|p| p.split_once('=')).map(|(n, t)| (n.to_string(), t.to_string())).collect()
 }
 
