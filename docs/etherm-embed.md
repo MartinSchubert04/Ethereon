@@ -203,7 +203,8 @@ orphan, which gets a new pane window).
 7. Chords: Ethereon's format (`Ctrl+Shift+T`, `Ctrl+,`, `Win+…`) or Etherm's; exact modifiers;
    `key.chord` is the string as sent, except `…+Arrows`, which reports the arrow pressed. Bad
    chords → one `error` (no id); the valid ones still apply. Do **not** list Ctrl+, / Ctrl+C /
-   Ctrl+V / Ctrl+F / Ctrl+Shift+P (Etherm's own). Etherm's tab actions (new tab, close tab,
+   Ctrl+V / Ctrl+F / Ctrl+Shift+P (Etherm's own), nor Ctrl+Shift+S (Etherm's live settings; no
+   Ethereon action uses it by default). Etherm's tab actions (new tab, close tab,
    next tab, go to tab, new window) do nothing inside a pane: their chords go to the shell unless
    Ethereon lists them.
 8. Errors from ops on unknown panes: `error {id, message: "no pane N"}`.

@@ -51,6 +51,9 @@ pub enum Action {
     Send(String),
     /// El cajon de settings (Ctrl+,).
     Settings,
+    /// Settings sobre la pestaña de ahora (Ctrl+Shift+S): en "This tab", sin muestra ni vista previa
+    /// del cover; cada cambio se ve en la terminal de verdad.
+    SettingsLive,
     /// La paleta de comandos (Ctrl+Shift+P).
     Palette,
     /// Pestaña nueva con ese perfil (`new_tab:ubuntu`).
@@ -65,7 +68,7 @@ impl Action {
     /// Vale aunque la shell haya terminado o la busqueda este abierta (las de las pestañas y las
     /// de las pantallas de Etherm).
     pub fn anywhere(&self) -> bool {
-        matches!(self, Action::NewTab | Action::CloseTab | Action::NextTab | Action::PrevTab | Action::GoToTab(_) | Action::LastTab | Action::Settings | Action::Palette | Action::NewTabProfile(_))
+        matches!(self, Action::NewTab | Action::CloseTab | Action::NextTab | Action::PrevTab | Action::GoToTab(_) | Action::LastTab | Action::Settings | Action::SettingsLive | Action::Palette | Action::NewTabProfile(_))
     }
 
     /// El nombre en `[keys]` (`"ctrl+shift+t" = "new_tab"`).
@@ -153,8 +156,9 @@ pub fn unescape(s: &str) -> String {
 }
 
 /// Las acciones con nombre, en el orden de la pagina Keys de settings.
-const LABELS: [(Action, &str); 26] = [
+const LABELS: [(Action, &str); 27] = [
     (Action::Settings, "Settings"),
+    (Action::SettingsLive, "Settings on this tab, live"),
     (Action::Palette, "Command palette"),
     (Action::NewTab, "New tab"),
     (Action::CloseTab, "Close tab"),
@@ -188,8 +192,9 @@ pub fn actions() -> impl Iterator<Item = Action> {
 }
 
 /// Las acciones sin parametro y su nombre.
-const ACTIONS: [(&str, Action); 26] = [
+const ACTIONS: [(&str, Action); 27] = [
     ("settings", Action::Settings),
+    ("settings_live", Action::SettingsLive),
     ("palette", Action::Palette),
     ("new_tab", Action::NewTab),
     ("close_tab", Action::CloseTab),
@@ -458,6 +463,9 @@ fn defaults() -> Vec<Binding> {
         // Las pantallas de Etherm: Ctrl+, y Ctrl+Shift+P (como VS Code y Windows Terminal).
         tab(0xBC, false, Action::Settings),
         tab(0x50, true, Action::Palette),
+        // Ctrl Shift S: settings sobre esta pestaña. Sin el protocolo de kitty ni win32-input, la
+        // shell recibe lo mismo que con Ctrl S (0x13), que sigue yendo a la shell.
+        tab(0x53, true, Action::SettingsLive),
         // Paquete C: Ctrl Shift Space, modo pistas (como Quick Select de WezTerm).
         ctrl(input::VK_SPACE, Some(true), Action::Hints),
     ]);
@@ -585,6 +593,7 @@ impl App {
                 self.write(&b);
             }
             Action::Settings => self.settings_toggle(None),
+            Action::SettingsLive => self.settings_live_toggle(),
             Action::Palette => self.palette_open(),
             Action::NewTabProfile(p) => self.new_tab_profile(p),
             Action::Unbound => return false,
@@ -625,6 +634,9 @@ mod tests {
         assert_eq!(Action::parse("go_to_tab_3"), Some(Action::GoToTab(2)));
         assert_eq!(f(0xBC, m(true, false, false), true), Some(Action::Settings));
         assert_eq!(f(0x50, m(true, true, false), true), Some(Action::Palette));
+        assert_eq!(f(0x53, m(true, true, false), true), Some(Action::SettingsLive));
+        assert_eq!(f(0x53, m(true, false, false), false), None); // Ctrl S: a la shell
+        assert_eq!(f(0x53, m(true, true, true), true), None);
         assert_eq!(f(input::VK_SPACE, m(true, true, false), false), Some(Action::Hints));
         assert_eq!(f(input::VK_SPACE, m(true, false, false), false), None); // Ctrl Space: a la shell
         // Ninguna de las de siempre tapa a otra (misma tecla y Ctrl, Shift y Alt compatibles).

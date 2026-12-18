@@ -1158,8 +1158,8 @@ impl App {
             return Some(!chary && self.palette_key(vk, m));
         }
         let d = self.drawer.as_ref().filter(|d| d.focused)?;
-        // Los atajos de settings y de la paleta valen igual (Ctrl+, cierra).
-        if let Some(a @ (keys::Action::Settings | keys::Action::Palette)) = self.keymap.find(vk, m, true).cloned() {
+        // Los atajos de settings y de la paleta valen igual (Ctrl+, y Ctrl+Shift+S cierran).
+        if let Some(a @ (keys::Action::Settings | keys::Action::SettingsLive | keys::Action::Palette)) = self.keymap.find(vk, m, true).cloned() {
             if d.record.is_none() {
                 return Some(self.run_action(&a));
             }

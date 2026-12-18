@@ -116,6 +116,7 @@ cover check for `Etherm` to pick the athanor theme and show the engraving with S
 | Ctrl click | Open the link under the mouse (it is underlined on hover) |
 | Double / triple click | Select a word / a line; Shift click extends |
 | Ctrl , | Settings (also in the ≡ menu) |
+| Ctrl Shift S | Settings over the tab you're on, live: the drawer opens in "This tab" on every page, Cover included (no Sample, no cover preview, no Replay), so each change shows on the real terminal. Ctrl Shift S again, Esc or × closes it; changes are saved as usual. Does nothing in a settings-only window or tab. Ctrl S (no Shift) still goes to the shell: without the kitty or win32-input keyboard protocols the shell can't tell the two apart anyway |
 | Ctrl Shift P | Command palette |
 | F2 (held), or holding Compare | With Settings open: show the tab as it was when Settings opened |
 
@@ -143,6 +144,9 @@ there is no Save button.
 - **Cover page**: instead of Sample it has **Preview**, on as soon as you open the page: a whole new
   window, shrunk to fit left of the drawer, with the cover and the prompt. See
   [Preview](#preview).
+- **Ctrl+Shift+S** opens the same drawer over the tab in **This tab** on every page, Cover included,
+  for editing what you see right now (font, colors, cursor, padding, cover, overlay) on the real
+  terminal. Sample and Preview are still there if you click them.
 - **This tab / Sample**: Sample replaces the grid with sample output (ls, git diff, logs, the 256
   colors, text styles, box drawing, icons) to judge a scheme or a font.
 - **Compare**: hold F2 or the Compare button to see the tab as it was before.
@@ -538,7 +542,7 @@ style changes: only the style is redone, the file is not opened again.
 - **Replay** (below the preview, and as a row) plays it from the start, like opening another window: the
   next engraving with athanor, the next file of a folder. It doesn't touch athanor's playlist.
 - Below the preview: the size of the window it shows and, if nothing would show, why.
-- **This tab** shows the terminal again.
+- **This tab** shows the terminal again. Settings opened with Ctrl+Shift+S starts here, with no preview.
 
 ### The image (`[cover.media]`)
 
