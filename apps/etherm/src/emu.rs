@@ -395,6 +395,9 @@ pub struct Emu {
     /// Paquete D (`shell::reapply`): PowerShell espera un comando (llego OSC 133;B y despues ni A, C
     /// ni D; `App::write` lo baja al mandar Enter).
     pub at_prompt: bool,
+    /// Cuantas columnas se corrio el ultimo splash de un diseño para quedar centrado (OSC
+    /// 9271;shift, ver splash/design.rs): el overlay del diseño corre `Grid.x` lo mismo.
+    pub splash_shift: u16,
 }
 
 /// Tamano de la grilla para `Term::new` y `resize`.
@@ -443,6 +446,7 @@ impl Emu {
             seen_at: 0,
             fired: Vec::new(),
             at_prompt: false,
+            splash_shift: 0,
         }
     }
 
@@ -614,7 +618,7 @@ impl Emu {
     }
 
     fn feed_inner(&mut self, bytes: &[u8], cmd: &mut Cmd) {
-        let Emu { term, parser, scan, images, cwd, marking, feeds, at_prompt, .. } = self;
+        let Emu { term, parser, scan, images, cwd, marking, feeds, at_prompt, splash_shift, .. } = self;
         *feeds += 1;
         let n = bytes.len();
         let mut start = 0usize; // comienzo de lo que todavia no se le paso al parser
@@ -763,6 +767,9 @@ impl Emu {
                                 osc(term, cwd, marking, cmd, &scan.osc);
                                 live_osc(term, images, &scan.osc);
                                 prompt_state(at_prompt, &scan.osc);
+                                if let Some(n) = crate::splash::live::parse_shift(&scan.osc) {
+                                    *splash_shift = n;
+                                }
                                 scan.st = St::Ground;
                             } else {
                                 scan.st = St::OscEsc;
@@ -779,6 +786,9 @@ impl Emu {
                     osc(term, cwd, marking, cmd, &scan.osc);
                     live_osc(term, images, &scan.osc);
                     prompt_state(at_prompt, &scan.osc);
+                    if let Some(n) = crate::splash::live::parse_shift(&scan.osc) {
+                        *splash_shift = n;
+                    }
                     scan.st = St::Ground;
                 }
             }

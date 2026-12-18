@@ -39,6 +39,17 @@ pub fn chosen(cfg: &Config) -> std::result::Result<Option<PathBuf>, String> {
     design::find(name).map(Some).ok_or_else(|| format!("Overlay: no design {name:?}."))
 }
 
+/// El overlay es el del diseño del splash (el suyo, `auto`, o el mismo por nombre): ve la grilla
+/// corrida como el splash centrado (`Renderer::place_over`). Otro (una mascota con cualquier splash),
+/// la grilla entera.
+pub fn with_splash(cfg: &Config) -> bool {
+    super::fetch::chosen(cfg) == cs::Preset::Design
+        && match &cfg.splash.overlay {
+            Auto::Preset => true,
+            Auto::Set(s) => s.trim() == cfg.splash.design.trim(),
+        }
+}
+
 /// El shader de pantalla y el de `update`, a la vez (sin cache, cada uno tarda segundos).
 pub fn compile(l: &OverlayLayer) -> std::result::Result<(Vec<u8>, Option<Vec<u8>>), String> {
     const MAIN: &str = "float4 etherm_main(float4 p : SV_Position) : SV_Target { return overlay(p.xy); }";

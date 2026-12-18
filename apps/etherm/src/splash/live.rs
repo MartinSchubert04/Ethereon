@@ -419,6 +419,18 @@ pub fn osc(id: u32) -> String {
 
 pub const OSC: u32 = 9271;
 
+/// La secuencia que dice cuantas columnas se corrio el splash de un diseño para quedar centrado (la
+/// guarda emu.rs para el overlay; cualquier otra terminal la ignora).
+pub fn shift_osc(cols: u16) -> String {
+    format!("\x1b]{OSC};shift;{cols}\x07")
+}
+
+/// Si el OSC es el del corrimiento del splash: cuantas columnas.
+pub fn parse_shift(osc: &[u8]) -> Option<u16> {
+    let s = std::str::from_utf8(osc).ok()?;
+    s.strip_prefix("9271;shift;")?.trim_end_matches('\x1b').parse().ok()
+}
+
 /// Si el OSC es el de una imagen viva: su numero.
 pub fn parse_osc(osc: &[u8]) -> Option<u32> {
     let s = std::str::from_utf8(osc).ok()?;

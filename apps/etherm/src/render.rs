@@ -1031,14 +1031,18 @@ impl Renderer {
         Ok(true)
     }
 
-    /// Le dice al overlay donde quedaron la grilla y el cursor del ultimo `view::build`.
-    pub fn place_over(&mut self, c: &Consts, scale: f32) {
+    /// Le dice al overlay donde quedaron la grilla y el cursor del ultimo `view::build`. `shift`: las
+    /// columnas que se corrio el splash del diseño para quedar centrado (splash/design.rs); el overlay
+    /// ve la grilla empezar ahi, asi lo que busca en la columna 1 lo encuentra.
+    pub fn place_over(&mut self, c: &Consts, scale: f32, shift: u16) {
         // La vista previa de settings va achicada.
         let z = if c.zoom > 0.0 { c.zoom } else { 1.0 };
         let cell = [c.cell[0] as f32 * z, c.cell[1] as f32 * z];
         let (x, y) = (c.origin[0] as f32, c.origin[1] as f32);
         let cursor = self.cursor_cell.map(|(col, row, wide)| [x + col as f32 * cell[0], y + row as f32 * cell[1], cell[0] * if wide { 2.0 } else { 1.0 }, cell[1]]);
-        self.over.place([x, y, x + c.grid[0] as f32 * cell[0], y + c.grid[1] as f32 * cell[1]], cell, scale, cursor);
+        let right = x + c.grid[0] as f32 * cell[0];
+        let left = (x + shift as f32 * cell[0]).min(right - cell[0]).max(x);
+        self.over.place([left, y, right, y + c.grid[1] as f32 * cell[1]], cell, scale, cursor);
     }
 
     /// Sin ventana: el tamaño de lo que se dibuja.

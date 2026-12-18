@@ -240,7 +240,7 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
             scroll_color: pal.dim,
             ..Default::default()
         };
-        r.place_over(&consts, 1.0);
+        r.place_over(&consts, 1.0, emu.splash_shift);
         // El overlay, cuadro por cuadro hasta ese segundo (lo que recuerda depende de eso).
         while r.over.active() && clock + 1.0 / 30.0 < t {
             clock += 1.0 / 30.0;

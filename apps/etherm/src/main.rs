@@ -452,13 +452,14 @@ impl App {
         let pal = self.style.palette.clone();
         // "Sample" o la vista previa del splash de settings en vez de la pestaña.
         let shown = self.sample_view();
-        let (history, offset) = if let (Some(_), Some((emu, v))) = (&shown, self.drawer.as_mut().and_then(|d| d.grid_shown())) {
+        // `shift`: cuanto se corrio el splash del diseño para quedar centrado (para su overlay).
+        let (history, offset, shift) = if let (Some(_), Some((emu, v))) = (&shown, self.drawer.as_mut().and_then(|d| d.grid_shown())) {
             view::build(emu, &mut self.renderer, v, &pal, &mut self.cells);
             if self.renderer.atlas_full {
                 self.renderer.clear_glyphs();
                 view::build(emu, &mut self.renderer, v, &pal, &mut self.cells);
             }
-            (0, 0)
+            (0, 0, emu.splash_shift)
         } else {
             let t = &mut self.tabs[self.active];
             let mut emu = t.emu.lock().unwrap();
@@ -472,7 +473,7 @@ impl App {
                 view::build(&mut emu, &mut self.renderer, &mut t.v, &pal, &mut self.cells);
             }
             self.renderer.over.prompt(emu.at_prompt);
-            (emu.term.grid().history_size(), emu.term.grid().display_offset())
+            (emu.term.grid().history_size(), emu.term.grid().display_offset(), emu.splash_shift)
         };
         self.after_output();
         self.live_at = self.renderer.live_due.map(|d| Instant::now() + d);
@@ -541,7 +542,8 @@ impl App {
         }
 
         self.last_consts = Some(consts);
-        self.renderer.place_over(&consts, self.dpi as f32 / 96.0);
+        let shift = if splash::overlay::with_splash(&self.cfg) { shift } else { 0 };
+        self.renderer.place_over(&consts, self.dpi as f32 / 96.0, shift);
         let drawn = self.renderer.draw(&self.cells, &consts, &self.quads);
         if drawn.is_ok() {
             trace::frame_presented();

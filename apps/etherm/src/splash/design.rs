@@ -566,6 +566,7 @@ pub fn build(d: &Design, ctx: &Ctx, cols: u16, rows: u16, art: &mut Art) -> Buil
     let min = sp.size("min").unwrap_or([20, 5]);
     let min = (min[0] as u16, min[1] as u16);
     let cursor = sp.int("cursor", 0, 0, 1000);
+    let center = sp.flag("center", true);
     let layers = sp.want("layers", "a list", J::as_array).map(Vec::as_slice).unwrap_or_default();
     sp.done();
 
@@ -573,8 +574,10 @@ pub fn build(d: &Design, ctx: &Ctx, cols: u16, rows: u16, art: &mut Art) -> Buil
     let fits = cols >= min.0 && rows >= min.1;
     let data = Data { ctx, seen: RefCell::new(HashMap::new()) };
     let color = |n: &str| d.color_named(n);
-    let mut text = String::new();
-    let mut images: Vec<(i64, i64, u32)> = Vec::new();
+    // Lo que va en la pantalla, antes de centrarlo: (fila, columna, estilo, texto) e imagenes (fila,
+    // columna, ancho, numero).
+    let mut lines: Vec<(i64, i64, String, String)> = Vec::new();
+    let mut images: Vec<(i64, i64, i64, u32)> = Vec::new();
     let mut bottom = 0i64;
     for (i, l) in layers.iter().enumerate() {
         let at = format!("splash.layers[{i}]");
@@ -731,7 +734,7 @@ pub fn build(d: &Design, ctx: &Ctx, cols: u16, rows: u16, art: &mut Art) -> Buil
                         // Un archivo solo ocupa lo que mide: centrado en su lugar.
                         Some(l) => {
                             bottom = bottom.max(r + ih - 1);
-                            images.push((r + (ih - l.rows as i64).max(0) / 2, c + (iw - l.cols as i64).max(0) / 2, l.id));
+                            images.push((r + (ih - l.rows as i64).max(0) / 2, c + (iw - l.cols as i64).max(0) / 2, l.cols as i64, l.id));
                         }
                         None => o.issue("image", "could not be read", false),
                     }
@@ -760,18 +763,47 @@ pub fn build(d: &Design, ctx: &Ctx, cols: u16, rows: u16, art: &mut Art) -> Buil
             if row < 1 || row > h || col < 1 || col > w {
                 continue;
             }
-            let l = fetch::clip(l, (w - col + 1) as usize);
-            let _ = write!(text, "\x1b[{row};{col}H{base}{l}\x1b[0m");
+            lines.push((row, col, base.clone(), l.clone()));
             bottom = bottom.max(row);
         }
     }
+    // En una ventana mas ancha que el diseño, todo junto al centro (ver `shift`).
+    let spans = lines.iter().map(|(_, c, _, l)| (*c, columns(l) as i64)).chain(images.iter().map(|&(_, c, n, _)| (c, n)));
+    let dx = if center { shift(spans, w) } else { 0 };
+    let mut text = String::new();
+    // Cuanto se corrio, para el overlay del diseño (emu.rs, `splash_shift`): siempre, tambien 0.
+    text.push_str(&live::shift_osc(dx as u16));
+    for (row, col, base, l) in &lines {
+        let col = col + dx;
+        let l = fetch::clip(l, (w - col + 1).max(0) as usize);
+        let _ = write!(text, "\x1b[{row};{col}H{base}{l}\x1b[0m");
+    }
     let mut bytes = text.into_bytes();
-    for (r, c, id) in images {
-        bytes.extend_from_slice(format!("\x1b[{r};{c}H{}", live::osc(id)).as_bytes());
+    for (r, c, _, id) in images {
+        bytes.extend_from_slice(format!("\x1b[{r};{}H{}", c + dx, live::osc(id)).as_bytes());
     }
     let end = if cursor > 0 { cursor } else { bottom + 2 };
     bytes.extend_from_slice(format!("\x1b[{};1H", end.clamp(1, h.max(1))).as_bytes());
     Built { bytes: (fits && bottom > 0).then_some(bytes), issues: issues.into_inner(), min }
+}
+
+/// Cuantas columnas correr el splash para centrarlo en `w`: lo que sobra a la derecha de lo que ocupa
+/// (`spans`: columna y ancho de cada cosa), repartido a los dos lados. Lo que ya llega al borde (algo
+/// puesto con `at` negativo o 0, una imagen de todo el ancho) no se corre.
+///
+/// Las celdas del principio de cada fila que usan los shaders para ubicar el dibujo (`{##1a17NN}`)
+/// se corren con el resto: el overlay del diseño ve `Grid.x` corrido lo mismo (render.rs,
+/// `place_over`), asi lo que busca en la columna 1 sigue estando ahi.
+fn shift(spans: impl Iterator<Item = (i64, i64)>, w: i64) -> i64 {
+    let (mut left, mut right) = (i64::MAX, 0);
+    for (c, n) in spans {
+        left = left.min(c);
+        right = right.max(c + n.max(1) - 1);
+    }
+    if right == 0 {
+        return 0;
+    }
+    ((w - right) - (left - 1)).max(0) / 2
 }
 
 /// El ancho de una fila, contando los saltos (`ESC [ n C`) de los costados de una caja.
@@ -921,6 +953,38 @@ mod tests {
         assert!(s.contains("\x1b[4;39H") && s.contains("\x1b[5;41H"), "{s:?}");
         assert!(!s.contains("only wide"));
         assert!(s.ends_with("\x1b[24;1H"));
+    }
+
+    #[test]
+    fn centers_in_a_wide_window() {
+        // Una marca en la columna 1 y un panel de la 11 a la 30: en 50 columnas sobran 20, 10 a cada lado.
+        let j = r##"{"splash": {"layers": [{"at": [1, 1], "text": "{##1a1701}█"}, {"at": [11, 2], "text": "12345678901234567890"}]}}"##;
+        let (s, i) = built("center", j, 50, 10);
+        assert!(i.is_empty(), "{i:?}");
+        assert!(s.starts_with(&crate::splash::live::shift_osc(10)), "{s:?}");
+        assert!(s.contains("\x1b[1;11H") && s.contains("\x1b[2;21H"), "{s:?}");
+        // Justo del ancho: no se corre (y lo dice, para el overlay).
+        let (s, _) = built("center-fits", j, 30, 10);
+        assert!(s.starts_with(&crate::splash::live::shift_osc(0)) && s.contains("\x1b[1;1H"), "{s:?}");
+        // `"center": false`: a la izquierda.
+        let j = r##"{"splash": {"center": false, "layers": [{"at": [1, 1], "text": "x"}]}}"##;
+        let (s, i) = built("center-off", j, 50, 10);
+        assert!(i.is_empty(), "{i:?}");
+        assert!(s.contains("\x1b[1;1H"), "{s:?}");
+        // Lo que llega al borde derecho no se mueve.
+        let (s, _) = built("center-edge", r##"{"splash": {"layers": [{"at": [1, 1], "text": "a"}, {"at": [-1, 2], "text": "z"}]}}"##, 50, 10);
+        assert!(s.contains("\x1b[1;1H") && s.contains("\x1b[2;50H"), "{s:?}");
+    }
+
+    #[test]
+    fn the_emulator_keeps_the_shift() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let l = crate::emu::Listener { tx, shared: std::sync::Arc::new(crate::emu::Shared::new(pal())) };
+        let mut e = crate::emu::Emu::new(40, 5, l);
+        e.feed(crate::splash::live::shift_osc(7).as_bytes());
+        assert_eq!(e.splash_shift, 7);
+        e.feed(b"\x1b]9271;shift;0\x1b\\");
+        assert_eq!(e.splash_shift, 0);
     }
 
     #[test]

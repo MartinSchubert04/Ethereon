@@ -67,7 +67,10 @@ instead of the splash.
 ### `splash`
 
 `min` is the smallest window (columns, rows) that shows it. `cursor` is the row where the shell starts
-(by default, two below the last thing drawn). `layers` are drawn in order; every layer takes:
+(by default, two below the last thing drawn). In a window wider than what the layers take, the whole
+splash moves right to sit in the center (`"center": false` keeps it at the left); something that already
+reaches the right edge (an `at` of -1 or 0, a full-width image) keeps it where it is. `layers` are drawn
+in order; every layer takes:
 
 | Key | |
 |---|---|
@@ -79,7 +82,7 @@ instead of the splash.
 | Type | Keys |
 |---|---|
 | `text` | `text` (a line or a list) or `file`; `width` (cuts), `wrap`, `lines` (at most) |
-| `big` | `text`: digits and `:`, 9 rows tall |
+| `big` | `text`: digits and `:`, 9 rows tall (7 of ink, all digits the same width) |
 | `sigil` | The host's sigil, 14x7 |
 | `bar` | `value`: `memory`, `disk`, `battery`, `sun`, `moon`, `day`; `width`, `chars` (`"█░"`), `rest` (color) |
 | `line` | `dir`: `down` / `across`; `length` (0: to the edge), `char` |
@@ -161,7 +164,7 @@ float4 overlay(float2 px) {          // every pixel of the window, premultiplied
 | `term(px)` | The terminal at that pixel. Reading it elsewhere bends the picture (CRT, waves) |
 | `behind(c, px)` | `c` behind the text, with a clear edge around the letters. **Use it for anything that moves**: the text has to stay readable |
 | `over(c, under)`, `ink(px)` | `c` on top; how much is written there |
-| `Grid`, `Cell`, `Scale` | The text area (left, top, right, bottom), a cell's size, 1 = 96 dpi: multiply sizes by it |
+| `Grid`, `Cell`, `Scale` | The text area (left, top, right, bottom), a cell's size, 1 = 96 dpi: multiply sizes by it. With its own design's splash centered, `Grid.x` is where the splash's column 1 went |
 | `Cursor`, `CursorPrev`, `CursorTime` | x, y, width, height; where it was; seconds since it moved |
 | `KeyTime`, `Focus` | Seconds since the last key; 1 with the focus |
 | `Mouse` | x, y, seconds since it moved, 1 while pressed |
