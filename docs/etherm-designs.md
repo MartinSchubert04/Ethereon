@@ -18,24 +18,34 @@ This is also the guide for an agent asked to "make me a cover / a pet / an effec
 [cover]
 preset = "design"
 design = "ethereon"      # a folder of designs, or the path of one
-overlay = "auto"         # auto: the design's own. A design's name: that one's, with any cover. off
+overlay = "auto"         # auto: the design's own. A design's name: that one's instead (the design's art is gone). off
 render = ""              # the design's default mode; see "Render modes"
+
+[live]
+overlay = "gloamwater"   # always alive over the whole terminal, on top of the cover's; see "Live overlays"
 ```
 
 [`apps/etherm/designs/ethereon`](../apps/etherm/designs/ethereon) is a complete example: engravings that
 turn to dust, the clock and the machine's data, and a cat.
-[`apps/etherm/designs/mascot`](../apps/etherm/designs/mascot) is only an overlay: any sheet of sprites, living in
-the terminal ([below](#a-mascot-without-writing-a-shader)).
+[`apps/etherm/designs/mascot`](../apps/etherm/designs/mascot) is only an overlay, meant as a live one: any sheet of
+sprites, living in the terminal ([below](#a-mascot-without-writing-a-shader)).
 [`apps/etherm/designs/music`](../apps/etherm/designs/music) shows what the PC is playing ([Sound](#sound)).
 
 ## Checking one without opening a window
 
 ```powershell
 etherm --check-design <name or folder> --size 164x46 --at 0,14.5,15.5,40 --out C:\some\folder [--render hd]
+  [--live <name>] [--output <lines>]
 ```
 
 `--render` checks and draws one mode ([Render modes](#render-modes)); the pictures take its name. Without it, the
 default mode is drawn and the others are read too: their problems end in `(render <mode>)`.
+
+`--live <name>` puts another design on top as the live overlay ([Live overlays](#live-overlays)), as a tab with
+`[live] overlay = "<name>"` would; its problems start with `live:` and the pictures are named
+`<design>+<live>-<t>s.png`. `--output <lines>` writes that many lines of a listing after the prompt, as a command
+would, followed by a new prompt: with more lines than the cover leaves free, the cover scrolls away and the
+picture shows what stays (the live overlay, or the cover's overlay over plain output).
 
 It prints every problem of the JSON and the shaders with its place (`cover.layers[3].color`,
 `cat.hlsl(41,12)`), draws the terminal at each second of `--at` with the real renderer (cover, a prompt
@@ -66,11 +76,14 @@ memory per design: make them only as big as they are drawn.
   "about": "One line",
   "colors": { "ink": ["athanor:barfg", "#BAA67F"], "hot": "accent" },
   "cover": { "min": [120, 43], "cursor": 42, "layers": [] },
-  "overlay": { "shader": "cat.hlsl" }
+  "overlay": { "shader": "cat.hlsl" },
+  "live": false
 }
 ```
 
-Unknown keys are warnings (keys that start with `$` or `_` are notes). Errors are shown in the tab
+`"live": true` says the design is meant as a live overlay (an effect for any cover, see
+[Live overlays](#live-overlays)): Settings lists it first in Live overlay, and marks it in Overlay as meant for the
+other row. It changes nothing else. Unknown keys are warnings (keys that start with `$` or `_` are notes). Errors are shown in the tab
 instead of the cover.
 
 **Colors**: `#rrggbb`, `fg`, `bg`, `accent`, `dim`, `cursor`, `ansi:3`, `green`, `bright-blue`, a name from
@@ -207,11 +220,47 @@ pixels. It writes `Next[i]`; `overlay` reads the same as `State[i]`:
 }
 ```
 
+### Live overlays
+
+`[cover] overlay` decides which design draws over the terminal **in place of** the cover design's own overlay. A
+design that is only an effect (a pet, a sea behind the text, caret trails) put there takes the place of the
+cover's art. `[live] overlay` (Settings → Cover → Live overlay) runs one more design **alongside** it, over the
+whole terminal, all the time, with any cover or none.
+
+| | Cover's overlay | Live overlay |
+|---|---|---|
+| Which design | `[cover] overlay` (`auto`: the cover design's) | `[live] overlay` (empty: none) |
+| Order | First, over the terminal | Second, over what the first left |
+| `Grid` | Shifted with the centered cover (see `Grid` above) | The whole text area |
+| Render modes | `[cover] render`, `[cover.render_by_design]` | Never: always its default mode |
+| `State`, images, params, `fps`, `Time` | Its own | Its own |
+| `Mouse`, `Cursor`, `KeyTime`, `Shell`, `Focus`, sound | The same for both | The same for both |
+
+**Draw order.** The cover's overlay draws first and the live one reads its result as `term(px)`. So `behind(c,
+px)` in a live overlay keeps the cover's art in front, as it keeps the letters (`ink` is anything that is not the
+background), and `over(c, term(px))` paints over both. When the cover scrolls away the cover's overlay finds no
+marker cells and draws nothing, and the live one goes on over plain output.
+
+**Frames.** The tab draws at the rate of the faster of the two, not at the sum: when it is one's turn, the other also
+draws if less than 40% of its own period is left. A frame that is not the cover overlay's turn reuses what it drew
+last (it is kept in a texture), and a frame that is not the live overlay's turn redraws it over the new picture
+below with the same `Time`, `Delta` 0 and no `update`, so it does not move. With `"unfocused": "pause"`, each
+pauses on its own; a window that is covered or minimized pauses both. Terminal output redraws both, as it always did.
+
+The second overlay costs one more pass over the window: measured with `--check-design gargantua --live <name>`
+at 164x46 on an RTX 5070 (median of 5 runs, per frame), gargantua alone 1.19 ms, with a live overlay that only
+returns `term(px)` 1.26 ms, with `afterlight` 1.20 ms and with `gloamwater` 1.31 ms (1.23 ms alone).
+
+The same design in both is drawn once. A design meant as a live overlay should draw behind text with `behind`,
+keep `fps` as low as it looks right, and say `"live": true`.
+
 ### Render modes
 
 One drawing can be shown in several ways: a realistic render of a ship and the same ship in dots, a knight in
 letters and rendered. Instead of two designs, one design with `modes`; Settings → Cover → Render picks one, and
-each design remembers its own (`[cover.render_by_design] sailboat = "hd"`, which wins over `[cover] render`).
+each design remembers its own (`[cover.render_by_design] sailboat = "hd"`, which wins over `[cover] render`). `[cover]
+render` is for the cover's design only: another design put in `[cover] overlay` takes only its own entry in
+`render_by_design` (or its default mode), and a live overlay always its default mode.
 
 ```json
 {
@@ -301,8 +350,8 @@ can ask `#ifdef ETHERM_AUDIO`.
 ### A mascot without writing a shader
 
 Copy the `mascot` design, put your sheet of sprites in it (a PNG with every frame the same size, read left to
-right and top to bottom) and say in `params` which frames are what. With `overlay = "mascot"` it goes with any
-cover.
+right and top to bottom) and say in `params` which frames are what. With `[live] overlay = "mascot"` it lives
+over any cover, which keeps its own art.
 
 | Animation | Plays |
 |---|---|

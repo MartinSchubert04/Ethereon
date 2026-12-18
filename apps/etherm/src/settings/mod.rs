@@ -195,7 +195,7 @@ pub struct Shown {
 
 /// Las opciones de texto que se eligen de una lista que cambia (perfiles, diseños).
 pub fn picks(key: &str) -> bool {
-    matches!(key, "profiles.default" | "cover.design" | "cover.overlay" | "cover.render")
+    matches!(key, "profiles.default" | "cover.design" | "cover.overlay" | "cover.render" | "live.overlay")
 }
 
 /// Elegir un diseño es usarlo: el preset pasa a ser ese (y sacarlo lo deja en `auto`), con el modo de
@@ -1807,11 +1807,22 @@ impl App {
                 }
                 out
             }
+            // El overlay vivo: los diseños que dicen que son para eso (`"live": true`) primero.
+            Kind::Text if target.setting().key == "live.overlay" => {
+                let mut names: Vec<(bool, String)> = crate::cover::design::list().into_iter().map(|n| (crate::cover::design::find(&n).is_some_and(|d| crate::cover::design::is_live(&d)), n)).collect();
+                // Estable: dentro de cada grupo, el orden alfabetico de `list`.
+                names.sort_by_key(|(live, _)| !*live);
+                let none = item(Value::Str(String::new()), "None".into(), String::new());
+                std::iter::once(none).chain(names.into_iter().map(|(live, n)| item(Value::Str(n.clone()), n, if live { "live".into() } else { String::new() }))).collect()
+            }
             // Los diseños que hay en su carpeta.
             Kind::Text if picks(target.setting().key) => {
-                let first: &[(&str, &str, &str)] = if target.setting().key == "cover.overlay" { &[("auto", "Auto", "the design's"), ("off", "Off", "")] } else { &[("", "None", "")] };
+                let first: &[(&str, &str, &str)] = if target.setting().key == "cover.overlay" { &[("auto", "Auto", "the design's own art"), ("off", "Off", "")] } else { &[("", "None", "")] };
                 let fixed = first.iter().map(|(v, l, h)| item(Value::Str(v.to_string()), l.to_string(), h.to_string()));
-                fixed.chain(crate::cover::design::list().into_iter().map(|n| item(Value::Str(n.clone()), n, String::new()))).collect()
+                // Uno hecho para el overlay vivo, puesto aca, reemplaza el arte del diseño: que se vea.
+                let over = target.setting().key == "cover.overlay";
+                let hint = |n: &str| if over && crate::cover::design::find(n).is_some_and(|d| crate::cover::design::is_live(&d)) { "meant for Live overlay".to_string() } else { String::new() };
+                fixed.chain(crate::cover::design::list().into_iter().map(|n| item(Value::Str(n.clone()), n.clone(), hint(&n)))).collect()
             }
             _ => choices(Some(target.setting()), kind).into_iter().map(|(v, l)| {
                 let hint = v.as_str().unwrap_or("").to_string();

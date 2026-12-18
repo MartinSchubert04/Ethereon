@@ -1,6 +1,7 @@
 {
   "name": "Mascot",
   "about": "Any sheet of sprites, living in the terminal. Change the image and the frames; no shader to write",
+  "live": true,
   "$animations": "[first frame, how many, frames per second], counting from 0. Only IDLE is needed",
   "overlay": {
     "shader": "mascot.hlsl",

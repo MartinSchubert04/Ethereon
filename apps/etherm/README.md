@@ -514,16 +514,26 @@ shows the change in the open tabs (the overlay) and in the next ones (the cover)
 [cover]
 preset = "design"
 design = "ethereon"
-overlay = "auto"      # auto: the design's own; a design's name: that one's, with any cover; off
+overlay = "auto"      # auto: the design's own (it draws the cover's art); a design's name: that one's instead; off
 render = ""           # empty: the design's default; one of its modes (hd, dots...) or original, ascii, dither, dots
+
+[live]
+overlay = "gloamwater" # a design that lives over the whole terminal all the time, on top of the cover's
 ```
+
+**Live overlay** (Settings → Cover → Live overlay) is a second overlay that runs alongside the cover design's own
+instead of replacing it: a pet, a world behind the text, effects on what you type. The cover design keeps its art
+at the top of new tabs, and the live one goes on over the whole terminal before and after the cover scrolls away,
+in every tab, with any cover or none. `[cover] overlay = "<name>"` still exists, but it takes the place of the
+design's own overlay, so the design's art is gone (and its marker cells are drawn blank). Designs that say
+`"live": true` in their `design.json` are listed first in Live overlay.
 
 **Render** (Settings → Cover → Render) picks how the design is drawn: one of the modes the design brings (the
 same ship as a realistic render or in dots) or one that works with any design, redrawing what its overlay draws
 as letters (ASCII), a few colors with ordered dithering (Dither) or round dots (Dots), only over the drawing (the
 panel beside it stays sharp). Each design remembers its own choice (`[cover.render_by_design]`).
 
-`etherm --check-design <name or folder> [--render mode]` says what is wrong with one and draws it to PNG files without opening a
+`etherm --check-design <name or folder> [--render mode] [--live design] [--output lines]` says what is wrong with one and draws it to PNG files without opening a
 window. How to write them, with every key and what a shader receives:
 [docs/etherm-designs.md](../../docs/etherm-designs.md). [`designs/ethereon`](designs/ethereon) is an example, and
 [`designs/mascot`](designs/mascot) a mascot that takes any sheet of sprites and

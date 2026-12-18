@@ -1,6 +1,7 @@
 {
   "name": "Music",
   "about": "What the PC is playing, as bars behind the text",
+  "live": true,
   "overlay": {
     "shader": "music.hlsl",
     "audio": true,

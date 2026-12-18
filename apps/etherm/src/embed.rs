@@ -1287,13 +1287,13 @@ pub fn run(parent: u64, loading: Option<std::thread::JoinHandle<config::Loaded>>
     let style = crate::scaled(&loaded.style, 0);
     // El overlay del diseño se empieza a preparar apenas esta el dispositivo, asi la primera pestaña
     // lo tiene en su primer cuadro (cover/overlay.rs).
-    let early = crate::cover::overlay::chosen(&loaded.cfg).ok().flatten().map(|d| (d, loaded.style.palette.clone()));
+    let early = (crate::cover::overlay::wanted(&loaded.cfg), loaded.style.palette.clone());
     let prep = std::thread::Builder::new()
         .name("renderer".into())
         .spawn(move || -> Result<render::Prepared, String> {
             let p = Renderer::prepare(&style, dpi, kind).map_err(|e| format!("Could not start Direct3D: {e}"))?;
-            if let (Some(dev), Some((dir, pal))) = (p.gpu_device(), early) {
-                crate::cover::overlay::prewarm(dev, dir, pal);
+            if let Some(dev) = p.gpu_device() {
+                crate::cover::overlay::prewarm(dev, early.0, early.1);
             }
             Ok(p)
         })

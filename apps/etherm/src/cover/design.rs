@@ -265,9 +265,20 @@ fn default_mode(root: &Map<String, J>) -> String {
 /// El modo que va con el diseño `name` segun la config: el que recuerda ese diseño
 /// (`[cover.render_by_design]`), o `[cover] render`. Vacio: el de fabrica del diseño.
 pub fn mode_for(cfg: &Config, name: &str) -> String {
+    remembered(cfg, name).unwrap_or_else(|| cfg.cover.render.trim().to_lowercase())
+}
+
+/// El modo de un diseño que no es el del cover (puesto solo como overlay): el que recuerda para el
+/// (`[cover.render_by_design]`), nunca el `[cover] render` de todos. Vacio: el de fabrica.
+pub fn own_mode(cfg: &Config, name: &str) -> String {
+    remembered(cfg, name).unwrap_or_default()
+}
+
+/// El modo que recuerda el diseño `name` en `[cover.render_by_design]`.
+fn remembered(cfg: &Config, name: &str) -> Option<String> {
     let name = name.trim();
     let own = cfg.cover.render_by_design.entries().iter().find(|(k, _)| k.trim().eq_ignore_ascii_case(name)).and_then(|(_, v)| v.as_str());
-    own.unwrap_or(&cfg.cover.render).trim().to_lowercase()
+    own.map(|m| m.trim().to_lowercase())
 }
 
 /// Junta `patch` en `into` como un JSON merge patch (RFC 7396): las tablas se juntan clave por clave,
@@ -402,6 +413,13 @@ pub fn list() -> Vec<String> {
         .unwrap_or_default();
     v.sort_by_key(|n| n.to_lowercase());
     v
+}
+
+/// Si el diseño dice que es para el overlay vivo (`"live": true`): settings lo muestra primero en
+/// Live overlay.
+pub fn is_live(dir: &Path) -> bool {
+    let Ok(t) = std::fs::read_to_string(dir.join(FILE)) else { return false };
+    serde_json::from_str::<J>(t.trim_start_matches('\u{feff}')).ok().and_then(|j| j.get("live").and_then(J::as_bool)).unwrap_or(false)
 }
 
 /// La carpeta de `name`: un nombre de `designs`, o la ruta de una carpeta (o de su design.json).
@@ -576,6 +594,7 @@ impl Design {
             for k in ["name", "about", KEY, "overlay"] {
                 top.get(k);
             }
+            top.flag("live", false);
             if root.contains_key(OLD_KEY) {
                 top.get(OLD_KEY);
                 if key == KEY {
