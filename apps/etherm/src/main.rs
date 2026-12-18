@@ -422,6 +422,7 @@ impl App {
         // Un panel oculto solo el primero (recien abierto, se muestra en unos cuadros: que ya lo
         // tenga) y lo que ya se estaba leyendo; los cambios de despues, cuando se vea.
         let hidden = self.embed.as_ref().is_some_and(|e| !e.visible);
+        self.renderer.over.art = cover::overlay::with_cover(&self.cfg);
         if self.renderer.warp || self.embed.as_ref().is_some_and(|e| e.orphan) || (hidden && self.renderer.over.settled()) {
             return;
         }
@@ -434,13 +435,24 @@ impl App {
         let wake = move || unsafe {
             let _ = PostMessageW(Some(HWND(h as *mut _)), WM_OVERLAY, WPARAM(0), LPARAM(0));
         };
-        let r = match cover::overlay::chosen(&self.cfg) {
-            Ok(dir) => self.renderer.over.sync(&dev, dir, &self.style.palette, wake),
-            Err(e) => {
-                let off = self.renderer.over.sync(&dev, None, &self.style.palette, wake);
-                (off.is_some() || !self.over_notice).then_some(Err(e))
-            }
-        };
+        // El del diseño del cover y el vivo (`[live] overlay`), cada uno con lo suyo. Lo que se
+        // dice es lo del primero que tenga algo que decir (un error gana).
+        use cover::overlay::Which;
+        let mut r = None;
+        for (w, pick) in [(Which::Cover, cover::overlay::chosen(&self.cfg)), (Which::Live, cover::overlay::live(&self.cfg))] {
+            let wake = wake.clone();
+            let this = match pick {
+                Ok(p) => self.renderer.over.sync(&dev, w, p, &self.style.palette, wake),
+                Err(e) => {
+                    let off = self.renderer.over.sync(&dev, w, None, &self.style.palette, wake);
+                    (off.is_some() || !self.over_notice).then_some(Err(e))
+                }
+            };
+            r = match (r, this) {
+                (Some(Err(e)), _) | (_, Some(Err(e))) => Some(Err(e)),
+                (a, b) => a.or(b),
+            };
+        }
         match r {
             None => return,
             Some(Err(e)) => {
@@ -2659,7 +2671,7 @@ fn run() -> Result<(), String> {
     };
     // El overlay del diseño, para empezar a prepararlo apenas este la placa de video (`prewarm`):
     // la misma carpeta y los mismos colores que va a pedir `sync_overlay`.
-    let early = if settings_only { None } else { cover::overlay::chosen(&loaded.cfg).ok().flatten().map(|d| (d, style.palette.clone())) };
+    let early = (if settings_only { Vec::new() } else { cover::overlay::wanted(&loaded.cfg) }, style.palette.clone());
     // `[startup] load_time`: la primera pestaña cuenta desde que arranco el proceso.
     let mut first_shell = shell.clone();
     if own.as_ref().unwrap_or(&loaded.cfg).startup.load_time {
@@ -2686,8 +2698,8 @@ fn run() -> Result<(), String> {
         .name("renderer".into())
         .spawn(move || {
             let p = Renderer::prepare(&style2, dpi0, kind);
-            if let (Ok(Some(dev)), Some((dir, pal))) = (p.as_ref().map(|p| p.gpu_device()), early.clone()) {
-                cover::overlay::prewarm(dev, dir, pal);
+            if let Ok(Some(dev)) = p.as_ref().map(|p| p.gpu_device()) {
+                cover::overlay::prewarm(dev, early.0.clone(), early.1.clone());
             }
             // Despues de WARP, no al mismo tiempo: crear los dos dispositivos a la vez los pone en
             // fila (un lock del runtime) y el primer cuadro esperaba al de la placa de video.
@@ -2695,8 +2707,8 @@ fn run() -> Result<(), String> {
                 let _ = std::thread::Builder::new().name("renderer-gpu".into()).spawn(move || {
                     if let Ok(p) = Renderer::prepare(&style2, dpi0, render::Kind::Gpu) {
                         trace::mark("gpu-prepared");
-                        if let (Some(dev), Some((dir, pal))) = (p.gpu_device(), early) {
-                            cover::overlay::prewarm(dev, dir, pal);
+                        if let Some(dev) = p.gpu_device() {
+                            cover::overlay::prewarm(dev, early.0, early.1);
                         }
                         *GPU.lock().unwrap() = Some(p);
                         gpu_target.post(WM_GPU_READY, WPARAM(0), LPARAM(0));
