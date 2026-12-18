@@ -50,6 +50,14 @@ export function overlay(node: HTMLElement, on: boolean = true) {
   };
 }
 
+/** Si lo flotante usa el teclado (un menu, un dialogo, una lista, el Drawer). Los avisos, los
+ *  tooltips, el rotulo de arrastrar y el panel de debug no: con ellos el teclado sigue en la
+ *  terminal. */
+export function takesKeys(el: HTMLElement): boolean {
+  const sel = "[role=dialog], [role=alertdialog], [role=menu], [role=listbox], .drawer";
+  return el.matches(sel) || !!el.querySelector(sel);
+}
+
 /** El rectangulo que tapa (en px CSS), sin la sombra: debajo de la sombra no hay terminal que
  *  mostrar (el WebView tiene el fondo vacio del panel), y con ella quedaba una franja negra
  *  alrededor de New tab y los menus. Vacio si no se ve. */

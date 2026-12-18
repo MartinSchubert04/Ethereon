@@ -9,7 +9,7 @@
 // le pasa la lista de esos atajos (de Settings) y le avisa cuando el foco vuelve a la interfaz.
 import { listen } from "@tauri-apps/api/event";
 import { api, errText, type EthermEvent, type EthermRect } from "./api";
-import { onOverlays, overlayRect, overlays } from "./overlay";
+import { onOverlays, overlayRect, overlays, takesKeys } from "./overlay";
 import { prefs } from "./prefs.svelte";
 import { movingPane, runChord } from "./shortcuts";
 import { app, hasEtherm, toast, type TermTab } from "./state.svelte";
@@ -193,12 +193,6 @@ export function forget(id: number) {
 
 // ---- foco
 
-/** Si la ventana esta activa: solo ahi se le da el foco a un panel (nunca se lo saca a otra app). */
-export async function windowActive(): Promise<boolean> {
-  const { getCurrentWindow } = await import("@tauri-apps/api/window");
-  return getCurrentWindow().isFocused().catch(() => false);
-}
-
 /** El panel con el foco de la pestaña que se ve (en un mosaico, el marcado; en un grupo, el
  *  elegido). */
 function activeLeaf(): TermTab | undefined {
@@ -219,8 +213,9 @@ function onKey(id: number, chord: string) {
     const leaf = activeLeaf();
     // Mover un panel con el teclado: la interfaz tiene que ver cuando se sueltan las teclas.
     // Un campo (New tab), un menu o dialogo, o una terminal de Ethereon: el teclado tiene que
-    // llegar al WebView.
-    const floating = [...overlays()].some((o) => overlayRect(o));
+    // llegar al WebView. Un aviso, un tooltip o el panel de debug flotan pero no usan el teclado:
+    // con uno a la vista, Ctrl+Tab dejaba el teclado en la interfaz.
+    const floating = [...overlays()].some((o) => takesKeys(o) && overlayRect(o));
     if (movingPane() || typing || floating || app.quickOpen || !leaf || leaf.engine !== "etherm") {
       api.ethermWebviewFocus().catch(() => {});
     } else app.focusTick++;

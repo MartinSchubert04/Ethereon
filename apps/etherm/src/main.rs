@@ -1910,8 +1910,10 @@ impl App {
             self.covered = false;
         }
         if let Some(e) = self.embed.as_mut() {
-            // Lo pidio Ethereon (`focus`): no hace falta avisarle.
-            if focused && !std::mem::take(&mut e.quiet_focus) {
+            // Lo pidio Ethereon (`focus`): no hace falta avisarle. Al perderlo, lo que quedo
+            // anotado se descarta (un WM_SETFOCUS que no se llego a atender).
+            let quiet = embed::quiet_focus(self.hwnd);
+            if focused && !quiet {
                 embed::emit(embed::Ev::Focus { id: e.id });
             }
         }

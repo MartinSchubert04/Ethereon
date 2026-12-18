@@ -3,6 +3,7 @@
 
 mod commands;
 mod etherm;
+mod etherm_focus;
 mod files;
 pub mod handoff;
 mod fonts;

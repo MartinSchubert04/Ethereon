@@ -682,8 +682,8 @@ Ethereon → Etherm (stdin):
 | `bounds` | `id`, `rect` | move / resize (several in one batch: only the last counts) |
 | `visible` | `id`, `visible` | show / hide (hidden panes keep reading but do not draw) |
 | `holes` | `id`, `rects` (parent client coordinates) | cut those rects out of the pane with `SetWindowRgn` so Ethereon's overlays show; `[]` = whole pane |
-| `focus` | `id` | keyboard focus (`SetFocus`) |
-| `blur` | | Ethereon took the focus: panes draw an unfocused cursor (except the one that has the keyboard focus again when it arrives; each pane also checks its focus every 250 ms and on each key) |
+| `focus` | `id` | keyboard focus (`SetFocus`), only while the parent window is the active one. A hidden pane takes it when it is shown, unless another `focus`, a `blur`, hiding or closing it comes first |
+| `blur` | | Ethereon took the focus: panes draw an unfocused cursor (except the one that has the keyboard focus again when it arrives; each pane also checks its focus every 250 ms and on each key). A hidden pane waiting for focus stops waiting |
 | `input` | `id`, `text` | text to the shell, as is |
 | `keys` | `chords` | Ethereon's shortcuts: forwarded as `key` instead of handled |
 | `close` | `id` | kill the session, destroy the pane |
@@ -723,7 +723,9 @@ is lost meanwhile.
 
 All panes share one Direct3D device (created when the host starts, on the graphics card unless
 `[startup] gpu = "warp"`) and the glyph atlas of panes with the same font and scale. A pane
-never comes to the front or activates anything: focus only with `SetFocus` on `focus` or a click.
+never comes to the front or activates anything: focus only with `SetFocus` on `focus` or a click,
+and `focus` does nothing unless Ethereon's window is the active window of the input queue the panes
+share with it (`SetFocus` would activate it otherwise).
 Panes present without waiting for vblank (DWM still composes once per refresh), so several panes
 drawing in the same tick do not wait for each other. DPI follows the parent window: checked on
 every `bounds`, `reparent`, `WM_DPICHANGED_AFTERPARENT` and every 250 ms.

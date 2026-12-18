@@ -46,8 +46,8 @@ Ethereon → Etherm (stdin):
 | `bounds` | `id`, `rect` | move / resize (coalesce: only the last per id per tick matters) |
 | `visible` | `id`, `visible` | show / hide (tab switched away, workspace member hidden). The first show of a pane waits up to 0.2 s for its design's overlay and its cover, so the first frame seen already has them |
 | `holes` | `id`, `rects` [[x,y,w,h]...] (parent client coords) | Ethereon overlays covering the pane: exclude them with `SetWindowRgn` so the webview shows through. Empty list = whole pane |
-| `focus` | `id` | give keyboard focus to the pane |
-| `blur` | — | Ethereon took focus back (webview); stop drawing the focused cursor. Ignored by the pane that holds the keyboard focus again by the time it arrives |
+| `focus` | `id` | give keyboard focus to the pane, only if Ethereon's window is the active one. A hidden pane takes it when it is shown (see "Focus and keys") |
+| `blur` | — | Ethereon took focus back (webview); stop drawing the focused cursor. Ignored by the pane that holds the keyboard focus again by the time it arrives. A hidden pane waiting for focus stops waiting |
 | `input` | `id`, `text` | type text into the pane's shell (snippets, paste from Ethereon) |
 | `keys` | `chords` ["ctrl+t","ctrl+tab",...] | chords Etherm must NOT handle in panes, but forward as `key` events. Sent once after start and whenever Ethereon's shortcut prefs change |
 | `close` | `id` | kill the pane's session and destroy its window |
@@ -98,6 +98,60 @@ Clicking the child focuses it (Windows attaches the input queues of parent and c
 Etherm reports `focus`. Ethereon gives focus with `focus`; when the webview is clicked it takes focus
 by itself and Ethereon sends `blur`. Chords listed in `keys` are forwarded, everything else is the
 terminal's (Ctrl+C/V/F, Ctrl+, etc. stay Etherm's). Alt+F4 / window keys must reach the top-level window.
+
+How it works now (December 2026, after "Ctrl+Tab to an Etherm tab and typing goes nowhere"):
+
+- **Who decides the window is in front.** `etherm_pane_open` and `etherm_pane_focus` ask Windows:
+  the window must be the active window of its thread's input queue (`GetGUIThreadInfo`), and the
+  foreground window when this desktop has one (`etherm_focus.rs`). Never Tauri's `isFocused`: tao
+  computes it from the top-level window's own `WM_SETFOCUS` / `WM_KILLFOCUS`, and as soon as the
+  webview or a pane (both children) takes the keyboard, the top-level gets `WM_KILLFOCUS`, so it is
+  `false` while the window is in front. The frontend used it to decide whether to send `focus`, so
+  `focus` was almost never sent.
+- **Etherm checks again** (`embed.rs`, `focus_plan`): nothing if Ethereon's window is not the active
+  one (`GetActiveWindow` of the shared queue; `SetFocus` would activate it), nothing if the pane
+  already has focus. A hidden pane does not take focus: Ethereon asks for it as soon as the active
+  tab changes, and the pane is shown two frames later (`SHOW_AFTER`, or later while it waits for its
+  cover). `SetFocus` on a hidden child works, and the keys would go to a terminal nobody sees, so
+  the pane takes it when it is shown, unless another `focus`, a `blur`, hiding or closing it comes
+  first. Etherm doesn't report a `focus` event for a `SetFocus` it did for Ethereon, also when the
+  `WM_SETFOCUS` arrives with the pane busy and `sync_focus` handles it later.
+- **Hiding the pane that has the keyboard** (switching away from an Etherm tab) sends focus to the
+  parent window: wry's subclass passes it to the webview (`MoveFocus`), which is right for a
+  non-Etherm tab. Switching to another Etherm tab, its `focus` arrives before or after that and wins
+  either way (tried with the second pane's `focus` 0 to 25 ms after the hide).
+- **Forwarded chords** (`onKey` in `lib/etherm.svelte.ts`): after the chord runs, the keyboard goes
+  to the webview only if what is open needs it: a text field, New tab, a menu, dialog, list or the
+  Drawer (`takesKeys` in `lib/overlay.ts`). A toast, a tooltip, the drag label or the dev debug
+  panel float over the terminal but don't take keys; before, any of them on screen left the
+  keyboard in the webview after Ctrl+Tab.
+- **Coming back to Ethereon** (Alt+Tab, the taskbar, the global hotkey): Windows gives focus to the
+  top-level window on `WM_ACTIVATE`, and wry passes it to the webview. Ethereon subclasses each
+  window that has panes (`etherm_focus::track`) and does what the dialog manager does: on
+  `WA_INACTIVE` it remembers the `EthermPane` child that had focus; on `WA_ACTIVE` (keyboard
+  activation), if that pane is still visible, it gets the focus back and the default (webview) is
+  skipped. A window activated while minimized keeps the pane until the `WM_SETFOCUS` that comes
+  when it is restored. With a click (`WA_CLICKACTIVE`) the click decides: a click on the pane
+  focuses it by itself, and giving it back to the pane on a click in the UI would make the UI react
+  to a focus it didn't ask for.
+- **Modifiers.** Etherm reads modifiers with `GetKeyState`, and the pane's thread shares the input
+  queue (and its key state) with Ethereon's and the webview's (checked: `GetGUIThreadInfo` of the
+  Etherm thread reports the same active and focus windows). A Ctrl released while the webview has
+  the keyboard is seen by the pane: no stuck modifier after Ctrl+Tab.
+
+**How this was tested.** On a separate hidden desktop (`CreateDesktop` + `lpDesktop`, so nothing on
+the user's desktop changes), with the debug Ethereon (not `ETHEREON_TEST`, so its window is the
+active one there), the real `etherm --embed` with `ETHERM_TEST=1`, CDP for the webview's keys
+and state, `WM_TEST` for keys inside a pane, and a helper on that desktop reading
+`GetGUIThreadInfo` (where the keyboard is). Before the fix: a new Etherm tab and Ctrl+Tab to an
+Etherm tab left the keyboard in the webview (`isFocused` was `false` with the window active).
+After: New Etherm tab, Ctrl+Tab from the webview to an Etherm tab, Ctrl+Tab forwarded from a pane
+to another Etherm tab (also with a toast on screen) and to the vault tab, New tab and Esc, lock and
+unlock all leave the keyboard where expected. `WM_ACTIVATE` was sent by hand (`WA_INACTIVE` then
+`WA_ACTIVE`): the pane keeps the keyboard; with `WA_CLICKACTIVE` it goes to the webview, which is
+what every keyboard activation did before; `WA_ACTIVE` with the minimized flag, then the
+`WM_SETFOCUS`, gives it back to the pane. A real Alt+Tab or restore from the taskbar was not tried
+(it needs the user's desktop).
 
 ### Airspace
 
@@ -159,7 +213,8 @@ orphan, which gets a new pane window).
 - The first pane after a lazy host start waits for the GPU device (~200 ms): start the host when
   Ethereon starts if Etherm is the default for local terminals (as planned). No WARP-first path.
 - `focus` op and click-to-focus are implemented (`SetFocus`, `WM_SETFOCUS` → `focus`) but not
-  exercised by the harness (it would activate test windows); check in the integration.
+  exercised by the harness (it would activate test windows). Checked in the integration on a hidden
+  desktop (see "Focus and keys").
 - Holes and reparent were verified through `PrintWindow(PW_RENDERFULLCONTENT)` captures (DWM
   composition), not on screen over a real WebView2.
 - Modifier key-up is not reported: Ethereon's "move pane, it moves when you let go" gets each
@@ -221,8 +276,9 @@ already open in that window). The tab is an Etherm pane opened with `open {setti
 - **Focus:**
   - Etherm's `focus` event makes that pane the active tile/member/tab and closes open menus and
     New tab.
-  - Ethereon sends `focus` only while its window is the active one, on activation, tab change or
-    focus handed back from the UI. It never sends `focus` to steal focus from another app.
+  - Ethereon sends `focus` only while its window is the active one, on tab change or focus handed
+    back from the UI; on activation with the keyboard the pane that had focus gets it back. It never
+    sends `focus` to steal focus from another app (see "Focus and keys").
   - The webview's window `focus` event sends `blur`.
 - **Keys:** `keys` lists the shortcuts that keep working inside a pane, in Settings' own format:
   - New tab, New local, New Etherm tab, Close tab anywhere, Next / Previous tab, Lock and
@@ -271,9 +327,10 @@ already open in that window). The tab is an Etherm pane opened with `open {setti
   - closing a window with panes (the orphans' shells end), `exit 3` closing the tab.
 
 **Gaps.**
-- The `focus` op and Windows restoring focus were not verified on screen: the test window is never
-  active, so Ethereon never sends `focus`. Click-to-focus was verified (posted click → `focus` event
-  → the pane becomes active).
+- The `focus` op was not verified on screen at first: the test window is never active, so Ethereon
+  never sends `focus`. It was later verified on a hidden desktop, where the test window is active
+  (see "Focus and keys"). Click-to-focus was verified (posted click → `focus` event → the pane
+  becomes active).
 - The card's rounded corners are square under the pane (the child window is a rectangle).
 - Etherm's background is its own theme's, not Ethereon's `--term-bg`.
 - No dimming of Etherm panes behind scrims.
