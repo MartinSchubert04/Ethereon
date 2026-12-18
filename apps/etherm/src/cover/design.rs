@@ -211,9 +211,10 @@ fn art_of(cover: Option<&J>) -> String {
 /// Los modos propios de un diseño (clave y nombre, en orden) y el de fabrica. Lo lee settings en cada
 /// cuadro: se guarda el ultimo mientras el archivo no cambie.
 pub fn modes_of(dir: &Path) -> (Vec<(String, String)>, String) {
-    type Seen = (PathBuf, Option<std::time::SystemTime>, (Vec<(String, String)>, String));
+    // La fecha sola no alcanza: dos escrituras en el mismo tick del disco dejan la misma (paso en el CI).
+    type Seen = (PathBuf, Option<(std::time::SystemTime, u64)>, (Vec<(String, String)>, String));
     static LAST: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
-    let at = std::fs::metadata(dir.join(FILE)).and_then(|m| m.modified()).ok();
+    let at = std::fs::metadata(dir.join(FILE)).and_then(|m| Ok((m.modified()?, m.len()))).ok();
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((d, t, v)) = last.as_ref() {
         if d == dir && *t == at && at.is_some() {
