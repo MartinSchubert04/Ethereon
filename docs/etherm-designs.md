@@ -399,6 +399,11 @@ stored or sent). Without it, or with nothing playing, all of this is 0:
 Everything is relative to how loud it has been playing, so quiet music moves as much as loud music. Values rise at
 once and fall slowly: use them as they come.
 
+Below about −50 dBFS counts as nothing playing: hiss, a paused video's room tone or a quiet fan in a recording
+leave everything at 0, `Beat.w` included. From there to −44 dBFS the values fade in. A beat is a jump in the bass
+that stands at least 12 dB above what that bass played over the last second, so steady noise never beats, at
+any volume.
+
 ```hlsl
 float4 overlay(float2 px) {          // the border breathes with the bass
     float edge = min(min(px.x, px.y), min(Size.x - px.x, Size.y - px.y));
