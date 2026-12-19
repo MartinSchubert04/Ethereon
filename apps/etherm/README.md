@@ -366,6 +366,24 @@ file, Etherm behaves as before; the extras below start off.
   `strip_controls`, and `bracketed = false` for shells that mishandle it. With an image and no text on
   the clipboard, Ctrl+V sends `image` (`"alt-v"` by default, how Claude Code pastes images on Windows;
   `"ctrl-v"` or `"none"`).
+- **Drag and drop**: files and folders dragged from Explorer onto a terminal are typed at the
+  cursor, like Windows Terminal: several separated by a space, no space at the end, through bracketed
+  paste when the app asked for it. Each path is quoted for the shell in front: PowerShell
+  `'C:\a b\c.txt'` (only when needed: spaces, `'`, `$`, `` ` ``, `&`, parentheses, braces, `;`, `,`,
+  `@`, `#`; a `'` inside is doubled), cmd `"C:\a b\c.txt"` (spaces and the characters `cmd /?`
+  lists), WSL `'/mnt/c/a b/c.txt'` (and `\\wsl.localhost\Ubuntu\home` → `'/home'`), Git Bash / MSYS2
+  `'/c/a b/c.txt'`, Cygwin `'/cygdrive/c/...'` (always single quotes, `'` as `'\''`). The shell in front
+  is the tab's, or the last one it started (pwsh → wsl, pwsh → cmd); a program that is not a shell
+  (Claude Code, python) keeps the tab's quoting. Over `ssh`, `plink`, `telnet`, `mosh`, `kubectl`,
+  `oc`, `docker` or `podman` nothing is typed: a local path means nothing there, and the bar says
+  "Local files can't be dropped on a remote shell". Dropped text and links (from a browser, an editor)
+  are pasted like Ctrl+V, with the `[paste]` questions. While dragging, the terminal gets a border
+  and a bar ("Insert 3 paths") in the theme's accent color (red when it can't drop), and Explorer's
+  drag image says "Insert path in PowerShell". With Settings open, dropping imports as before (a
+  scheme, an oh-my-posh config, or an image, video or folder as the cover). `[paste] drop =
+  "windows"` types the Windows paths as Windows Terminal does (double quotes only around spaces);
+  `"off"` turns dropping off. In Ethereon the pane under the mouse gets the drop (each pane is its
+  own drop target), and after the drop the window comes to the front with the keyboard in that pane.
 - **Bell** (`[bell]`): flash and taskbar blink as before, plus `sound` and `background_tabs`.
 - **Commands** (`[commands]`, needs OSC 133 `C` and `D`, which oh-my-posh sends): `show_time = "last"`
   or `"all"` writes how long each command took at the right of its prompt line ("2.3 s", in red "exit 1
@@ -768,6 +786,7 @@ waits for the graphics card's device); `reparent` → `ready` 7–9 ms, also for
 | `embed.rs` | `--embed`: the host, its protocol, panes as child windows of Ethereon, holes, forwarded keys, reparent and orphans |
 | `keys.rs` | Shortcuts: `Action`, the default keymap and running an action |
 | `search.rs`, `select.rs`, `paste.rs`, `bell.rs` | Search bar (literal or regex), mouse selection and copy, paste and its warnings, the bell and output events (triggers, long commands) |
+| `dragdrop.rs` | Drag and drop: each window's OLE drop target, what is dragged (files, text, links), the shell in front (from the process tree) and how each shell quotes a path |
 | `links.rs` | Links under the mouse: OSC 8, URLs, link rules and paths; opening them safely |
 | `hints.rs` | Hints mode (patterns, labels) and the modal layer: hints and a paste waiting for Enter |
 | `chrome.rs` | Title bar, tabs and the terminal panel: layout, colors, drawing (as quads) and what is under the mouse |
@@ -823,6 +842,10 @@ keystroke echo is drawn immediately.
 z-order, and errors go to stderr instead of a dialog, so it never takes focus or covers anything. It also leaves
 the engraving playlist (`splash-seen.txt`) alone, in Etherm and in `splash.ps1`. Capture
 it with `PrintWindow(hwnd, PW_RENDERFULLCONTENT)`, which works for covered windows.
+`WM_TEST` (`WM_APP + 20`) with `wParam = 8` simulates a drop without the mouse: it reads the file named
+by `ETHERM_TEST_DROP` (lines `file:<path>` or `text:<text>`), builds the same data object Explorer drags
+(the folder's, through `BHID_DataObject`) and calls the window's registered drop target (`lParam`: 0
+enter and drop, 1 enter only, 2 leave).
 
 ## Startup (December 2026, release, medians)
 

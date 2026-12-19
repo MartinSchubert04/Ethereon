@@ -62,6 +62,15 @@ choice! {
 }
 
 choice! {
+    /// Soltar archivos o carpetas del Explorador en la terminal: lo que se escribe (dragdrop.rs).
+    pub enum DropPaths {
+        Auto = "auto" "Paths for the shell in front (/mnt/c/... in WSL, /c/... in Git Bash)",
+        Windows = "windows" "Windows paths, like Windows Terminal",
+        Off = "off" "Off (dropping does nothing)",
+    }
+}
+
+choice! {
     /// Lo que hace la etiqueta tipeada en el modo pistas (con Shift, pegar; con Alt, abrir).
     pub enum HintAction {
         Copy = "copy" "Copy",
@@ -128,6 +137,8 @@ settings! {
             "Remove control characters", "Besides escape, remove every other control character (except tab and newlines) from pasted text.";
         image: PasteImage = PasteImage::AltV, Kind::Choice(PasteImage::CHOICES), apply NONE,
             "Paste an image", "When the clipboard has an image and no text, Ctrl+V sends this key so the app reads the image itself (Claude Code on Windows pastes images with Alt+V).";
+        drop: DropPaths = DropPaths::Auto, Kind::Choice(DropPaths::CHOICES), apply NONE,
+            "Dropped files", "Files and folders dropped from Explorer are typed at the cursor, quoted for the shell (PowerShell, cmd, WSL, Git Bash). Dropped text is pasted. Not on a remote shell (ssh): its files are elsewhere.";
     }
 
     /// [highlight]

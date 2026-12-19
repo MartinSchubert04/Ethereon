@@ -324,6 +324,14 @@ pub fn panels(out: &mut [GpuCell], cols: usize, rows: usize, v: &ViewState, pal:
     }
 }
 
+/// Lo que pasaria al soltar lo que se arrastra encima (dragdrop.rs): una barra arriba a la derecha,
+/// con el titulo en el color de acento, o en rojo si no se puede.
+pub fn drop_bar(out: &mut [GpuCell], cols: usize, text: &str, ok: bool, pal: &Palette, r: &mut Renderer) {
+    let panel_bg = mix(pal.bg, pal.fg, 0.10);
+    let accent = if ok { pal.accent } else { tone_color(Tone::Red, pal, &[None; 7]) };
+    bar(out, cols, " Drop ", &format!(" {text} "), accent, pal, panel_bg, r);
+}
+
 /// Una barra arriba a la derecha (como la de busqueda): el titulo en el color `accent` y el texto.
 #[allow(clippy::too_many_arguments)]
 fn bar(out: &mut [GpuCell], cols: usize, title: &str, text: &str, accent: u32, pal: &Palette, bg: u32, r: &mut Renderer) {
