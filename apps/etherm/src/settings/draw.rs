@@ -698,6 +698,7 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
                             hits.push((Hit::Ctl(i), v));
                         }
                         let id = target.get(cx.cfg).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                        let misfit = super::misfit(target.setting().key, &id);
                         let name = match (target.setting().key, id.as_str()) {
                             // El del diseño que se ve (el que recuerda, o el de todos), con su nombre.
                             ("cover.render", _) => {
@@ -710,7 +711,12 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
                             (_, "off") => "Off".into(),
                             _ => id,
                         };
-                        p.text_max(r, &name, FS, &Face::Regular, x + 8.0, cy, ww - 32.0, OPAQUE | th.c.text);
+                        // Un valor que ya estaba y no es de la lista (un efecto como Design): con lo que le pasa.
+                        let hw = match misfit {
+                            Some(h) => p.text_right(r, h, FS_SM, &Face::Regular, x + ww - 24.0, cy, OPAQUE | th.c.text3) + 8.0,
+                            None => 0.0,
+                        };
+                        p.text_max(r, &name, FS, &Face::Regular, x + 8.0, cy, ww - 32.0 - hw, OPAQUE | th.c.text);
                         p.icon(r, Icon::ChevronDown, 13.0, x + ww - 12.0, cy, OPAQUE | th.c.text3);
                     }
                     Kind::Int { .. } | Kind::Float { .. } if slider_ok(*kind) => {
@@ -828,6 +834,7 @@ pub fn draw(d: &mut Drawer, r: &mut Renderer, q: &mut Vec<Quad>, g: Geom, cx: &C
                     Btn::Replay => Icon::Reset,
                     Btn::PickMediaFolder => Icon::Folder,
                     Btn::AddProfile | Btn::AddSend | Btn::AddSegment(_) => Icon::Plus,
+                    Btn::MoveToLive => Icon::ChevronRight,
                 };
                 p.icon(r, icon, 13.0, lx + 6.0, cy, OPAQUE | th.c.text3);
                 let tw = p.text_max(r, &row.label, FS, &Face::Regular, lx + 18.0, cy, rx - lx - 130.0, OPAQUE | if sel || hov { th.c.text } else { th.c.text2 });

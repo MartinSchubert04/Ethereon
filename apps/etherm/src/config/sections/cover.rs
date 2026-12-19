@@ -225,9 +225,9 @@ settings! {
         preset: Preset = Preset::Auto, Kind::Choice(Preset::CHOICES), apply NEW_TABS,
             "Preset", "Starting point; everything set below wins over it. Auto: no cover, unless the look is the athanor preset (then athanor's or illusi0n's, following its theme) or you set something below.", since "0.9.0";
         design: String = String::new(), Kind::Text, apply NEW_TABS,
-            "Design", "With the preset Design: a folder of ~\\.config\\etherm\\designs with a design.json (texts, data, images, shaders), or the path of one. Edits to its files show in the next tab.", since "0.11.0";
+            "Design", "With the preset Design: a cover, a folder of ~\\.config\\etherm\\designs with a design.json (texts, data, images, shaders), or the path of one. Effects go in Live overlay. Edits to its files show in the next tab.", since "0.11.0";
         overlay: Auto<String> = Auto::Preset, Kind::Text, apply NEW_TABS,
-            "Overlay", "Shaders over the whole terminal, always moving (a pet, rain, a CRT). Auto: the ones of the design in use (they draw its art). A design's name: that one's instead, so the design's own art is gone; to keep it and add something, use Live overlay. Off: none. Edits show at once.", since "0.11.0";
+            "Overlay", "From before Live overlay. Auto: the design's own overlay, which draws its art. A design's name: that one's instead, so the design's own art is gone; Live overlay keeps it and adds the other on top. Off: none. Edits show at once.", since "0.11.0";
         render: String = String::new(), Kind::Text, apply NEW_TABS,
             "Render", "How the design is drawn: one of its own modes (HD, dots...) or one that works with any design: Original, ASCII (letters by brightness), Dither (a few colors, pixel art) or Dots. Empty: the design's default. Each design remembers its own (render_by_design).", since "0.17.0";
         render_by_design: Value = Value::Table(Vec::new()), Kind::Map, apply NEW_TABS,
@@ -253,7 +253,7 @@ settings! {
     /// [live]
     pub struct Live in live, section Cover {
         overlay: String = String::new(), Kind::Text, apply NEW_TABS,
-            "Live overlay", "A design that lives over the whole terminal all the time (a pet, a world behind the text, effects on what you type), on top of the cover's own overlay instead of replacing it: the cover keeps its art. Empty: none. Edits show at once.", since "0.19.0";
+            "Live overlay", "An effect that lives over the whole terminal all the time (a pet, a world behind the text, effects on what you type), on top of the cover's own overlay instead of replacing it: the cover keeps its art. Empty: none. Edits show at once.", since "0.19.0";
     }
 
     /// [cover.media]

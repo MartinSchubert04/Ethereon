@@ -108,7 +108,7 @@ pub fn items(cfg: &Config, keymap: &keys::Keymap, fonts: Option<Vec<String>>) ->
             }
             _ => {}
         }
-        if s.key != "keys" && s.key != "profile" {
+        if s.key != "keys" && s.key != "profile" && !crate::settings::rows::hidden(s, cfg) {
             out.push(plain(What::Jump(s.section, s.key), format!("Settings: {}", s.label), s.section.title().into()));
         }
     }

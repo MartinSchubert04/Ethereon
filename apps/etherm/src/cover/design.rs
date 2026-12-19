@@ -416,11 +416,52 @@ pub fn list() -> Vec<String> {
     v
 }
 
-/// Si el diseño dice que es para el overlay vivo (`"live": true`): settings lo muestra primero en
-/// Live overlay.
-pub fn is_live(dir: &Path) -> bool {
-    let Ok(t) = std::fs::read_to_string(dir.join(FILE)) else { return false };
-    serde_json::from_str::<J>(t.trim_start_matches('\u{feff}')).ok().and_then(|j| j.get("live").and_then(J::as_bool)).unwrap_or(false)
+/// Que es un diseño, para las listas de settings: Design muestra los covers y Live overlay los efectos.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Tiene cover (capas: el texto, el panel, las celdas marca), con o sin overlay propio.
+    Cover,
+    /// Solo overlay: dibuja sobre la terminal (una mascota, agua, un rastro del cursor), sin cover.
+    Effect,
+}
+
+/// Que es el diseño de `design.json` (su texto). `None`: no se puede leer (un JSON roto) o no tiene
+/// ni cover ni overlay.
+///
+/// - `"live": true` lo hace un efecto aunque tenga cover (lo dice quien lo hizo).
+/// - Un cover con capas (en la raiz o en alguno de sus `modes`) lo hace un cover, aunque tambien
+///   traiga overlay: es el que dibuja su arte.
+/// - Sin capas y con `overlay`: un efecto.
+pub fn role_of(text: &str) -> Option<Role> {
+    let Ok(J::Object(root)) = serde_json::from_str::<J>(text.trim_start_matches('\u{feff}')) else { return None };
+    if root.get("live").and_then(J::as_bool) == Some(true) {
+        return Some(Role::Effect);
+    }
+    let modes: Vec<&Map<String, J>> = root.get("modes").and_then(J::as_object).map(|m| m.values().filter_map(J::as_object).collect()).unwrap_or_default();
+    let all = || std::iter::once(&root).chain(modes.iter().copied());
+    let layers = |o: &Map<String, J>| [KEY, OLD_KEY].iter().any(|k| o.get(*k).and_then(|c| c.get("layers")).and_then(J::as_array).is_some_and(|l| !l.is_empty()));
+    if all().any(layers) {
+        return Some(Role::Cover);
+    }
+    let overlay = |o: &Map<String, J>| o.get("overlay").is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()));
+    all().any(overlay).then_some(Role::Effect)
+}
+
+/// `role_of` de la carpeta de un diseño. Settings lo pide al armar sus listas y al dibujar la fila:
+/// se guarda por carpeta mientras sus archivos no cambien (`stamp`, con fechas y tamaños).
+pub fn role(dir: &Path) -> Option<Role> {
+    static SEEN: std::sync::Mutex<Option<HashMap<PathBuf, (u64, Option<Role>)>>> = std::sync::Mutex::new(None);
+    let now = stamp(dir);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let map = seen.get_or_insert_with(HashMap::new);
+    if let Some((s, r)) = map.get(dir) {
+        if *s == now && now != 0 {
+            return *r;
+        }
+    }
+    let r = std::fs::read_to_string(dir.join(FILE)).ok().and_then(|t| role_of(&t));
+    map.insert(dir.to_path_buf(), (now, r));
+    r
 }
 
 /// La carpeta de `name`: un nombre de `designs`, o la ruta de una carpeta (o de su design.json).
@@ -1604,5 +1645,41 @@ mod tests {
         assert!(p.contains("#define HOT float3(1.0, 0.0, 0.0)") && p.contains("#define AT float2(1.0, 2.5)"), "{p}");
         super::super::overlay::compile(&o[0]).unwrap();
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Cover o efecto: con capas es cover (aunque traiga overlay, y tambien con `"splash"` o capas
+    /// que pone un modo); solo overlay, efecto; `"live": true` gana; roto o vacio, ninguno.
+    #[test]
+    fn cover_or_effect() {
+        let cover = r##"{"cover": {"layers": [{"text": "{##1a1701}█"}]}}"##;
+        assert_eq!(role_of(cover), Some(Role::Cover));
+        assert_eq!(role_of(r#"{"cover": {"layers": [{"text": "x"}]}, "overlay": {"shader": "a.hlsl"}}"#), Some(Role::Cover));
+        assert_eq!(role_of(r#"{"splash": {"min": [120, 43], "layers": [{"type": "sigil"}]}, "overlay": [{"shader": "a.hlsl"}]}"#), Some(Role::Cover));
+        assert_eq!(role_of(r#"{"overlay": {"shader": "a.hlsl"}, "modes": {"big": {"cover": {"layers": [{"text": "x"}]}}}}"#), Some(Role::Cover));
+        assert_eq!(role_of(r#"{"name": "rain", "$use": "x", "overlay": {"shader": "rain.hlsl"}}"#), Some(Role::Effect));
+        assert_eq!(role_of(r#"{"cover": {"layers": []}, "overlay": [{"shader": "a.hlsl"}]}"#), Some(Role::Effect));
+        assert_eq!(role_of(r#"{"live": true, "cover": {"layers": [{"text": "x"}]}, "overlay": {"shader": "a.hlsl"}}"#), Some(Role::Effect));
+        assert_eq!(role_of(r#"{"live": false, "overlay": {"shader": "a.hlsl"}}"#), Some(Role::Effect));
+        assert_eq!(role_of("\u{feff}{\"overlay\": {\"shader\": \"a.hlsl\"}}"), Some(Role::Effect));
+        assert_eq!(role_of(r#"{"cover": {"layers": [{"text": "x"}]"#), None);
+        assert_eq!(role_of("[1, 2]"), None);
+        assert_eq!(role_of(r#"{"name": "nothing", "overlay": null}"#), None);
+    }
+
+    /// `role` lee la carpeta y se entera cuando design.json cambia (aunque sea en el mismo instante:
+    /// cuenta el tamaño); los diseños del repo: ethereon es cover, mascot y music efectos.
+    #[test]
+    fn role_follows_the_file() {
+        let d = folder("role", r#"{"overlay": {"shader": "a.hlsl"}}"#);
+        assert_eq!(role(&d), Some(Role::Effect));
+        std::fs::write(d.join(FILE), r#"{"cover": {"layers": [{"text": "x"}]}, "overlay": {"shader": "a.hlsl"}}"#).unwrap();
+        assert_eq!(role(&d), Some(Role::Cover));
+        std::fs::write(d.join(FILE), "{ broken").unwrap();
+        assert_eq!(role(&d), None);
+        let _ = std::fs::remove_dir_all(&d);
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("designs");
+        assert_eq!(role(&repo.join("ethereon")), Some(Role::Cover));
+        assert_eq!(role(&repo.join("mascot")), Some(Role::Effect));
+        assert_eq!(role(&repo.join("music")), Some(Role::Effect));
     }
 }

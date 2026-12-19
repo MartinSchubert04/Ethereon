@@ -192,6 +192,8 @@ pub enum Btn {
     JsonEdit,
     JsonCopy,
     JsonPaste,
+    /// "Move to Live overlay": el diseño de `[cover] overlay` pasa a `[live] overlay` (`move_to_live`).
+    MoveToLive,
 }
 
 /// Un campo de un segmento del prompt (`shell::prompt::PromptDoc`).
@@ -429,6 +431,29 @@ pub fn matches(q: &str, s: &Setting) -> bool {
     q.split_whitespace().all(|w| word_hit(w, &h))
 }
 
+/// Una opcion que hoy no tiene fila: `[cover] overlay` en auto (Live overlay la reemplaza; puesta a
+/// mano se muestra, con su aviso). La busqueda y la paleta tampoco la ofrecen.
+pub fn hidden(s: &Setting, cfg: &Config) -> bool {
+    s.key == "cover.overlay" && matches!(cfg.cover.overlay, crate::config::Auto::Preset)
+}
+
+/// El aviso de `[cover] overlay` puesto a mano: que hace con el arte del cover.
+fn overlay_note(cfg: &Config) -> String {
+    use crate::config::sections::cover::Preset;
+    let name = match &cfg.cover.overlay {
+        crate::config::Auto::Set(v) => v.trim().to_string(),
+        crate::config::Auto::Preset => String::new(),
+    };
+    let design = cfg.cover.design.trim();
+    let on_design = crate::cover::fetch::chosen(cfg) == Preset::Design && !design.is_empty();
+    match name.as_str() {
+        "" | "off" | "none" => "Overlay is Off: the cover design's own art is not drawn. Auto draws it.".into(),
+        _ if crate::cover::overlay::with_cover(cfg) => format!("Overlay: {name} is the cover's own design, the same as Auto."),
+        _ if on_design => format!("Overlay: {name} takes the place of {design}'s own art, which is drawn blank. Live overlay keeps the art and draws {name} on top of it."),
+        _ => format!("Overlay: {name} draws over the terminal. Live overlay is where that goes now, on top of any cover's art."),
+    }
+}
+
 /// Las filas de una opcion. `open`: los elementos desplegados (por id de su fila).
 fn rows_of(s: &'static Setting, cfg: &Config, keymap: &keys::Keymap, open: &HashSet<String>, shell: &ShellInfo, out: &mut Vec<Row>) {
     let page = s.key;
@@ -450,6 +475,21 @@ fn rows_of(s: &'static Setting, cfg: &Config, keymap: &keys::Keymap, open: &Hash
         }
         // Lo escribe la fila Render (settings/mod.rs, `follow_design`): no tiene fila propia.
         ("cover.render_by_design", _) => {}
+        // `[cover] overlay` es de antes de Live overlay: en auto no tiene fila. Puesto a mano, un aviso
+        // de que reemplaza el arte del cover, la fila (para volverlo a auto) y "Move to Live overlay".
+        ("cover.overlay", _) => {
+            if hidden(s, cfg) {
+                return;
+            }
+            out.push(Row::new(RowKind::Note, overlay_note(cfg), "", 0));
+            out.push(Row::new(RowKind::Edit { kind: s.kind, target: Target::Setting(s) }, s.label, s.help, 0));
+            if let Some(name) = super::overlay_to_move(cfg) {
+                let live = cfg.live.overlay.trim();
+                let instead = if live.is_empty() || live.eq_ignore_ascii_case(&name) { String::new() } else { format!(" It takes the place of the Live overlay you have now ({live}).") };
+                let help = format!("Sets Live overlay to {name} and Overlay back to Auto: the cover draws its own art again and {name} goes on top of it.{instead} Ctrl+Z undoes it.");
+                out.push(Row::new(RowKind::Button(Btn::MoveToLive), "Move to Live overlay", help, 0));
+            }
+        }
         // [profile.*]: un elemento por perfil.
         ("profile", _) => {
             for p in crate::pty::profiles(cfg).iter().chain(hidden_profiles(cfg).iter()) {
@@ -673,7 +713,7 @@ pub fn build(section: Section, query: &str, cfg: &Config, keymap: &keys::Keymap,
         return out;
     }
     for sec in Section::ALL {
-        let found: Vec<&'static Setting> = settings_of(sec).filter(|s| matches(q, s)).collect();
+        let found: Vec<&'static Setting> = settings_of(sec).filter(|s| matches(q, s) && !hidden(s, cfg)).collect();
         // Las acciones de la pagina Keys tambien se buscan por su nombre.
         let keys_hit: Vec<Action> = if sec == Section::Keys { keys::actions().filter(|a| q.split_whitespace().all(|w| word_hit(w, &format!("{} {}", a.label(), a.id())))).collect() } else { Vec::new() };
         // El boton del perfil se busca por lo que dice (en la pagina Prompt).
@@ -847,8 +887,9 @@ mod tests {
         let mut n = 0;
         for s in sections::all() {
             assert!(visible.contains(&s.section), "{} sin seccion en el riel", s.key);
-            // `cover.render_by_design` lo escribe la fila Render.
-            if matches!(s.key, "keys" | "profile" | "cover.render_by_design") {
+            // `cover.render_by_design` lo escribe la fila Render; `[cover] overlay` en auto no tiene
+            // fila (`hidden`, la prueba `overlay_row_only_when_set` de settings).
+            if matches!(s.key, "keys" | "profile" | "cover.render_by_design") || hidden(s, &cfg) {
                 continue;
             }
             let rows = build(s.section, "", &cfg, &km, &HashSet::new(), &ShellInfo::default());

@@ -34,6 +34,7 @@ use crate::keys::{self, Action, Chord};
 use crate::ui::Face;
 use crate::App;
 use crate::shell::{self, prompt};
+use crate::cover::design::Role;
 use crate::cover::preview;
 use rows::{Btn, Row, RowKind, SegField, Target};
 use textfield::{Edit, TextField};
@@ -226,6 +227,81 @@ fn follow_design(key: &str, c: &mut Config) {
     }
 }
 
+// --- Los diseños en las listas: covers en Design, efectos en Live overlay ---
+
+/// Que tiene que ser un diseño para estar en la lista de la fila `key`.
+fn role_for(key: &str) -> Option<Role> {
+    match key {
+        "cover.design" => Some(Role::Cover),
+        "live.overlay" => Some(Role::Effect),
+        _ => None,
+    }
+}
+
+/// Lo que se dice al lado de un valor que no es para la fila `key` (uno que ya estaba en la config:
+/// se sigue mostrando, con esto). `found`: `None`, no hay tal diseño; `Some(None)`, su design.json no
+/// se puede leer.
+fn misfit_of(key: &str, found: Option<Option<Role>>) -> Option<&'static str> {
+    let want = role_for(key)?;
+    match found {
+        None => Some("not found"),
+        Some(None) => Some("can't be read"),
+        Some(Some(r)) if r == want => None,
+        Some(Some(_)) if want == Role::Cover => Some("not a cover"),
+        Some(Some(_)) => Some("not an effect"),
+    }
+}
+
+/// `misfit_of` del diseño `name` (vacio, `off` o `none`: ninguno, nada que decir).
+pub fn misfit(key: &str, name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if matches!(name, "" | "off" | "none") {
+        return None;
+    }
+    misfit_of(key, crate::cover::design::find(name).map(|d| crate::cover::design::role(&d)))
+}
+
+/// La lista de una fila de diseños: (valor, nombre, ayuda). `all`: los de la carpeta con lo que son;
+/// `cur`: el valor de la fila y lo que es (como en `misfit_of`). Design: ninguno y los covers; Live
+/// overlay: ninguno y los efectos; Overlay (`[cover] overlay`, de antes de Live overlay): auto, off y
+/// el que tiene. El valor de ahora queda aunque no sea de la lista, con lo que le pasa al lado.
+fn design_choices(key: &str, all: &[(String, Option<Role>)], cur: (&str, Option<Option<Role>>)) -> Vec<(String, String, String)> {
+    let s = |x: &str| x.to_string();
+    let mut out = match key {
+        "cover.overlay" => vec![(s("auto"), s("Auto"), s("the design's own art")), (s("off"), s("Off"), String::new())],
+        _ => vec![(String::new(), s("None"), String::new())],
+    };
+    if let Some(want) = role_for(key) {
+        out.extend(all.iter().filter(|(_, r)| *r == Some(want)).map(|(n, _)| (n.clone(), n.clone(), String::new())));
+    }
+    let name = cur.0.trim();
+    if !matches!(name, "" | "auto" | "off" | "none") && !out.iter().any(|(v, _, _)| v.eq_ignore_ascii_case(name)) {
+        let hint = if key == "cover.overlay" { "replaces the art" } else { misfit_of(key, cur.1).unwrap_or("") };
+        out.push((name.to_string(), name.to_string(), hint.to_string()));
+    }
+    out
+}
+
+/// El diseño de `[cover] overlay` que "Move to Live overlay" pasa a `[live] overlay`: uno puesto a
+/// mano que no es el del cover (ese es lo mismo que auto) ni `off`.
+pub fn overlay_to_move(cfg: &Config) -> Option<String> {
+    let Auto::Set(v) = &cfg.cover.overlay else { return None };
+    let name = v.trim();
+    if matches!(name, "" | "off" | "none" | "auto") || crate::cover::overlay::with_cover(cfg) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// "Move to Live overlay": el diseño de `[cover] overlay` va a `[live] overlay` y `[cover] overlay`
+/// vuelve a auto, asi el cover dibuja su arte y el otro va encima. `false`: no habia que mover.
+pub fn move_to_live(c: &mut Config) -> bool {
+    let Some(name) = overlay_to_move(c) else { return false };
+    c.live.overlay = name;
+    c.cover.overlay = Auto::Preset;
+    true
+}
+
 /// La vista previa del cover: el ultimo que llego y el pedido en curso. Se pide uno por vez y al
 /// llegar se pide otro si la config ya es otra, asi un deslizador se ve mientras se mueve.
 #[derive(Default)]
@@ -362,7 +438,7 @@ impl Drawer {
         self.zone == Zone::Rows
             && self.row().is_some_and(|r| match &r.kind {
                 RowKind::Edit { target, .. } | RowKind::Item { target, .. } | RowKind::Add(target) => target.setting().section == Section::Cover,
-                RowKind::Button(b) => matches!(b, Btn::Replay | Btn::PickMedia | Btn::PickMediaFolder),
+                RowKind::Button(b) => matches!(b, Btn::Replay | Btn::PickMedia | Btn::PickMediaFolder | Btn::MoveToLive),
                 _ => false,
             })
     }
@@ -1403,6 +1479,7 @@ impl App {
             Btn::JsonEdit => self.json_edit(),
             Btn::JsonCopy => self.json_copy(),
             Btn::JsonPaste => self.json_paste(),
+            Btn::MoveToLive => self.overlay_move(),
             Btn::AddSend => {
                 let i = self.drawer.as_ref().map(|d| d.sel).unwrap_or(0);
                 self.start_record(i, Recording::Send);
@@ -1808,22 +1885,15 @@ impl App {
                 }
                 out
             }
-            // El overlay vivo: los diseños que dicen que son para eso (`"live": true`) primero.
-            Kind::Text if target.setting().key == "live.overlay" => {
-                let mut names: Vec<(bool, String)> = crate::cover::design::list().into_iter().map(|n| (crate::cover::design::find(&n).is_some_and(|d| crate::cover::design::is_live(&d)), n)).collect();
-                // Estable: dentro de cada grupo, el orden alfabetico de `list`.
-                names.sort_by_key(|(live, _)| !*live);
-                let none = item(Value::Str(String::new()), "None".into(), String::new());
-                std::iter::once(none).chain(names.into_iter().map(|(live, n)| item(Value::Str(n.clone()), n, if live { "live".into() } else { String::new() }))).collect()
-            }
-            // Los diseños que hay en su carpeta.
+            // Los diseños de su carpeta: covers en Design, efectos en Live overlay (y en Overlay, el de
+            // antes, nada mas que auto, off y el que tiene).
             Kind::Text if picks(target.setting().key) => {
-                let first: &[(&str, &str, &str)] = if target.setting().key == "cover.overlay" { &[("auto", "Auto", "the design's own art"), ("off", "Off", "")] } else { &[("", "None", "")] };
-                let fixed = first.iter().map(|(v, l, h)| item(Value::Str(v.to_string()), l.to_string(), h.to_string()));
-                // Uno hecho para el overlay vivo, puesto aca, reemplaza el arte del diseño: que se vea.
-                let over = target.setting().key == "cover.overlay";
-                let hint = |n: &str| if over && crate::cover::design::find(n).is_some_and(|d| crate::cover::design::is_live(&d)) { "meant for Live overlay".to_string() } else { String::new() };
-                fixed.chain(crate::cover::design::list().into_iter().map(|n| item(Value::Str(n.clone()), n.clone(), hint(&n)))).collect()
+                use crate::cover::design;
+                let key = target.setting().key;
+                let all: Vec<(String, Option<Role>)> = if role_for(key).is_some() { design::list().into_iter().map(|n| { let r = design::find(&n).and_then(|d| design::role(&d)); (n, r) }).collect() } else { Vec::new() };
+                let cur = self.row_value(&target).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                let found = design::find(&cur).map(|d| design::role(&d));
+                design_choices(key, &all, (&cur, found)).into_iter().map(|(v, l, h)| item(Value::Str(v), l, h)).collect()
             }
             _ => choices(Some(target.setting()), kind).into_iter().map(|(v, l)| {
                 let hint = v.as_str().unwrap_or("").to_string();
@@ -2793,6 +2863,21 @@ impl App {
             d.cover.get_or_insert_with(CoverView::default).replay = true;
         }
     }
+
+    /// "Move to Live overlay": un cambio mas (se guarda y se deshace como los otros). La fila de
+    /// Overlay se va con el (queda en auto); queda elegida la de Live overlay.
+    fn overlay_move(&mut self) {
+        let Some(name) = overlay_to_move(&self.base_cfg()) else { return };
+        self.commit("", |c| if move_to_live(c) { Ok(()) } else { Err("Nothing to move.".into()) });
+        if let Some(d) = self.drawer.as_mut() {
+            if let Some(i) = d.rows.iter().position(|r| matches!(&r.kind, RowKind::Edit { target, .. } if target.setting().key == "live.overlay")) {
+                d.sel = i;
+            }
+            d.message = Some(format!("{name} is now the Live overlay; Overlay is back to Auto. Ctrl+Z undoes it."));
+        }
+        self.scroll_to_sel();
+        self.render();
+    }
 }
 
 impl App {
@@ -3026,5 +3111,94 @@ mod tests {
             }
         }
         assert_eq!(config::file::parse(&doc.text()).0, old);
+    }
+
+    /// Lo que dice una fila de diseños de un valor que no es para ella.
+    #[test]
+    fn design_misfits() {
+        assert_eq!(misfit_of("cover.design", Some(Some(Role::Cover))), None);
+        assert_eq!(misfit_of("cover.design", Some(Some(Role::Effect))), Some("not a cover"));
+        assert_eq!(misfit_of("live.overlay", Some(Some(Role::Cover))), Some("not an effect"));
+        assert_eq!(misfit_of("live.overlay", Some(Some(Role::Effect))), None);
+        assert_eq!(misfit_of("live.overlay", Some(None)), Some("can't be read"));
+        assert_eq!(misfit_of("cover.design", None), Some("not found"));
+        assert_eq!(misfit_of("cover.overlay", Some(Some(Role::Effect))), None);
+        assert_eq!(misfit("cover.design", ""), None);
+        assert_eq!(misfit("live.overlay", "off"), None);
+    }
+
+    /// Design lista los covers, Live overlay los efectos, Overlay auto, off y el que tiene; uno roto en
+    /// ninguna. El valor de ahora queda aunque no sea de la lista, con su aviso.
+    #[test]
+    fn design_lists() {
+        let all: Vec<(String, Option<Role>)> = [("afterlight", Some(Role::Effect)), ("broken", None), ("gargantua", Some(Role::Cover)), ("ronin", Some(Role::Cover)), ("wick", Some(Role::Effect))]
+            .iter()
+            .map(|(n, r)| (n.to_string(), *r))
+            .collect();
+        let values = |l: Vec<(String, String, String)>| l.into_iter().map(|(v, _, h)| format!("{v}{}", if h.is_empty() { String::new() } else { format!(" ({h})") })).collect::<Vec<_>>();
+        assert_eq!(values(design_choices("cover.design", &all, ("ronin", Some(Some(Role::Cover))))), ["", "gargantua", "ronin"]);
+        assert_eq!(values(design_choices("cover.design", &all, ("", None))), ["", "gargantua", "ronin"]);
+        assert_eq!(values(design_choices("cover.design", &all, ("afterlight", Some(Some(Role::Effect))))), ["", "gargantua", "ronin", "afterlight (not a cover)"]);
+        assert_eq!(values(design_choices("cover.design", &all, ("broken", Some(None)))), ["", "gargantua", "ronin", "broken (can't be read)"]);
+        assert_eq!(values(design_choices("live.overlay", &all, ("wick", Some(Some(Role::Effect))))), ["", "afterlight", "wick"]);
+        assert_eq!(values(design_choices("live.overlay", &all, ("ronin", Some(Some(Role::Cover))))), ["", "afterlight", "wick", "ronin (not an effect)"]);
+        assert_eq!(values(design_choices("live.overlay", &all, ("gone", None))), ["", "afterlight", "wick", "gone (not found)"]);
+        assert_eq!(values(design_choices("cover.overlay", &all, ("auto", Some(None)))), ["auto (the design's own art)", "off"]);
+        assert_eq!(values(design_choices("cover.overlay", &all, ("afterlight", Some(Some(Role::Effect))))), ["auto (the design's own art)", "off", "afterlight (replaces the art)"]);
+    }
+
+    /// `[cover] overlay` en auto no tiene fila (ni en la busqueda); puesto a mano, el aviso, la fila y
+    /// "Move to Live overlay", que no aparece con off ni con el diseño del cover.
+    #[test]
+    fn overlay_row_only_when_set() {
+        let rows_for = |text: &str, q: &str| {
+            let (cfg, issues) = config::file::parse(text);
+            assert!(issues.is_empty(), "{issues:?}");
+            rows::build(Section::Cover, q, &cfg, &keys::Keymap::new(&cfg), &HashSet::new(), &rows::ShellInfo::default())
+        };
+        let has = |rows: &[Row], key: &str| rows.iter().any(|r| matches!(&r.kind, RowKind::Edit { target, .. } if target.setting().key == key));
+        let moves = |rows: &[Row]| rows.iter().any(|r| r.kind == RowKind::Button(Btn::MoveToLive));
+        let plain = rows_for("[cover]\npreset = \"design\"\ndesign = \"gargantua\"\n", "");
+        assert!(!has(&plain, "cover.overlay") && has(&plain, "live.overlay") && has(&plain, "cover.design"));
+        assert!(!has(&rows_for("[cover]\ndesign = \"gargantua\"\n", "overlay"), "cover.overlay"));
+        let set = rows_for("[cover]\npreset = \"design\"\ndesign = \"gargantua\"\noverlay = \"afterlight\"\n", "");
+        assert!(has(&set, "cover.overlay") && moves(&set));
+        let note = set.iter().find(|r| r.kind == RowKind::Note && r.label.starts_with("Overlay:")).expect("the notice");
+        assert!(note.label.contains("afterlight takes the place of gargantua's own art"), "{}", note.label);
+        let off = rows_for("[cover]\npreset = \"design\"\ndesign = \"gargantua\"\noverlay = \"off\"\n", "");
+        assert!(has(&off, "cover.overlay") && !moves(&off));
+        let own = rows_for("[cover]\npreset = \"design\"\ndesign = \"gargantua\"\noverlay = \"gargantua\"\n", "");
+        assert!(has(&own, "cover.overlay") && !moves(&own));
+    }
+
+    /// "Move to Live overlay": `[live] overlay` pasa a ser el diseño y `[cover] overlay` sale del archivo
+    /// (auto); lo demas del archivo queda como estaba.
+    #[test]
+    fn move_to_live_overlay() {
+        let text = "[font]\nsize = 12\n\n[cover]\ngap = 0\ndesign = \"gargantua\" # mio\npreset = \"design\"\noverlay = \"afterlight\"\n\n[appearance]\npreset = \"ethereon\"\n";
+        let (old, issues) = config::file::parse(text);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(overlay_to_move(&old).as_deref(), Some("afterlight"));
+        let mut new = old.clone();
+        assert!(move_to_live(&mut new));
+        assert_eq!((new.live.overlay.as_str(), &new.cover.overlay), ("afterlight", &Auto::Preset));
+        assert!(!move_to_live(&mut new.clone()), "nothing left to move");
+        let path = std::env::temp_dir().join(format!("etherm-test-move-{}.toml", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        config::file::save_changes(&path, &old, &new).unwrap();
+        let out = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!out.contains("overlay = \"afterlight\"\n\n[appearance]") && out.contains("design = \"gargantua\" # mio"), "{out}");
+        assert!(out.contains("[live]\noverlay = \"afterlight\""), "{out}");
+        assert_eq!(config::file::parse(&out).0, new, "{out}");
+        // Con otro Live overlay, lo reemplaza; off y el diseño del cover no se mueven.
+        let mut c = old.clone();
+        c.live.overlay = "gloamwater".into();
+        assert!(move_to_live(&mut c) && c.live.overlay == "afterlight");
+        for v in ["off", "gargantua", "auto"] {
+            let mut c = old.clone();
+            c.cover.overlay = Auto::Set(v.into());
+            assert!(!move_to_live(&mut c), "{v}");
+        }
     }
 }

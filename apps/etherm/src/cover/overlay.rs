@@ -62,11 +62,26 @@ pub fn chosen(cfg: &Config) -> std::result::Result<Option<Pick>, String> {
     if matches!(name, "" | "off" | "none") {
         return Ok(None);
     }
+    if matches!(cfg.cover.overlay, Auto::Set(_)) && !with_cover(cfg) {
+        legacy_note(name);
+    }
     let mode = if with_cover(cfg) { design::mode_for(cfg, name) } else { design::own_mode(cfg, name) };
     match design::find(name) {
         Some(dir) => Ok(Some(Pick { dir, mode })),
         None if matches!(cfg.cover.overlay, Auto::Preset) => Ok(None),
         None => Err(format!("Overlay: no design {name:?}.")),
+    }
+}
+
+/// `[cover] overlay` con otro diseño sigue andando como siempre, pero reemplaza el arte del cover:
+/// al registro (events.rs) que `[live] overlay` lo pone encima sin sacarlo. Una vez por proceso por
+/// diseño; no se cambia la config sola (Settings ofrece "Move to Live overlay").
+fn legacy_note(name: &str) {
+    static TOLD: Mutex<String> = Mutex::new(String::new());
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if *told != name {
+        crate::events::note(&format!("config: [cover] overlay = {name:?} replaces the cover design's art; [live] overlay = {name:?} draws it on top and keeps the art (Settings > Cover > Move to Live overlay)"));
+        *told = name.to_string();
     }
 }
 

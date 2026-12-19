@@ -17,12 +17,11 @@ This is also the guide for an agent asked to "make me a cover / a pet / an effec
 # etherm.toml (or Settings → Cover)
 [cover]
 preset = "design"
-design = "ethereon"      # a folder of designs, or the path of one
-overlay = "auto"         # auto: the design's own. A design's name: that one's instead (the design's art is gone). off
+design = "ethereon"      # a cover: a folder of designs, or the path of one
 render = ""              # the design's default mode; see "Render modes"
 
 [live]
-overlay = "gloamwater"   # always alive over the whole terminal, on top of the cover's; see "Live overlays"
+overlay = "gloamwater"   # an effect, always alive over the whole terminal, on top of the cover's; see "Live overlays"
 ```
 
 [`apps/etherm/designs/ethereon`](../apps/etherm/designs/ethereon) is a complete example: engravings that
@@ -85,13 +84,29 @@ memory per design: make them only as big as they are drawn.
 }
 ```
 
-`"live": true` says the design is meant as a live overlay (an effect for any cover, see
-[Live overlays](#live-overlays)): Settings lists it first in Live overlay, and marks it in Overlay as meant for the
-other row. It changes nothing else. Unknown keys are warnings (keys that start with `$` or `_` are notes). Errors are shown in the tab
+`"live": true` says the design is an effect even if it has a cover ([A cover or an
+effect](#a-cover-or-an-effect)): Settings lists it in Live overlay and not in Design. It changes nothing else. Unknown keys are warnings (keys that start with `$` or `_` are notes). Errors are shown in the tab
 instead of the cover.
 
 **Colors**: `#rrggbb`, `fg`, `bg`, `accent`, `dim`, `cursor`, `ansi:3`, `green`, `bright-blue`, a name from
 `colors`, or `athanor:<key>` from athanor's active palette. A list means the first one that exists.
+
+### A cover or an effect
+
+Settings → Cover lists a design in one place, by what its `design.json` has:
+
+| Kind | What it has | Listed in |
+|---|---|---|
+| **Cover** | a `cover` (or `"splash"`) with at least one layer, in the design or in one of its `modes`; with or without an overlay of its own | Design |
+| **Effect** | an `overlay` and no cover layers, or `"live": true` (which wins over cover layers) | Live overlay |
+
+A design with both a cover and an overlay (gargantua, ronin, sailboat: the overlay draws the cover's art) is a
+cover. A `design.json` that is not valid JSON, or that has neither layers nor an overlay, is in neither list;
+`--check-design` says what is wrong with it. A value the config already has that is not of a row's list (an
+effect as Design, a cover or a broken one as Live overlay) still shows in that row, with "not a cover", "not an
+effect" or "can't be read" next to it. Nothing else changes: an effect named in `[cover] design` still loads as
+before, with an empty cover. Settings reads each `design.json` once and again only when a file in its folder
+changes (`design::role`).
 
 ### `cover`
 
@@ -227,10 +242,14 @@ pixels. It writes `Next[i]`; `overlay` reads the same as `State[i]`:
 
 ### Live overlays
 
-`[cover] overlay` decides which design draws over the terminal **in place of** the cover design's own overlay. A
-design that is only an effect (a pet, a sea behind the text, caret trails) put there takes the place of the
-cover's art. `[live] overlay` (Settings → Cover → Live overlay) runs one more design **alongside** it, over the
-whole terminal, all the time, with any cover or none.
+`[live] overlay` (Settings → Cover → Live overlay) runs an effect **alongside** the cover design's own overlay,
+over the whole terminal, all the time, with any cover or none.
+
+`[cover] overlay`, from before Live overlay, decides which design draws **in place of** the cover design's own
+overlay: `auto` (the default) is the design's own, `off` none. It still works, but an effect put there takes the
+place of the cover's art, so Settings shows that row only when it is not `auto`, with a notice and **Move to
+Live overlay** (`[live] overlay` = that design, `[cover] overlay` = `auto`, undoable). Etherm notes it in
+`events.log` and never changes the file by itself.
 
 | | Cover's overlay | Live overlay |
 |---|---|---|
@@ -257,7 +276,7 @@ at 164x46 on an RTX 5070 (median of 5 runs, per frame), gargantua alone 1.19 ms,
 returns `term(px)` 1.26 ms, with `afterlight` 1.20 ms and with `gloamwater` 1.31 ms (1.23 ms alone).
 
 The same design in both is drawn once. A design meant as a live overlay should draw behind text with `behind`,
-keep `fps` as low as it looks right, and say `"live": true`.
+keep `fps` as low as it looks right, and have no cover layers (or say `"live": true`).
 
 ### Where the cover is
 

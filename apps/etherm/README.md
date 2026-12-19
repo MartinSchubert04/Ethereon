@@ -145,7 +145,7 @@ there is no Save button.
   window, shrunk to fit left of the drawer, with the cover and the prompt. See
   [Preview](#preview).
 - **Ctrl+Shift+S** opens the same drawer over the tab in **This tab** on every page, Cover included,
-  for editing what you see right now (font, colors, cursor, padding, cover, overlay) on the real
+  for editing what you see right now (font, colors, cursor, padding, cover, live overlay) on the real
   terminal. Sample and Preview are still there if you click them.
 - **This tab / Sample**: Sample replaces the grid with sample output (ls, git diff, logs, the 256
   colors, text styles, box drawing, icons) to judge a scheme or a font.
@@ -510,23 +510,37 @@ where each goes) and, if it wants, shaders: to draw an image, to go from one ima
 the whole terminal (the **overlay**: a pet, rain, a CRT). Nothing is compiled into Etherm, and saving a file
 shows the change in the open tabs (the overlay) and in the next ones (the cover).
 
+Designs come in two kinds, and Settings lists each where it works:
+
+- A **cover** (gargantua, ronin, sailboat...) has a cover: the text panel and the marker cells its overlay draws
+  its art on. **Design** lists only covers.
+- An **effect** (a pet, a sea behind the text, caret trails, `mascot`, `music`) is only an overlay, with no cover
+  text: it draws over the whole terminal. **Live overlay** lists only effects.
+
+What makes one or the other is in its `design.json` ([docs/etherm-designs.md](../../docs/etherm-designs.md#a-cover-or-an-effect)).
+A design whose `design.json` can't be read is in neither list. A value already in the config that is not of its
+list (an effect as Design) still shows in its row, with a note such as "not a cover".
+
 ```toml
 [cover]
 preset = "design"
-design = "ethereon"
-overlay = "auto"      # auto: the design's own (it draws the cover's art); a design's name: that one's instead; off
+design = "ethereon"   # a cover
 render = ""           # empty: the design's default; one of its modes (hd, dots...) or original, ascii, dither, dots
 
 [live]
-overlay = "gloamwater" # a design that lives over the whole terminal all the time, on top of the cover's
+overlay = "gloamwater" # an effect that lives over the whole terminal all the time, on top of the cover's art
 ```
 
-**Live overlay** (Settings → Cover → Live overlay) is a second overlay that runs alongside the cover design's own
-instead of replacing it: a pet, a world behind the text, effects on what you type. The cover design keeps its art
-at the top of new tabs, and the live one goes on over the whole terminal before and after the cover scrolls away,
-in every tab, with any cover or none. `[cover] overlay = "<name>"` still exists, but it takes the place of the
-design's own overlay, so the design's art is gone (and its marker cells are drawn blank). Designs that say
-`"live": true` in their `design.json` are listed first in Live overlay.
+**Live overlay** (Settings → Cover → Live overlay) runs alongside the cover design's own overlay instead of
+replacing it: the cover design keeps its art at the top of new tabs, and the live one goes on over the whole
+terminal before and after the cover scrolls away, in every tab, with any cover or none.
+
+`[cover] overlay` is the older way, from before Live overlay. It still works as it did: `auto` (the default) is
+the design's own overlay, `off` none, and a design's name takes the place of the design's own overlay, so the
+design's art is gone (its marker cells are drawn blank). Settings has no row for it while it is `auto`. Set to
+anything else, the Cover page shows it with a notice saying what it does and, for another design's name, a
+**Move to Live overlay** button: it sets `[live] overlay` to that design and `[cover] overlay` back to `auto`, saved
+like any other change (Ctrl+Z undoes it). Etherm never moves it by itself; `events.log` notes it once per process.
 
 **Render** (Settings → Cover → Render) picks how the design is drawn: one of the modes the design brings (the
 same ship as a realistic render or in dots) or one that works with any design, redrawing what its overlay draws
