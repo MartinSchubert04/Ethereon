@@ -2,6 +2,7 @@
 name = "ethereon-core"
 version = "3.19.0"
 edition = "2021"
+license = "MIT"
 description = "Broker de Ethereon: vault, SSH, reglas, enmascarado, auditoria y servidor MCP. Sin interfaz."
 
 [dependencies]

@@ -35,6 +35,8 @@ Ordered by how much they contribute versus how much they cost.
 | Test the serial console with a real device | 6 | It was written without hardware: plug a cable into a switch and check (a) the port list and the raw terminal, (b) the agent's `run` with login, `enable` and `--More--`, (c) that typing in the terminal while the agent runs a command doesn't break it (they share the port; the agent's command takes the turn but the person's keystrokes also get through), (d) keystroke latency on Windows (the port handles one operation at a time: a write waits up to 50 ms for the ongoing read, `serial::READ_WAIT`). Whatever doesn't fit a device (odd prompt, different pager) is fixed in `serial::PAGERS` or with the host's prompt pattern |
 | Serial console: have the terminal warn if the automatic login failed | 6 | On connect, `test_host` attempts the login and `enable` (`serial::ready`) and the console opens anyway even if there's no prompt (device off, booting); today the reason only ends up in "Show logs" |
 | Serial console: commands that ask for confirmation (`reload`, `write erase`) | 6 | They hit the timeout. If needed, a list of answers to prompts (`[confirm]` → Enter) configurable per host |
+| Change capsules on network gear (serial): config diff and restore over TFTP | 6 | Not built: capsules only follow SSH hosts. On a switch the "file" is the running config: `show running-config` before and after, and a restore through the TFTP server in Network. Needs the serial console tested first |
+| Commit confirmed with a real firewall | 2 | The firewall path (save the rules, restore them on revert) is only unit-tested as script text: the test containers have no `iptables`/`nft` and no `NET_ADMIN`. The automatic revert was tested end to end with an sshd `DenyUsers` lockout (`tests/safety.rs`). Try it on a VM with `iptables -I INPUT -p tcp --dport 22 -j DROP` |
 
 ### Etherm, a native terminal
 
@@ -137,6 +139,12 @@ Phase 6 (December 2026): designs, so a new look needs no release. How to write t
 
 | Decision | Discarded alternative | Reason |
 |---|---|---|
+| Taint guard: remember the addresses, domains and SSH keys each output brought, per device, and ask when a later command sends or fetches with one | Scanning outputs for injection phrases only | A planted instruction can be worded any way; what it needs in the end is an address or a key to reach out with, and Ethereon sees both the output and the command |
+| Taint memory kept across vault locks and agent access off | Clearing it with the approvals and inspect windows | Clearing permissions on lock is safe; clearing a protective memory is not: the agent still has the planted text in its context after autolock |
+| Change capsules copy the files on the server (`/var/tmp/ethereon-<id>`, 700) and only the masked diff travels | Copying the files to this PC | File contents are output like any other: they would have to be masked, and a masked copy cannot be restored |
+| Commit confirmed: a revert armed on the server before the command, disarmed by a fresh SSH login | Ethereon reverting after a failed check | If the command cut the access, Ethereon can no longer reach the server to revert it |
+| Learned rules read only signed audit lines that verify | Reading every audit line | The audit is a plain file the agent could append to; an unsigned line could teach a rule |
+| Rules that run without asking never cover sudo | Letting the person decide per rule | One broad `mkdir -p` learned from user-level approvals would silently run as root |
 | Etherm draws the athanor cover natively and feeds it to the emulator before spawning the shell; the profile skips its own cover under `TERM_PROGRAM=Etherm` | Letting `splash.ps1` draw it | The script runs after .NET, oh-my-posh and the profile: ~2 s. Natively it costs ~3 ms and is in the first frame. ConPTY's `INHERIT_CURSOR` puts the shell below it |
 | Etherm copies Ethereon's Neovim theme (the user's reference), athanor's PxPlus style stays behind `ETHERM_STYLE=athanor` | Athanor's PxPlus look | The screenshot the user asked to match is Ethereon with the Neovim theme |
 | Fonts embedded in the exe (JetBrains Mono, Symbols Nerd Font Mono) and box/block glyphs drawn in software like xterm's customGlyphs | Installed fonts | The look doesn't depend on what's installed; the pixel clock, sigil and bars are seamless |
