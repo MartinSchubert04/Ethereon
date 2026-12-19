@@ -78,6 +78,7 @@
                     {#if r.reason}<span>Reason</span><span>{r.reason}</span>{/if}
                     {#if r.detail}<span>Detail</span><span>{r.detail}</span>{/if}
                     {#if r.approved_by}<span>Approved by</span><span>{r.approved_by}</span>{/if}
+                    {#if r.tool}<span>Tool</span><span class="mono">{r.tool}</span>{/if}
                     {#if r.client}<span>From</span><span class="mono">{r.client}</span>{/if}
                     {#if r.bytes != null}<span>File size</span><span>{human(r.bytes)}</span>{/if}
                     {#if r.output_sha256}<span>{r.bytes != null ? "File SHA-256" : "Output SHA-256"}</span><span class="mono">{r.output_sha256}</span>{/if}

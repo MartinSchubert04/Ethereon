@@ -419,6 +419,13 @@
           <DurationInput label="Keep idle SSH connections" min={1} bind:minutes={s.keep_alive_minutes} />
         </div>
         <div class="chk"><Switch bind:checked={s.audit_output}>Save the (masked) output in the audit log, not only its hash</Switch></div>
+        <div class="field chk">
+          <Switch bind:checked={s.taint_guard}>Taint guard</Switch>
+          <span class="hint">A command that uses an address or SSH key that first showed up in a server's output waits for you, whatever the host's mode (Free excepted), and the card says where it came from.</span>
+        </div>
+        <label class="field">Commit confirmed (seconds) <span class="hint">If Ethereon can't log in again after a command that can cut access (firewall, network, sshd config), the server puts it back this long after the command's time limit. 0 = off.</span>
+          <input class="num" type="number" min="0" bind:value={s.confirm_revert_secs} />
+        </label>
       </div>
       <div><button class="btn primary" onclick={saveSettings}>Save</button></div>
       <div class="sub">Startup</div>

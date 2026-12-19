@@ -5,10 +5,10 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::State;
-use ethereon_core::broker::{Alert, ApprovalView, Decision, InspectWindow, Revealed};
+use ethereon_core::broker::{Alert, ApprovalView, Change, Decision, InspectWindow, Revealed, UndoResult};
 use ethereon_core::export::{self, Format};
 use ethereon_core::model::*;
-use ethereon_core::{audit::Entry, import, policy, Error};
+use ethereon_core::{audit::Entry, import, learn, policy, Error};
 
 use crate::AppState;
 
@@ -566,6 +566,36 @@ pub fn approvals_list(s: State<AppState>) -> Vec<ApprovalView> {
 #[tauri::command]
 pub fn approval_resolve(s: State<AppState>, id: u64, decision: Decision) -> R<()> {
     s.broker.resolve(id, decision)
+}
+
+/// Changes the agent made that can be undone (see `capsule.rs`).
+#[tauri::command]
+pub fn changes_list(s: State<AppState>) -> Vec<Change> {
+    s.broker.changes()
+}
+
+#[tauri::command]
+pub async fn change_undo(s: State<'_, AppState>, id: u64, force: bool) -> R<UndoResult> {
+    s.broker.undo_change(id, force).await
+}
+
+/// Rules learned from approvals, backtested (see `learn.rs`). Replaying the audit can take a
+/// moment, so it runs off the main thread.
+#[tauri::command]
+pub async fn learn_suggestions(s: State<'_, AppState>) -> R<Vec<learn::Suggestion>> {
+    let b = s.broker.clone();
+    tauri::async_runtime::spawn_blocking(move || b.learn_suggestions()).await.map_err(|e| invalid(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn rules_backtest(s: State<'_, AppState>, target: learn::Target, policy: Policy) -> R<learn::Backtest> {
+    let b = s.broker.clone();
+    tauri::async_runtime::spawn_blocking(move || b.backtest(&target, &policy)).await.map_err(|e| invalid(e.to_string()))?
+}
+
+#[tauri::command]
+pub fn rules_apply(s: State<AppState>, target: learn::Target, kind: learn::Kind, rules: Vec<String>) -> R<()> {
+    s.broker.apply_rules(&target, kind, &rules)
 }
 
 #[tauri::command]

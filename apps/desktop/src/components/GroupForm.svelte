@@ -26,7 +26,7 @@
 <Drawer title={original ? `Group ${original}` : "New group"} {onclose} onsave={save}>
   <label class="field">Name<input bind:value={name} placeholder="production" /></label>
   <div class="section-title">Rules for every host in the group</div>
-  <PolicyEditor bind:policy />
+  <PolicyEditor bind:policy target={original ? { group: original } : null} />
   {#snippet footer()}
     {#if original}<button class="btn danger" onclick={remove}>Delete</button>{/if}
     <span class="grow"></span>

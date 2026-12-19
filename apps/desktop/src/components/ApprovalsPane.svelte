@@ -3,6 +3,7 @@
   // por el mismo evento "approvals" en todas las ventanas, asi que esta siempre al dia.
   import { Lock } from "@lucide/svelte";
   import ApprovalList from "./ApprovalList.svelte";
+  import ChangeList from "./ChangeList.svelte";
   import { app } from "../lib/state.svelte";
 
   // `bare`: dentro de un mosaico, donde el marco ya pone el nombre y el fondo.
@@ -22,7 +23,7 @@
       <span class="sub">{app.approvals.length ? `${app.approvals.length} waiting` : "Nothing waiting"}</span>
     </div>
   {/if}
-  {#if app.status?.unlocked}<ApprovalList compact />{/if}
+  {#if app.status?.unlocked}<ApprovalList compact /><ChangeList compact />{/if}
 </div>
 
 <style>
