@@ -221,6 +221,10 @@ right_click = "copy-or-paste"   # copy-or-paste (today) | paste | none
 warn_multiline = false
 warn_bytes = 0             # 0 = off
 sanitize = true            # drop ESC and other C0 except \t \r \n inside bracketed paste
+drop = "auto"              # files dropped from Explorer: auto (quoted for the shell in front: pwsh
+                           # 'C:\a b', cmd "C:\a b", WSL '/mnt/c/a b', Git Bash '/c/a b'; nothing over
+                           # ssh) | windows (like Windows Terminal: "C:\a b") | off. Dropped text is a
+                           # paste. With Settings open a drop imports (scheme, prompt, cover image).
 
 [highlight]
 enabled = true

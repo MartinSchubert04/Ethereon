@@ -23,6 +23,7 @@ mod bell;
 mod chrome;
 mod config;
 mod detach;
+mod dragdrop;
 mod embed;
 mod emu;
 mod events;
@@ -124,6 +125,12 @@ const TIMER_ANIM: usize = 7;
 const TIMER_PREVIEW: usize = 8;
 /// Un panel de embed que espera su overlay y su cover para mostrarse (`App::embed_reveal`).
 const TIMER_REVEAL: usize = 9;
+/// Un panel de embed toma el foco despues de que se solto algo en el (dragdrop.rs).
+const TIMER_DROP_FOCUS: usize = 40;
+/// Registrar la ventana para soltar archivos, despues de crearla (dragdrop.rs): fuera del arranque.
+const WM_DROP_REGISTER: u32 = WM_APP + 40;
+/// Un arrastre salio de la ventana mientras la app estaba ocupada: sacar el borde (dragdrop.rs).
+const WM_DRAG_END: u32 = WM_APP + 41;
 /// Lo maximo que se espera a que ConPTY termine un cuadro suyo antes de dibujar (ver
 /// `request_frame`); sus cuadros tardan hasta ~3.5 ms en llegar enteros aca.
 const PAINT_WAIT: Duration = Duration::from_millis(6);
@@ -272,6 +279,8 @@ struct App {
     /// `etherm --settings`: la ventana es solo para configurar (Ethereon, Settings → Etherm);
     /// cerrar settings la cierra.
     settings_only: bool,
+    /// Algo arrastrado encima de la ventana (dragdrop.rs): el borde y la barra de lo que pasaria.
+    drag: Option<dragdrop::Drag>,
 }
 
 /// Duracion de un refresco del monitor de la ventana, segun su modo de video; 60 Hz si no se puede
@@ -514,6 +523,10 @@ impl App {
                 self.renderer.clear_glyphs();
                 view::build(&mut emu, &mut self.renderer, &mut t.v, &pal, &mut self.cells);
             }
+            // Algo arrastrado encima: lo que pasaria al soltarlo, arriba a la derecha.
+            if let Some((label, ok)) = self.drag.as_ref().filter(|_| self.drawer.is_none()).and_then(|d| d.bar()) {
+                overlay::drop_bar(&mut self.cells, emu.term.columns(), label, ok, &pal, &mut self.renderer);
+            }
             self.renderer.over.prompt(emu.at_prompt);
             (emu.term.grid().history_size(), emu.term.grid().display_offset(), emu.cover_shift, emu.cover_place())
         };
@@ -562,6 +575,10 @@ impl App {
             // vea: `Emu::marks()` ya no recorre el historial en cada salida (paquete C).
             let show_bar = view::scrollbar(offset > 0 || self.tab().scrollbar_until.is_some_and(|t| t > now));
             self.mark_quads(show_bar, history);
+            // Algo arrastrado encima (dragdrop.rs): un borde con el color del tema.
+            if let Some(q) = self.drag_quad(g.panel(), &pal) {
+                self.quads.push(q);
+            }
             if show_bar && history > 0 {
                 let top0 = self.grid[1] as f32;
                 let h = (self.rows as u32 * m.cell_h) as f32;
@@ -2167,7 +2184,31 @@ unsafe fn hit_test(hwnd: HWND, sx: i32, sy: i32) -> u32 {
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_DESTROY {
+        dragdrop::revoke(hwnd);
+    }
     let handled = match msg {
+        // Soltar archivos (dragdrop.rs): se registra con la ventana ya creada y se saca antes de
+        // destruirla. Sus avisos no pasan por la app: llaman ellos a `with_app_for`.
+        WM_CREATE => {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_DROP_REGISTER, WPARAM(0), LPARAM(0));
+            }
+            None
+        }
+        WM_DROP_REGISTER => {
+            dragdrop::register(hwnd);
+            Some(())
+        }
+        WM_DRAG_END => with_app_for(hwnd, |a| a.drag_leave()),
+        WM_TIMER if wp.0 == TIMER_DROP_FOCUS => {
+            dragdrop::focus_after_drop(hwnd);
+            Some(())
+        }
+        WM_TEST if test_mode() && wp.0 == 8 => {
+            dragdrop::test(hwnd, lp.0);
+            Some(())
+        }
         WM_WAKE => with_app_for(hwnd, |a| a.on_wake(wp.0)),
         WM_ENTERSIZEMOVE => with_app_for(hwnd, |a| a.in_modal = true),
         WM_EXITSIZEMOVE => with_app_for(hwnd, |a| {
@@ -2827,6 +2868,7 @@ fn run() -> Result<(), String> {
         comparing: false,
         embed: None,
         settings_only,
+        drag: None,
     };
     let frame_timer = app.frame_timer;
     trace::mark("app-ready");

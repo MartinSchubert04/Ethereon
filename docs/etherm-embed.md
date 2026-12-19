@@ -153,6 +153,22 @@ what every keyboard activation did before; `WA_ACTIVE` with the minimized flag, 
 `WM_SETFOCUS`, gives it back to the pane. A real Alt+Tab or restore from the taskbar was not tried
 (it needs the user's desktop).
 
+### Drag and drop
+
+Each pane registers its own OLE drop target (`RegisterDragDrop` on the pane HWND, `dragdrop.rs`);
+nothing goes over the protocol. OLE looks for the target from the window under the mouse upwards, so
+a pane (a child window above the webview, cross-process) gets the drop before Ethereon's webview, and
+in a tiled tab each pane gets the drops over it. A drop over Ethereon's UI, or over a `holes` rect
+(the region is cut out, so `WindowFromPoint` returns the webview there), still goes to the webview
+and Ethereon's `onDragDropEvent` (TermPane's own drop, SFTP uploads). wry registers its targets
+only on the webview's windows, so it never sees the panes. After a drop the pane brings Ethereon's
+window to the front (`SetForegroundWindow` of the root, allowed to the drop target) and takes the
+keyboard 60 ms later, once Ethereon has handled its activation (and reports `focus`, like a click).
+
+Etherm panes are local shells: an `ssh` run inside one is detected from the shell's process tree
+and the drop is refused with a hint. Uploading the files instead (as Ethereon's SSH tabs do with
+`termPasteFiles`) would need the vault host behind that `ssh`, which the pane doesn't know.
+
 ### Airspace
 
 Ethereon computes, for each visible pane, the rects of its overlays that intersect the pane (menus,

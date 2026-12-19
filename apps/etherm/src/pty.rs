@@ -558,6 +558,11 @@ impl Pty {
         }
     }
 
+    /// El proceso de la shell, si ya arranco (soltar archivos mira que corre adentro, dragdrop.rs).
+    pub fn pid(&self) -> Option<u32> {
+        self.inner.child.lock().unwrap().as_ref().and_then(|c| c.process_id())
+    }
+
     /// Cierra la consola: el lector recibe fin de archivo y termina.
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::Release);

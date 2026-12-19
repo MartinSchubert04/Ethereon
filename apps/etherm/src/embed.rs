@@ -760,6 +760,7 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         dropdown: false,
         comparing: false,
         settings_only: settings,
+        drag: None,
         embed: Some(Pane { id, visible, drawn: false, stale: false, orphan: false, cwd: None, title: None, shown: visible, reveal_at: None }),
     };
     let app = Rc::new(RefCell::new(app));
