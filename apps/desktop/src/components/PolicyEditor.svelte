@@ -1,8 +1,13 @@
 <script lang="ts">
   // Editor de reglas de un host o grupo, incluido si el agente puede pasar archivos por
   // SFTP (`files`, apagado por defecto; no aparece en una consola serial).
-  import { MODE_LABEL, type Mode, type Policy } from "../lib/api";
+  //
+  // In Approval mode, "Run without asking" (`auto_approve`) lists commands that skip the
+  // prompt. With `target` (a saved host or group), Backtest replays the agent's past requests
+  // there against the rules being edited (see learn.rs).
+  import { api, errText, MODE_LABEL, type Backtest, type LearnTarget, type Mode, type Policy } from "../lib/api";
   import { app } from "../lib/state.svelte";
+  import BacktestView from "./BacktestView.svelte";
   import Seg from "./Seg.svelte";
   import Switch from "./Switch.svelte";
   import SizeInput from "./SizeInput.svelte";
@@ -11,7 +16,23 @@
 
   // `serial`: el host es una consola serial, asi que la lista base de Inspect es la de
   // equipos de red (show, display, get...) y no la de shell.
-  let { policy = $bindable(), serial = false }: { policy: Policy; serial?: boolean } = $props();
+  let { policy = $bindable(), serial = false, target = null }: { policy: Policy; serial?: boolean; target?: LearnTarget | null } = $props();
+
+  let bt = $state<Backtest | null>(null);
+  let btError = $state("");
+  let testing = $state(false);
+  async function backtest() {
+    if (!target) return;
+    testing = true;
+    btError = "";
+    try {
+      bt = await api.rulesBacktest(target, $state.snapshot(policy));
+    } catch (e) {
+      bt = null;
+      btError = errText(e);
+    }
+    testing = false;
+  }
 
   const modes: Mode[] = ["inspect", "approval", "guarded", "unrestricted", "off"];
   const help: Record<Mode, string> = {
@@ -69,6 +90,19 @@
     </label>
   {/if}
 
+  {#if policy.mode === "approval"}
+    <label class="field">
+      Run without asking <span class="hint">One rule per line, same syntax as the forbidden list. A command runs on its own when every part matches one of these or only looks. Never with sudo, and never a part that writes through a redirect.</span>
+      <textarea
+        class="mono"
+        rows="3"
+        placeholder="systemctl restart nginx"
+        value={policy.auto_approve.join("\n")}
+        oninput={(e) => (policy.auto_approve = lines(e.currentTarget.value))}
+      ></textarea>
+    </label>
+  {/if}
+
   {#if policy.mode !== "off"}
     <label class="field">
       Also forbidden here <span class="hint">Added to the global list in Rules.</span>
@@ -98,6 +132,14 @@
         </div>
       {/if}
     {/if}
+    {#if target}
+      <div class="row bt-row">
+        <button class="btn sm" disabled={testing} onclick={backtest}>{testing ? "Replaying…" : "Backtest these rules"}</button>
+        <span class="faint">Replays the agent's past requests here against these rules, before you save them.</span>
+      </div>
+      {#if btError}<div class="bad-text">{btError}</div>{/if}
+      {#if bt}<BacktestView {bt} />{/if}
+    {/if}
   {/if}
 </div>
 
@@ -107,6 +149,14 @@
     grid-template-columns: 1fr 210px;
     gap: 12px;
     align-items: end;
+  }
+  .bt-row {
+    flex-wrap: wrap;
+    gap: 6px 10px;
+  }
+  .bad-text {
+    color: var(--danger);
+    font-size: 12.5px;
   }
   .grid3 {
     display: grid;

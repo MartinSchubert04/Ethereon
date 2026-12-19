@@ -17,6 +17,9 @@ export interface Policy {
   files: boolean;
   /** Tamaño máximo de un archivo que pasa el agente, en KB. */
   max_file_kb: number;
+  /** Approval mode only: commands that run without asking when every part matches one of
+   *  these rules or only looks. Never with sudo. */
+  auto_approve: string[];
 }
 
 export interface PingStats {
@@ -202,6 +205,10 @@ export interface Settings {
   sound_volume: number;
   /** Los ultimos minutos elegidos en "Allow inspect for" de una aprobacion. */
   inspect_window_minutes: number;
+  /** A command that uses an address or SSH key from a server's output waits for a person. */
+  taint_guard: boolean;
+  /** Commit confirmed: seconds after which the server reverts a command that can cut access. */
+  confirm_revert_secs: number;
 }
 
 /** El archivo de "Export settings" (ver export.rs). `app` y `ui` los arma y los lee la interfaz. */
@@ -250,6 +257,104 @@ export interface Approval {
   /** Solo mira (pasa el modo Inspect del host sin sudo, o es una descarga): se puede
    *  aprobar abriendo una ventana de inspeccion. */
   inspect: boolean;
+  /** Addresses or SSH keys in the request that first came from a server's output. */
+  taint: TaintHit[];
+  /** Files the command will change (copied first, so it can be undone). */
+  writes: string[];
+  /** What it writes that Ethereon can't follow (no undo). */
+  untracked: string[];
+  /** Why it can cut access: it runs as commit confirmed. */
+  lockout: string[];
+  /** An upload that replaces a text file: what changes in it (masked unified diff). */
+  diff: string | null;
+}
+
+/** Something in a request that first came from an output (taint guard). */
+export interface TaintHit {
+  /** A domain, an IPv4 address, or `ssh key AAAA...`. */
+  indicator: string;
+  /** The host whose output brought it. */
+  host: string;
+  /** What produced that output: the command, `download <path>` or `console`. */
+  source: string;
+  seen: string;
+  /** That output read like instructions to an AI. */
+  injection: boolean;
+}
+
+export type ChangeState = "open" | "reverting" | "reverted" | "undone" | "expired";
+
+export interface ChangedFile {
+  path: string;
+  before: "file" | "absent" | "big" | "link" | "dir" | "other" | "unreadable";
+  /** modified, created, deleted, permissions, unchanged, unknown, not followed, link, other. */
+  now: string;
+  diff: string;
+  added: number;
+  removed: number;
+}
+
+/** A change an agent command or upload made on an SSH host (see capsule.rs). */
+export interface Change {
+  id: number;
+  host: string;
+  command: string;
+  device: string;
+  sudo: boolean;
+  ts: string;
+  undo_until: string;
+  files: ChangedFile[];
+  untracked: string[];
+  /** Commit confirmed: why it could cut access. Empty for an ordinary change. */
+  lockout: string[];
+  state: ChangeState;
+  /** While reverting: when the server puts it back. */
+  revert_at?: string;
+}
+
+export interface UndoResult {
+  done: boolean;
+  /** Files that changed again since: nothing was undone (force undoes it anyway). */
+  changed_since: string[];
+  failed: string[];
+}
+
+/** Where rules live: a host's own rules or a group's. */
+export type LearnTarget = { host: string } | { group: string };
+export type LearnKind = "auto_approve" | "deny";
+
+/** A past request, as a backtest lists it. */
+export interface Replay {
+  ts: string;
+  host: string;
+  command: string;
+  decision: string;
+}
+
+/** What a rule change would have done to the agent's past requests (see learn.rs). */
+export interface Backtest {
+  replayed: number;
+  since: string | null;
+  /** Approved by a person; would have run on their own. */
+  saved: number;
+  /** Refused (or unanswered); would have run. */
+  let_through: Replay[];
+  let_through_total: number;
+  /** Ran or approved; a rule would have refused them. */
+  blocked: Replay[];
+  blocked_total: number;
+  /** Refused by a person; a rule refuses them without asking. */
+  caught: number;
+  /** Ran without asking; would have waited for a person. */
+  more_prompts: number;
+}
+
+export interface Suggestion {
+  target: LearnTarget;
+  kind: LearnKind;
+  rules: string[];
+  examples: string[];
+  backtest: Backtest;
 }
 
 /** Un host donde lo que solo mira corre sin preguntar hasta `until` (RFC 3339). */
@@ -299,6 +404,8 @@ export interface AuditEntry {
   masked: number;
   /** Tamaño del archivo en una transferencia del agente (su hash va en output_sha256). */
   bytes?: number;
+  /** The agent tool: run, download, upload or console (missing in older lines). */
+  tool?: string;
 }
 
 export type Decision =
@@ -392,6 +499,11 @@ export const api = {
   approvals: () => invoke<Approval[]>("approvals_list"),
   resolve: (id: number, decision: Decision) => invoke<void>("approval_resolve", { id, decision }),
   inspectWindows: () => invoke<InspectWindow[]>("inspect_windows_list"),
+  changes: () => invoke<Change[]>("changes_list"),
+  changeUndo: (id: number, force: boolean) => invoke<UndoResult>("change_undo", { id, force }),
+  learnSuggestions: () => invoke<Suggestion[]>("learn_suggestions"),
+  rulesBacktest: (target: LearnTarget, policy: Policy) => invoke<Backtest>("rules_backtest", { target, policy }),
+  rulesApply: (target: LearnTarget, kind: LearnKind, rules: string[]) => invoke<void>("rules_apply", { target, kind, rules }),
   inspectWindowClose: (host: string) => invoke<void>("inspect_window_close", { host }),
   /** `hosts` vacia: todos los hosts en modo Approval. Devuelve en cuales se abrio. */
   inspectWindowsOpen: (hosts: string[], minutes: number) => invoke<string[]>("inspect_windows_open", { hosts, minutes }),
@@ -527,7 +639,7 @@ export type EthermEvent =
 export type OpenIn = "wt" | "etherm" | "tab";
 
 export function defaultPolicy(): Policy {
-  return { mode: "approval", allow: [], deny: [], timeout_secs: 60, max_output_kb: 256, max_per_minute: 30, allow_sudo: true, files: false, max_file_kb: 1024 };
+  return { mode: "approval", allow: [], deny: [], timeout_secs: 60, max_output_kb: 256, max_per_minute: 30, allow_sudo: true, files: false, max_file_kb: 1024, auto_approve: [] };
 }
 
 export function newHost(): Host {

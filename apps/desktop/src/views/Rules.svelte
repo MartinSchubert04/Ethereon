@@ -1,6 +1,10 @@
 <script lang="ts">
-  import { api, MODE_LABEL } from "../lib/api";
+  // The global forbidden list, a command tester, and rules suggested from what people approved
+  // and refused in Approval mode, each with its backtest (see learn.rs).
+  import { Lightbulb } from "@lucide/svelte";
+  import { api, errText, MODE_LABEL, type Suggestion } from "../lib/api";
   import { app, attempt } from "../lib/state.svelte";
+  import BacktestView from "../components/BacktestView.svelte";
   import Select from "../components/Select.svelte";
 
   let deny = $state((app.snap?.denylist ?? []).join("\n"));
@@ -12,6 +16,27 @@
 
   async function save() {
     await attempt(() => api.denylistSave(deny.split("\n")), "Rules saved");
+  }
+
+  let suggestions = $state<Suggestion[] | null>(null);
+  let suggestError = $state("");
+  async function loadSuggestions() {
+    try {
+      suggestions = await api.learnSuggestions();
+      suggestError = "";
+    } catch (e) {
+      suggestError = errText(e);
+    }
+  }
+  // Again whenever the vault data changes (a rule was added here or in a host).
+  $effect(() => {
+    void app.snap;
+    loadSuggestions();
+  });
+  const where = (s: Suggestion) => ("group" in s.target ? `group ${s.target.group}` : `host ${s.target.host}`);
+  async function accept(s: Suggestion) {
+    const what = s.kind === "auto_approve" ? "Runs without asking" : "Forbidden";
+    await attempt(() => api.rulesApply(s.target, s.kind, s.rules), `${what} on ${where(s)}: ${s.rules.join(", ")}`);
   }
 
   async function test() {
@@ -44,6 +69,32 @@
     </div>
 
     <div class="stack">
+      <div class="card box">
+        <div class="row"><Lightbulb size={15} class="bulb" /><h3 class="grow">Suggested rules</h3></div>
+        {#if suggestError}
+          <div class="faint small">{suggestError}</div>
+        {:else if suggestions === null}
+          <div class="faint small">Reading the audit log…</div>
+        {:else if !suggestions.length}
+          <div class="faint small">Nothing to suggest yet. Suggestions come from what you approve and reject on hosts in Approval mode: a command approved three times and never refused, or refused twice and never approved.</div>
+        {:else}
+          {#each suggestions as s (where(s) + s.kind + s.rules.join("\n"))}
+            <div class="sug">
+              <div class="row sug-head">
+                <span class="chip {s.kind === 'deny' ? 'bad' : ''}">{s.kind === "auto_approve" ? "Run without asking" : "Forbid"}</span>
+                <span class="faint">on {where(s)}</span>
+              </div>
+              <div class="rules">{#each s.rules as r}<code>{r}</code>{/each}</div>
+              <div class="faint small">From: {#each s.examples as e, i}<span class="mono">{e}</span>{i < s.examples.length - 1 ? ", " : ""}{/each}</div>
+              <BacktestView bt={s.backtest} />
+              <div class="row">
+                <button class="btn sm primary" onclick={() => accept(s)}>Add rule</button>
+              </div>
+            </div>
+          {/each}
+        {/if}
+      </div>
+
       <div class="card box">
         <h3>Try a command</h3>
         <div class="row">
@@ -121,6 +172,31 @@
   }
   .small {
     font-size: 12px;
+  }
+  .box :global(.bulb) {
+    flex: none;
+    color: var(--accent);
+  }
+  .sug {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    border-radius: var(--radius-sm);
+    background: var(--panel-2);
+    border: var(--border) solid var(--line);
+  }
+  .sug-head {
+    gap: 8px;
+  }
+  .rules {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .rules code {
+    font-family: var(--mono);
+    font-size: 12.5px;
   }
   .host {
     width: 150px;

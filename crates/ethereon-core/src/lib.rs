@@ -14,14 +14,19 @@
 //! - `import`: ~/.ssh/config y archivos de clave.
 //! - `files`: SFTP y disco local para la persona.
 //! - `transfer`: archivos del agente por SFTP (`download` / `upload`), con sus reglas.
+//! - `taint`: taint guard: addresses and SSH keys that came from a server's output.
+//! - `capsule`: change capsules: what a command will change, its diff, undo, commit confirmed.
+//! - `learn`: rules learned from approvals, backtested against the audit log.
 
 pub mod audit;
 pub mod broker;
+pub mod capsule;
 pub mod diag;
 pub mod export;
 pub mod files;
 pub mod import;
 pub mod intent;
+pub mod learn;
 pub mod mask;
 pub mod mcp;
 pub mod model;
@@ -30,6 +35,7 @@ pub mod remote;
 pub mod serial;
 pub mod shell;
 pub mod ssh;
+pub mod taint;
 pub mod tftp;
 pub mod transfer;
 pub mod vault;

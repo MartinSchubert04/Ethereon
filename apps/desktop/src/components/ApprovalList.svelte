@@ -10,7 +10,14 @@
   // Los minutos se recuerdan en el vault; arriba de la lista se ven las ventanas abiertas,
   // con Stop. Mas arriba, la barra "Allow inspect on" abre la ventana sin esperar un pedido:
   // en un host en modo Approval o en todos.
-  import { Eye, FileDown, FileUp, Inbox, TriangleAlert } from "@lucide/svelte";
+  //
+  // Taint guard: a request that uses an address or SSH key that first came from a server's
+  // output says where it came from, and can't be approved with an inspect window. The card
+  // also lists the files a command will change (they are copied first and can be undone under
+  // Changes), warns when it can cut access (commit confirmed), and shows the diff of an upload
+  // that replaces a text file.
+  import { Eye, FileDown, FilePen, FileUp, Inbox, ShieldAlert, TriangleAlert, Unplug } from "@lucide/svelte";
+  import DiffView from "./DiffView.svelte";
   import { human } from "./FilePanel.svelte";
   import Odometer from "./Odometer.svelte";
   import Select from "./Select.svelte";
@@ -27,6 +34,8 @@
   const notes = $state<Record<number, string>>({});
 
   const cmd = (a: Approval) => edits[a.id] ?? a.command;
+  /** An SSH key is long: its start and end are enough to recognize it. */
+  const shortInd = (s: string) => (s.startsWith("ssh key ") && s.length > 40 ? `${s.slice(0, 20)}…${s.slice(-8)}` : s);
 
   // Los minutos de "Allow inspect for": los ultimos que se usaron, hasta que se escriba otro.
   let typedMins = $state<number | null>(null);
@@ -151,6 +160,30 @@
         {#each a.warnings as w}
           <div class="warn"><TriangleAlert size={14} /> {w}</div>
         {/each}
+        {#if a.taint.length}
+          <div class="taint">
+            <div class="taint-head"><ShieldAlert size={15} /> Uses something that came from a server's output</div>
+            {#each a.taint as t}
+              <div class="taint-row">
+                <span class="mono ind">{shortInd(t.indicator)}</span>
+                <span class="faint">from <b>{t.host}</b>: <span class="mono">{t.source}</span></span>
+                {#if t.injection}<span class="chip bad" title="That output had text written as instructions to an AI">reads like instructions to an AI</span>{/if}
+              </div>
+            {/each}
+            <div class="faint">If nobody asked for this, the agent may be following text planted in that output.</div>
+          </div>
+        {/if}
+        {#if a.lockout.length}
+          <div class="warn"><Unplug size={14} /> Can cut access ({a.lockout.join(", ")}). It runs as commit confirmed: if Ethereon can't log in again afterwards, the server puts it back on its own.</div>
+        {/if}
+        {#if a.writes.length || a.untracked.length}
+          <div class="writes">
+            {#if a.writes.length}
+              <div class="row-ish"><FilePen size={14} /><span>Will change <span class="mono">{a.writes.join(", ")}</span>. Copied first: you can undo it under Changes.</span></div>
+            {/if}
+            {#if a.untracked.length}<div class="faint">No undo for <span class="mono">{a.untracked.join(", ")}</span>.</div>{/if}
+          </div>
+        {/if}
         {#if a.file}
           {@const f = a.file}
           <div class="file">
@@ -162,6 +195,7 @@
               {#if f.direction === "download"}<div class="faint">The agent gets the text with secrets masked.</div>{/if}
             </div>
           </div>
+          {#if a.diff}<DiffView diff={a.diff} />{/if}
           <div class="row actions">
             <button class="btn primary" onclick={() => approve(a)}>Approve</button>
             {#if a.inspect}{@render inspectFor(a)}{/if}
@@ -223,6 +257,56 @@
     field-sizing: content;
     min-height: 44px;
     max-height: min(300px, 45vh);
+  }
+  .taint {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: var(--border) solid color-mix(in srgb, var(--danger) 45%, var(--line));
+    background: color-mix(in srgb, var(--danger) 7%, var(--panel-2));
+  }
+  .taint-head {
+    display: flex;
+    gap: 7px;
+    align-items: center;
+    color: var(--danger);
+    font-weight: 600;
+  }
+  .taint-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    align-items: baseline;
+    min-width: 0;
+  }
+  .taint-row .mono {
+    word-break: break-all;
+  }
+  .ind {
+    color: var(--text);
+  }
+  .writes {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+  .row-ish {
+    display: flex;
+    gap: 7px;
+    align-items: flex-start;
+  }
+  .row-ish :global(svg) {
+    flex: none;
+    margin-top: 2px;
+    color: var(--accent);
+  }
+  .writes .mono {
+    word-break: break-all;
+    color: var(--text);
   }
   .file {
     display: flex;

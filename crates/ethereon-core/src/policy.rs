@@ -162,39 +162,79 @@ pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], default
             Some(h) => Verdict::Deny(format!("{h}; write the command explicitly")),
             None => Verdict::Allow,
         },
+        Mode::Approval if hidden.is_empty() && auto_approved(&cmds, policy, default_allow) => Verdict::Allow,
         Mode::Approval => Verdict::Ask(hidden),
         Mode::Inspect => {
             if let Some(h) = hidden.first() {
                 return Verdict::Deny(format!("{h}; write the command explicitly"));
             }
-            // La lista propia del host reemplaza a la base y a lo que sabe `intent.rs`.
-            let own = !policy.allow.is_empty();
-            let allow: Vec<Rule> = if own { &policy.allow[..] } else { default_allow }.iter().map(|s| Rule::parse(s)).collect();
-            for c in &cmds {
-                if let Err(why) = intent::redirects_ok(c) {
-                    return Verdict::Deny(format!("inspect host: {why}"));
-                }
-                if let Some(n) = &c.note {
-                    return Verdict::Deny(format!("inspect host: {n}"));
-                }
-                // Una funcion de la misma linea: su cuerpo ya se reviso como cualquier comando.
-                if c.argv.is_empty() || c.func || intent::wrapper_ok(c) {
-                    continue;
-                }
-                if !own {
-                    match intent::special(c) {
-                        Some(Ok(())) => continue,
-                        Some(Err(why)) => return Verdict::Deny(format!("inspect host: {why}")),
-                        None => {}
-                    }
-                }
-                if !allow.iter().any(|r| r.matches(c)) {
-                    return Verdict::Deny(format!("inspect host: `{}` is not a command that only looks", show(c)));
-                }
+            let (own, allow) = inspect_list(policy, default_allow);
+            match cmds.iter().find_map(|c| only_looks(c, own, &allow).err()) {
+                Some(why) => Verdict::Deny(format!("inspect host: {why}")),
+                None => Verdict::Allow,
             }
-            Verdict::Allow
         }
     }
+}
+
+/// The list Inspect mode checks against: the host's own one replaces the base list and what
+/// `intent.rs` knows (`true` = own list).
+fn inspect_list(policy: &Policy, default_allow: &[String]) -> (bool, Vec<Rule>) {
+    let own = !policy.allow.is_empty();
+    (own, if own { &policy.allow[..] } else { default_allow }.iter().map(|s| Rule::parse(s)).collect())
+}
+
+/// Whether one simple command only looks, by the host's Inspect list (for `learn.rs`).
+pub fn simple_only_looks(c: &Simple, policy: &Policy, default_allow: &[String]) -> bool {
+    let (own, allow) = inspect_list(policy, default_allow);
+    only_looks(c, own, &allow).is_ok()
+}
+
+/// One simple command of an Inspect host: Ok if it only looks, or why not.
+fn only_looks(c: &Simple, own: bool, allow: &[Rule]) -> Result<(), String> {
+    intent::redirects_ok(c)?;
+    if let Some(n) = &c.note {
+        return Err(n.clone());
+    }
+    // A function from the same line: its body was already checked like any other command.
+    if c.argv.is_empty() || c.func || intent::wrapper_ok(c) {
+        return Ok(());
+    }
+    if !own {
+        if let Some(r) = intent::special(c) {
+            return r;
+        }
+    }
+    if allow.iter().any(|r| r.matches(c)) {
+        Ok(())
+    } else {
+        Err(format!("`{}` is not a command that only looks", show(c)))
+    }
+}
+
+/// Approval mode with `auto_approve` rules: the command runs without a person when every
+/// part matches one of them or only looks, and at least one part matched a rule. A part that
+/// writes through a redirect or that the parser flagged (`note`) always leaves it to a person,
+/// and a rule only covers literal words (`systemctl restart $(cat f)` is not what was approved).
+fn auto_approved(cmds: &[Simple], policy: &Policy, default_allow: &[String]) -> bool {
+    if policy.auto_approve.is_empty() {
+        return false;
+    }
+    let auto: Vec<Rule> = policy.auto_approve.iter().map(|s| Rule::parse(s)).collect();
+    let (own, allow) = inspect_list(policy, default_allow);
+    let mut matched = false;
+    for c in cmds {
+        if c.note.is_some() || intent::redirects_ok(c).is_err() {
+            return false;
+        }
+        let literal = !c.argv.is_empty() && !c.wrapper && c.argv.iter().all(|w| !w.dynamic);
+        if literal && auto.iter().any(|r| r.matches(c)) {
+            matched = true;
+        } else if only_looks(c, own, &allow).is_err() {
+            return false;
+        }
+    }
+    matched
 }
 
 /// La primera regla `path:` de `rules` que toca `path`, o None. Las reglas de comandos
@@ -764,5 +804,28 @@ mod tests {
         assert!(glob("/etc/sha[a-z]ow", "/etc/shadow"));
         assert!(!glob("a?c", "ac"));
         assert!(glob("*_history", ".bash_history"));
+    }
+
+    #[test]
+    fn auto_approve_rules_in_approval_mode() {
+        let p = Policy { auto_approve: vec!["systemctl restart nginx".into(), "nginx -t".into()], ..pol(Mode::Approval) };
+        let ev = |c: &str| evaluate(c, &p, &default_denylist());
+        assert_eq!(ev("systemctl restart nginx"), Verdict::Allow);
+        // Parts that only look ride along; parts that change something else do not.
+        assert_eq!(ev("nginx -t && systemctl restart nginx && systemctl status nginx | head"), Verdict::Allow);
+        assert!(matches!(ev("systemctl restart sshd"), Verdict::Ask(_)));
+        assert!(matches!(ev("systemctl restart nginx; touch /tmp/x"), Verdict::Ask(_)));
+        // Only reading is not enough: that is what the inspect window is for.
+        assert!(matches!(ev("cat /etc/hosts"), Verdict::Ask(_)));
+        // A redirect that writes, hidden commands and the forbidden list always win.
+        assert!(matches!(ev("systemctl restart nginx > /etc/motd"), Verdict::Ask(_)));
+        assert!(matches!(ev("systemctl restart $(cat /tmp/x)"), Verdict::Ask(_)));
+        let broad = Policy { auto_approve: vec!["systemctl restart".into()], ..pol(Mode::Approval) };
+        assert_eq!(evaluate("systemctl restart php-fpm", &broad, &default_denylist()), Verdict::Allow);
+        assert!(matches!(evaluate("systemctl restart $(cat /tmp/x)", &broad, &default_denylist()), Verdict::Ask(_)));
+        assert!(denied(&ev("systemctl restart nginx; shutdown -h now")));
+        // Outside Approval mode the list does nothing.
+        let inspect = Policy { mode: Mode::Inspect, ..p.clone() };
+        assert!(denied(&evaluate("systemctl restart nginx", &inspect, &default_denylist())));
     }
 }

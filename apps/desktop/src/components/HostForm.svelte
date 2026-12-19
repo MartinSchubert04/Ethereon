@@ -386,7 +386,7 @@
   <Switch bind:checked={ownRules}>
     Own rules for this host {#if !ownRules}<span class="faint">(uses the group's, or Approval)</span>{/if}
   </Switch>
-  {#if ownRules}<div transition:pop={{ start: 0.98 }}><PolicyEditor bind:policy {serial} /></div>{/if}
+  {#if ownRules}<div transition:pop={{ start: 0.98 }}><PolicyEditor bind:policy {serial} target={original ? { host: original } : null} /></div>{/if}
 
   {#snippet footer()}
     {#if original}<button class="btn danger" onclick={remove}>Delete</button>{/if}

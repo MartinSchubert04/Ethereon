@@ -12,10 +12,17 @@
 //! minutos, lo que pasaria el modo Inspect del host (`intent.rs`, sin sudo) y las descargas
 //! corren sin preguntar; lo que cambia algo, las subidas y lo que se escribe en una consola
 //! siguen esperando a la persona. Vive en memoria y se borra al bloquear.
+//!
+//! Taint guard (`taint.rs`): what the agent reads is remembered per device, and a request that
+//! uses an address or SSH key that first came from a server's output waits for a person, with
+//! where it came from on the card. Change capsules (`capsule.rs`): on an SSH host, the files a
+//! command or upload changes are copied on the server first and diffed after, so the person can
+//! undo it from Approvals; a command that can cut access runs as commit confirmed. Learned rules
+//! (`learn.rs`): proposals from the audit log, backtested against it.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,8 +36,9 @@ use crate::model::*;
 use crate::policy::{self, Verdict};
 use crate::serial;
 use crate::ssh::{self, Conn, Hop, SshError, Target};
+use crate::taint::{self, TaintHit};
 use crate::transfer::{self, Direction, DownloadResult, FileRequest, UploadResult};
-use crate::{diag, files, remote, vault, Error, Result};
+use crate::{capsule, diag, files, learn, remote, shell, vault, Error, Result};
 
 /// Como avisa el broker a quien lo aloja (la app de escritorio o el servidor).
 pub trait Notifier: Send + Sync {
@@ -73,6 +81,10 @@ pub struct RunResult {
     /// termino el equipo (`Switch#`). None si vencio el tiempo sin verlo.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// What Ethereon tells the agent about this result: output that reads like instructions to
+    /// an AI, or how a commit confirmed went.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 /// Lo que el agente escribe en una consola serial (`console_send`): texto y teclas, en orden.
@@ -218,6 +230,9 @@ pub struct ConsoleResult {
     /// Si una persona cambio lo que se iba a escribir antes de aprobarlo, lo que se escribio.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edited_text: Option<String>,
+    /// As in `RunResult`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 /// Cuanto devuelve `console_read` sin cursor: lo ultimo de la pantalla.
@@ -243,7 +258,116 @@ pub struct ApprovalView {
     /// Solo mira: pasaria el modo Inspect del host sin sudo, o es una descarga. Se puede
     /// aprobar abriendo una ventana de inspeccion (`Decision::ApproveInspect`).
     pub inspect: bool,
+    /// Addresses or SSH keys in the request that first came from a server's output (taint
+    /// guard), with where they came from.
+    pub taint: Vec<TaintHit>,
+    /// The files the command will change: copied first, so the change can be undone.
+    pub writes: Vec<String>,
+    /// What it writes that Ethereon can't follow (no undo for these).
+    pub untracked: Vec<String>,
+    /// Why it can cut access: it runs as commit confirmed.
+    pub lockout: Vec<String>,
+    /// An upload that replaces a text file: what changes in it (masked).
+    pub diff: Option<String>,
 }
+
+impl ApprovalView {
+    fn new(id: u64, h: &Host, command: String, sudo: bool, reason: &str, device: &str, warnings: Vec<String>) -> ApprovalView {
+        ApprovalView {
+            id,
+            host: h.name.clone(),
+            env: h.env,
+            command,
+            sudo,
+            reason: reason.into(),
+            device: device.into(),
+            warnings,
+            created: now(),
+            file: None,
+            inspect: false,
+            taint: vec![],
+            writes: vec![],
+            untracked: vec![],
+            lockout: vec![],
+            diff: None,
+        }
+    }
+}
+
+/// A change an agent command or upload made on an SSH host, kept so the person can see it and
+/// undo it (see `capsule.rs`). In memory; only the interface sees it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Change {
+    pub id: u64,
+    pub host: String,
+    /// The command, or `upload <path>`.
+    pub command: String,
+    pub device: String,
+    pub sudo: bool,
+    /// When it ran, and until when it can be undone (RFC 3339).
+    pub ts: String,
+    pub undo_until: String,
+    pub files: Vec<ChangedFile>,
+    /// What it wrote that Ethereon could not follow.
+    pub untracked: Vec<String>,
+    /// Commit confirmed: why the command could cut access. Empty for an ordinary change.
+    pub lockout: Vec<String>,
+    pub state: ChangeState,
+    /// While `Reverting`: when the server puts it back (RFC 3339).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revert_at: Option<String>,
+    #[serde(skip)]
+    tag: String,
+    #[serde(skip)]
+    tracked: Vec<capsule::Tracked>,
+    #[serde(skip)]
+    guard: Option<capsule::Lockout>,
+    #[serde(skip)]
+    until: Instant,
+    #[serde(skip)]
+    revert_when: Option<Instant>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ChangedFile {
+    pub path: String,
+    pub before: capsule::Before,
+    /// `modified`, `created`, `deleted`, `unchanged`, or what is there now (`link`, `other`).
+    pub now: String,
+    /// The masked unified diff, without its header lines.
+    pub diff: String,
+    pub added: usize,
+    pub removed: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeState {
+    /// It can be undone.
+    Open,
+    /// Commit confirmed: Ethereon could not log in again, so the server puts it back on its
+    /// own at `revert_at`.
+    Reverting,
+    /// The server put it back on its own.
+    Reverted,
+    /// The person undid it.
+    Undone,
+    /// Past `capsule::UNDO_FOR`, or its copies on the server are gone.
+    Expired,
+}
+
+/// What an undo did.
+#[derive(Debug, Default, Serialize)]
+pub struct UndoResult {
+    pub done: bool,
+    /// Files that changed again since (nothing was undone; `force` undoes it anyway).
+    pub changed_since: Vec<String>,
+    /// Files that could not be put back.
+    pub failed: Vec<String>,
+}
+
+/// Most changes kept in the list.
+const MAX_CHANGES: usize = 100;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -324,6 +448,10 @@ pub struct Broker {
     /// Cuantas veces se bloqueo el vault. Lo que se abrio antes de un bloqueo (por ejemplo
     /// una sesion SFTP) no vuelve a servir despues de desbloquear.
     locks: AtomicUsize,
+    /// What each agent device read (taint guard). Kept across locks (see taint.rs).
+    taint: taint::Tracker,
+    /// Changes that can be undone, newest first. They survive a lock (the undo needs the vault).
+    changes: Mutex<Vec<Change>>,
     notifier: Arc<dyn Notifier>,
 }
 
@@ -344,6 +472,45 @@ fn denied(entry: &mut Entry, msg: String) -> Error {
     entry.decision = "denied".into();
     Error::Invalid(msg)
 }
+
+/// Two notes for the audit's `detail`, joined.
+fn join_detail(a: &str, b: &str) -> String {
+    if a.is_empty() {
+        b.into()
+    } else {
+        format!("{a}; {b}")
+    }
+}
+
+/// The audit's note for a request that used something that came from an output.
+fn taint_note(hits: &[TaintHit]) -> String {
+    let list: Vec<String> = hits.iter().map(|t| format!("{} (from `{}`: {})", t.indicator.chars().take(40).collect::<String>(), t.host, t.source)).collect();
+    format!("taint guard: {}", list.join("; "))
+}
+
+/// What a command writes and whether it can cut access, from its text alone. None if it
+/// writes nothing Ethereon knows of (or does not parse).
+fn capsule_plan(command: &str) -> Option<(capsule::Writes, Option<capsule::Lockout>)> {
+    let cmds = shell::parse(command).ok()?;
+    let w = capsule::writes(&cmds);
+    let l = capsule::lockout(&cmds, &w);
+    (!w.paths.is_empty() || !w.unknown.is_empty() || l.is_some()).then_some((w, l))
+}
+
+/// A capsule while its command runs: what was copied before, and the armed revert.
+struct Capsule {
+    tag: String,
+    tracked: Vec<capsule::Tracked>,
+    /// Mode and owner of each copied file before (`stat`), by index.
+    meta: HashMap<usize, String>,
+    untracked: Vec<String>,
+    guard: Option<capsule::Lockout>,
+    /// Commit confirmed: when the server reverts unless Ethereon disarms it.
+    revert_when: Option<Instant>,
+}
+
+/// How long one capsule script may take on the server.
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn too_big(size: u64, pol: &Policy, host: &str) -> String {
     format!(
@@ -395,6 +562,8 @@ impl Broker {
             seq: AtomicU64::new(1),
             running: AtomicUsize::new(0),
             locks: AtomicUsize::new(0),
+            taint: Default::default(),
+            changes: Default::default(),
             notifier,
         })
     }
@@ -771,6 +940,7 @@ impl Broker {
             command: command.into(),
             sudo,
             reason: reason.into(),
+            tool: "run".into(),
             ..Default::default()
         };
         match self.agent_run_inner(ctx, host, command, sudo, reason, &mut entry).await {
@@ -831,30 +1001,43 @@ impl Broker {
 
         let mut command = command.to_string();
         let mut edited = None;
-        match Self::evaluate(&h, &command, &pol, &deny) {
+        // Taint guard: what the command uses that first came from an output. Free mode never
+        // asks, but the audit notes it.
+        let trusted = self.trusted();
+        let hits = if settings.taint_guard { self.taint.check(&ctx.device_id, &command, &trusted) } else { vec![] };
+        self.taint.remember_own(&ctx.device_id, &command);
+        let escalate = !hits.is_empty() && pol.mode != Mode::Free;
+        if !hits.is_empty() {
+            entry.detail = taint_note(&hits);
+        }
+        // Rules that skip the prompt never cover sudo (see `Policy::auto_approve`).
+        let eval_pol = if sudo { Policy { auto_approve: vec![], ..pol.clone() } } else { pol.clone() };
+        let verdict = match Self::evaluate(&h, &command, &eval_pol, &deny) {
+            Verdict::Allow if escalate => Verdict::Ask(vec![]),
+            v => v,
+        };
+        match verdict {
             Verdict::Deny(why) => {
                 entry.decision = "denied".into();
                 return Err(Error::Invalid(format!("rejected: {why}")));
             }
             Verdict::Allow => entry.decision = "allowed".into(),
-            Verdict::Ask(_) if self.inspect_window_open(host) && Self::inspects(&h, &command, sudo, &pol, &deny) => {
+            Verdict::Ask(_) if !escalate && self.inspect_window_open(host) && Self::inspects(&h, &command, sudo, &pol, &deny) => {
                 entry.decision = "allowed".into();
                 entry.approved_by = "inspect window".into();
             }
             Verdict::Ask(warnings) => {
-                let view = ApprovalView {
-                    id: self.next_id(),
-                    host: host.into(),
-                    env: h.env,
-                    command: command.clone(),
-                    sudo,
-                    reason: reason.into(),
-                    device: ctx.device_name.clone(),
-                    warnings,
-                    created: now(),
-                    file: None,
-                    inspect: Self::inspects(&h, &command, sudo, &pol, &deny),
-                };
+                let mut view = ApprovalView::new(self.next_id(), &h, command.clone(), sudo, reason, &ctx.device_name, warnings);
+                // A tainted request is approved on its own, never by an inspect window.
+                view.inspect = !escalate && Self::inspects(&h, &command, sudo, &pol, &deny);
+                view.taint = hits.clone();
+                if !h.is_serial() {
+                    if let Some(plan) = capsule_plan(&command) {
+                        view.writes = plan.0.shown();
+                        view.untracked = plan.0.unknown;
+                        view.lockout = plan.1.map(|l| l.why).unwrap_or_default();
+                    }
+                }
                 let decision = self.wait_approval(view, &settings).await;
                 let by = match &decision {
                     Some(Decision::ApproveInspect { minutes }) => format!("ui ({minutes} min inspect window)"),
@@ -869,7 +1052,7 @@ impl Broker {
                             entry.decision = "rejected".into();
                             return Err(Error::Invalid(format!("the edited command was rejected: {why}")));
                         }
-                        entry.detail = format!("edited from: {command}");
+                        entry.detail = join_detail(&entry.detail, &format!("edited from: {command}"));
                         command = c.clone();
                         entry.command = c.clone();
                         edited = Some(c);
@@ -886,14 +1069,29 @@ impl Broker {
                 }
                 entry.decision = "approved".into();
                 entry.approved_by = by;
+                // A person saw where they came from: they stop counting for this device.
+                self.taint.clear(&ctx.device_id, &hits);
             }
         }
 
-        let res = self.exec(&h, &command, sudo, &pol, &settings).await;
-        let (r, raw_hash, masked_text) = match res {
-            Ok(x) => x,
-            Err(e) => return Err(e),
+        // Change capsule (SSH only): copy what the command writes, and arm the revert of a
+        // command that can cut access. Whatever happens to the command, the capsule is closed.
+        let cap = match capsule_plan(&command).filter(|_| !h.is_serial()) {
+            Some((w, guard)) => self.capsule_open(&h, w, guard, sudo, &pol, &settings, entry).await,
+            None => None,
         };
+        let res = self.exec(&h, &command, sudo, &pol, &settings).await;
+        let mut notices = match cap {
+            Some(c) => self.capsule_close(&h, c, ctx, &command, sudo, entry).await,
+            None => vec![],
+        };
+        let (r, raw_hash, masked_text) = res?;
+        if settings.taint_guard {
+            if let Some(phrase) = self.taint.observe(&ctx.device_id, host, &command, &masked_text, &trusted) {
+                notices.push(taint::injection_notice(&phrase));
+                entry.detail = join_detail(&entry.detail, &format!("output reads like instructions to an AI: \"{phrase}\""));
+            }
+        }
         entry.exit_code = r.exit_code;
         entry.duration_ms = Some(r.duration_ms);
         entry.output_sha256 = raw_hash;
@@ -902,7 +1100,7 @@ impl Broker {
             entry.output = Some(masked_text);
         }
         self.log(entry.clone());
-        Ok(RunResult { edited_command: edited, ..r })
+        Ok(RunResult { edited_command: edited, notices, ..r })
     }
 
     async fn wait_approval(&self, view: ApprovalView, settings: &Settings) -> Option<Decision> {
@@ -1321,6 +1519,7 @@ impl Broker {
                 masked,
                 edited_command: None,
                 prompt: out.prompt.map(|p| masker.mask(&p).0),
+                notices: vec![],
             },
             raw_hash,
             joined,
@@ -1352,6 +1551,7 @@ impl Broker {
             host: host.into(),
             command: send.as_ref().map(|s| s.display()).unwrap_or_else(|| "[console read]".into()),
             reason: reason.into(),
+            tool: "console".into(),
             ..Default::default()
         };
         match self.agent_console_inner(ctx, host, send, cursor, wait_ms, reason, &mut entry).await {
@@ -1469,6 +1669,12 @@ impl Broker {
         let text = serial::console_text(&got.data);
         let masker = self.masker()?;
         let (output, masked) = masker.mask(&text);
+        let mut notices = Vec::new();
+        if settings.taint_guard {
+            if let Some(phrase) = self.taint.observe(&ctx.device_id, &h.name, "console", &output, &self.trusted()) {
+                notices.push(taint::injection_notice(&phrase));
+            }
+        }
         entry.duration_ms = Some(started.elapsed().as_millis() as u64);
         entry.output_sha256 = audit::sha256_hex(&got.data);
         entry.masked = masked;
@@ -1476,7 +1682,7 @@ impl Broker {
             entry.output = Some(output.clone());
         }
         self.log(entry.clone());
-        Ok(ConsoleResult { output, cursor: got.cursor, skipped: got.skipped, masked, edited_text: send.and_then(|s| s.edited) })
+        Ok(ConsoleResult { output, cursor: got.cursor, skipped: got.skipped, masked, edited_text: send.and_then(|s| s.edited), notices })
     }
 
     /// Si el agente puede escribir esto en la consola, segun el modo del host. Puede cambiar
@@ -1501,92 +1707,80 @@ impl Broker {
                 _ => None,
             })
         };
-        match pol.mode {
-            Mode::Off => unreachable!(),
-            Mode::Inspect => {
-                entry.decision = "denied".into();
-                Err(Error::Invalid(format!(
-                    "rejected: `{}` is in inspect mode. You can read its console (console_read) and run commands that only look, but not type in it",
-                    h.name
-                )))
+        if pol.mode == Mode::Inspect {
+            entry.decision = "denied".into();
+            return Err(Error::Invalid(format!(
+                "rejected: `{}` is in inspect mode. You can read its console (console_read) and run commands that only look, but not type in it",
+                h.name
+            )));
+        }
+        if let Some(why) = forbidden(s) {
+            entry.decision = "denied".into();
+            return Err(Error::Invalid(format!("rejected: {why}")));
+        }
+        // Taint guard: in Guarded mode too, typing an address or key from an output waits for a person.
+        let hits = if settings.taint_guard { self.taint.check(&ctx.device_id, &s.display(), &self.trusted()) } else { vec![] };
+        self.taint.remember_own(&ctx.device_id, &s.display());
+        if !hits.is_empty() {
+            entry.detail = taint_note(&hits);
+        }
+        let ask = match pol.mode {
+            // Despertar la consola con un Enter no cambia nada: no se pregunta.
+            Mode::Approval => !s.only_enter() || !hits.is_empty(),
+            Mode::Guarded => !hits.is_empty(),
+            _ => false,
+        };
+        if !ask {
+            entry.decision = "allowed".into();
+            return Ok(());
+        }
+        let warnings = if s.has_break() {
+            vec!["sends a Break: on many devices this stops the boot and enters the ROM monitor".into()]
+        } else {
+            vec!["typed into the console as is".into()]
+        };
+        // Lo que se escribe en una consola va tal cual, sea cual sea el estado del equipo (un
+        // Enter en un [confirm] confirma): siempre lo ve una persona, nunca una ventana de inspeccion.
+        let mut view = ApprovalView::new(self.next_id(), h, s.display(), false, reason, &ctx.device_name, warnings);
+        view.taint = hits.clone();
+        match self.wait_approval(view, settings).await {
+            Some(Decision::Approve) | Some(Decision::ApproveInspect { .. }) => {}
+            Some(Decision::ApproveEdited { command }) => {
+                // Lo editado se lee igual que se mostro: texto y `<tecla>`.
+                let edited = ConsoleInput::parse(&command);
+                if let Some(why) = forbidden(&edited) {
+                    entry.decision = "rejected".into();
+                    return Err(Error::Invalid(format!("the edited text was rejected: {why}")));
+                }
+                entry.detail = join_detail(&entry.detail, &format!("edited from: {}", s.display()));
+                *s = ConsoleInput { edited: Some(command), ..edited };
+                entry.command = s.display();
             }
-            Mode::Free | Mode::Guarded => {
-                if let Some(why) = forbidden(s) {
-                    entry.decision = "denied".into();
-                    return Err(Error::Invalid(format!("rejected: {why}")));
-                }
-                entry.decision = "allowed".into();
-                Ok(())
+            Some(Decision::Reject { note }) => {
+                entry.decision = "rejected".into();
+                let note = note.filter(|n| !n.trim().is_empty()).map(|n| format!(": {n}")).unwrap_or_default();
+                return Err(Error::Invalid(format!("a person rejected this{note}")));
             }
-            Mode::Approval => {
-                if let Some(why) = forbidden(s) {
-                    entry.decision = "denied".into();
-                    return Err(Error::Invalid(format!("rejected: {why}")));
-                }
-                // Despertar la consola con un Enter no cambia nada: no se pregunta.
-                if s.only_enter() {
-                    entry.decision = "allowed".into();
-                    return Ok(());
-                }
-                let view = ApprovalView {
-                    id: self.next_id(),
-                    host: h.name.clone(),
-                    env: h.env,
-                    command: s.display(),
-                    sudo: false,
-                    reason: reason.into(),
-                    device: ctx.device_name.clone(),
-                    warnings: if s.has_break() {
-                        vec!["sends a Break: on many devices this stops the boot and enters the ROM monitor".into()]
-                    } else {
-                        vec!["typed into the console as is".into()]
-                    },
-                    created: now(),
-                    file: None,
-                    // Lo que se escribe en una consola va tal cual, sea cual sea el estado del
-                    // equipo (un Enter en un [confirm] confirma): siempre lo ve una persona.
-                    inspect: false,
-                };
-                match self.wait_approval(view, settings).await {
-                    Some(Decision::Approve) | Some(Decision::ApproveInspect { .. }) => {}
-                    Some(Decision::ApproveEdited { command }) => {
-                        // Lo editado se lee igual que se mostro: texto y `<tecla>`.
-                        let edited = ConsoleInput::parse(&command);
-                        if let Some(why) = forbidden(&edited) {
-                            entry.decision = "rejected".into();
-                            return Err(Error::Invalid(format!("the edited text was rejected: {why}")));
-                        }
-                        entry.detail = format!("edited from: {}", s.display());
-                        *s = ConsoleInput { edited: Some(command), ..edited };
-                        entry.command = s.display();
-                    }
-                    Some(Decision::Reject { note }) => {
-                        entry.decision = "rejected".into();
-                        let note = note.filter(|n| !n.trim().is_empty()).map(|n| format!(": {n}")).unwrap_or_default();
-                        return Err(Error::Invalid(format!("a person rejected this{note}")));
-                    }
-                    None => {
-                        entry.decision = "timeout".into();
-                        return Err(Error::Invalid("nobody approved it in time".into()));
-                    }
-                }
-                entry.decision = "approved".into();
-                entry.approved_by = "ui".into();
-                Ok(())
+            None => {
+                entry.decision = "timeout".into();
+                return Err(Error::Invalid("nobody approved it in time".into()));
             }
         }
+        entry.decision = "approved".into();
+        entry.approved_by = "ui".into();
+        self.taint.clear(&ctx.device_id, &hits);
+        Ok(())
+    }
+
+    /// The host's sudo password, for stdin.
+    fn sudo_password(&self, h: &Host) -> Result<Zeroizing<String>> {
+        let id = h.sudo_credential.clone().unwrap_or_default();
+        self.read(|d| d.credentials.iter().find(|c| c.id == id).map(|c| Zeroizing::new(c.secret.clone())))?
+            .ok_or(Error::NotFound(format!("sudo credential `{id}`")))
     }
 
     async fn exec_ssh(&self, h: &Host, command: &str, sudo: bool, pol: &Policy, _s: &Settings) -> Result<(RunResult, String, String)> {
-        let stdin = if sudo {
-            let id = h.sudo_credential.clone().unwrap_or_default();
-            let pw = self
-                .read(|d| d.credentials.iter().find(|c| c.id == id).map(|c| Zeroizing::new(c.secret.clone())))?
-                .ok_or(Error::NotFound(format!("sudo credential `{id}`")))?;
-            Some(pw)
-        } else {
-            None
-        };
+        let stdin = if sudo { Some(self.sudo_password(h)?) } else { None };
         let real = if sudo { ssh::sudo_wrap(command) } else { command.to_string() };
         let started = Instant::now();
         let max = pol.max_output_kb.max(1) * 1024;
@@ -1624,10 +1818,319 @@ impl Broker {
                 masked: n1 + n2,
                 edited_command: None,
                 prompt: None,
+                notices: vec![],
             },
             raw_hash,
             joined,
         ))
+    }
+
+    // ------------------------------------------------------- change capsules
+    //
+    // See `capsule.rs`. The scripts run on the server with `sh`, as the command did (with sudo
+    // or not); file contents never come here, only diffs, masked like any output.
+
+    /// The addresses of the vault's hosts: the taint guard never counts them.
+    fn trusted(&self) -> HashSet<String> {
+        let addrs: Vec<String> = self.read(|d| d.hosts.iter().flat_map(|h| h.addrs()).map(|(a, _)| a).collect()).unwrap_or_default();
+        taint::trusted(addrs.iter().map(String::as_str))
+    }
+
+    /// Runs one of `capsule.rs`'s scripts on `conn` and returns what it printed.
+    async fn script(&self, conn: &Conn, h: &Host, script: &str, sudo: bool) -> Result<String> {
+        let (cmd, stdin) = if sudo { (ssh::sudo_wrap(script), Some(self.sudo_password(h)?)) } else { (format!("sh -c {}", ssh::sh_quote(script)), None) };
+        let out = ssh::exec(conn, &cmd, stdin, SCRIPT_TIMEOUT, 2 * 1024 * 1024).await.map_err(|e| Error::Invalid(format!("ssh error: {e}")))?;
+        if out.timed_out {
+            return Err(Error::Invalid("the capsule script timed out".into()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Before a command (or upload) that writes files or can cut access: copies those files on
+    /// the server and, for the latter, arms the revert (commit confirmed). None if there is
+    /// nothing to follow or the copy failed: the command still runs, and the audit says so.
+    #[allow(clippy::too_many_arguments)]
+    async fn capsule_open(
+        &self,
+        h: &Host,
+        w: capsule::Writes,
+        guard: Option<capsule::Lockout>,
+        sudo: bool,
+        pol: &Policy,
+        s: &Settings,
+        entry: &mut Entry,
+    ) -> Option<Capsule> {
+        let conn = self.connection(h).await.ok()?;
+        let tag = hex::encode(vault::random::<8>());
+        let (mut tracked, mut meta) = (Vec::new(), HashMap::new());
+        if !w.paths.is_empty() {
+            let out = self.script(&conn, h, &capsule::snapshot_script(&tag, &w.paths), sudo).await;
+            let Some(snap) = out.ok().as_deref().and_then(capsule::parse_snapshot) else {
+                entry.detail = join_detail(&entry.detail, "no undo: could not copy the files first");
+                return None;
+            };
+            for (i, before, m) in snap {
+                tracked.push(capsule::Tracked { index: i, path: w.paths[i].0.clone(), before, after: String::new() });
+                meta.insert(i, m);
+            }
+        }
+        let mut revert_when = None;
+        if let Some(g) = guard.as_ref().filter(|_| s.confirm_revert_secs > 0) {
+            // The revert must not fire while the command can still be running.
+            let secs = s.confirm_revert_secs + pol.timeout_secs.max(1);
+            let files: Vec<capsule::Tracked> = tracked.iter().filter(|t| t.before.undoable()).cloned().collect();
+            if g.revertible() || !files.is_empty() {
+                let armed_at = Instant::now();
+                match self.script(&conn, h, &capsule::arm_script(&tag, &files, g, secs), sudo).await {
+                    Ok(out) if out.contains("@@ARMED") => revert_when = Some(armed_at + Duration::from_secs(secs)),
+                    _ => entry.detail = join_detail(&entry.detail, "commit confirmed could not be armed"),
+                }
+            }
+        }
+        if tracked.is_empty() && w.unknown.is_empty() && revert_when.is_none() {
+            return None;
+        }
+        Some(Capsule { tag, tracked, meta, untracked: w.unknown, guard, revert_when })
+    }
+
+    /// After the command (whatever happened to it): confirms access over a new login (commit
+    /// confirmed), diffs what was copied and keeps the change for the person. Returns what to
+    /// tell the agent.
+    #[allow(clippy::too_many_arguments)]
+    async fn capsule_close(&self, h: &Host, mut c: Capsule, ctx: &AgentCtx, command: &str, sudo: bool, entry: &mut Entry) -> Vec<String> {
+        let mut notices = Vec::new();
+        let mut state = ChangeState::Open;
+        if let Some(when) = c.revert_when {
+            let why = c.guard.as_ref().map(|g| g.why.join(", ")).unwrap_or_default();
+            if self.confirm_access(h, &c.tag, sudo).await {
+                c.revert_when = None;
+                notices.push(format!(
+                    "Ethereon ran this as commit confirmed ({why}): it logged in to `{}` again over a new connection, so the change stays.",
+                    h.name
+                ));
+                entry.detail = join_detail(&entry.detail, "commit confirmed: a new login worked");
+            } else {
+                state = ChangeState::Reverting;
+                let secs = when.saturating_duration_since(Instant::now()).as_secs();
+                notices.push(format!(
+                    "Ethereon could not log in to `{}` again after this command ({why}), so the server will put it back on its own in about {secs} s. Tell the user.",
+                    h.name
+                ));
+                entry.detail = join_detail(&entry.detail, "commit confirmed: a new login failed, the server reverts it");
+                self.notifier.notify(&format!("Reverting on {}", h.name), &format!("A new login failed after: {}", command.chars().take(150).collect::<String>()), "approvals");
+            }
+        }
+        let undoable: Vec<(usize, String, capsule::Before)> = c.tracked.iter().filter(|t| t.before.undoable()).map(|t| (t.index, t.path.clone(), t.before)).collect();
+        let mut after: HashMap<usize, capsule::After> = HashMap::new();
+        if !undoable.is_empty() {
+            if let Ok(conn) = self.connection(h).await {
+                if let Ok(out) = self.script(&conn, h, &capsule::diff_script(&c.tag, &undoable), sudo).await {
+                    after = capsule::parse_diff(&out).into_iter().collect();
+                }
+            }
+        }
+        let masker = self.masker().ok();
+        let mut budget = capsule::MAX_DIFF;
+        let mut files = Vec::new();
+        for t in c.tracked.iter_mut() {
+            let (now, diff) = match (t.before, after.get(&t.index)) {
+                (b, _) if !b.undoable() => ("not followed".to_string(), String::new()),
+                (_, None) => ("unknown".to_string(), String::new()),
+                (b, Some(a)) => {
+                    t.after = a.state.clone();
+                    let before_meta = c.meta.get(&t.index).cloned().unwrap_or_default();
+                    let now = match (b, a.state.as_str()) {
+                        (capsule::Before::Absent, "absent") => "unchanged",
+                        (capsule::Before::Absent, _) => "created",
+                        (_, "absent") => "deleted",
+                        (_, "link") => "link",
+                        (_, "other") => "other",
+                        _ if !a.diff.is_empty() => "modified",
+                        _ if a.meta != before_meta => "permissions",
+                        _ => "unchanged",
+                    };
+                    let mut diff = masker.as_ref().map(|m| m.mask(&a.diff).0).unwrap_or_default();
+                    if now == "permissions" {
+                        diff = format!("# mode, owner, group: {before_meta} -> {}\n", a.meta);
+                    }
+                    if diff.len() > budget {
+                        diff = format!("{}\n# (diff cut)\n", diff.chars().take(budget).collect::<String>());
+                    }
+                    budget = budget.saturating_sub(diff.len());
+                    (now.to_string(), diff)
+                }
+            };
+            let (added, removed) = capsule::counts(&diff);
+            files.push(ChangedFile { path: t.path.clone(), before: t.before, now, diff, added, removed });
+        }
+        // Paths that were not there and still aren't (the guess `b/a` for `cp a b`) say nothing.
+        files.retain(|f| !(f.before == capsule::Before::Absent && f.now == "unchanged"));
+        let changed = files.iter().any(|f| f.now != "unchanged");
+        if !changed && c.untracked.is_empty() && state == ChangeState::Open {
+            // Nothing to undo: the copies go now.
+            if let Ok(conn) = self.connection(h).await {
+                let _ = self.script(&conn, h, &format!("rm -rf {}", ssh::sh_quote(&capsule::dir(&c.tag))), sudo).await;
+            }
+            return notices;
+        }
+        let n = files.iter().filter(|f| f.before.undoable() && f.now != "unchanged").count();
+        if n > 0 {
+            entry.detail = join_detail(&entry.detail, &format!("undo kept for {n} file{}", if n == 1 { "" } else { "s" }));
+        }
+        let change = Change {
+            id: self.next_id(),
+            host: h.name.clone(),
+            command: command.chars().take(2000).collect(),
+            device: ctx.device_name.clone(),
+            sudo,
+            ts: now(),
+            undo_until: (chrono::Utc::now() + chrono::Duration::from_std(capsule::UNDO_FOR).unwrap_or_default()).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            files,
+            untracked: c.untracked,
+            lockout: c.guard.as_ref().map(|g| g.why.clone()).unwrap_or_default(),
+            state,
+            revert_at: c.revert_when.map(|w| {
+                let left = w.saturating_duration_since(Instant::now());
+                (chrono::Utc::now() + chrono::Duration::from_std(left).unwrap_or_default()).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            }),
+            tag: c.tag,
+            tracked: c.tracked,
+            guard: c.guard,
+            until: Instant::now() + capsule::UNDO_FOR,
+            revert_when: c.revert_when,
+        };
+        {
+            let mut g = self.changes.lock().unwrap();
+            g.insert(0, change);
+            g.truncate(MAX_CHANGES);
+        }
+        self.emit_changes();
+        notices
+    }
+
+    /// Commit confirmed: logs in again over a new connection, as the next person would, and
+    /// cancels the armed revert. False if it can't log in (or the revert already ran).
+    async fn confirm_access(&self, h: &Host, tag: &str, sudo: bool) -> bool {
+        let Ok(hops) = self.hops(h) else { return false };
+        let log = self.conn_log(&h.name);
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            let Ok(conn) = ssh::connect(&hops, &log).await else { continue };
+            return self.script(&conn, h, &capsule::disarm_script(tag), sudo).await.is_ok_and(|o| o.contains("@@DISARMED"));
+        }
+        false
+    }
+
+    /// The changes, newest first (an open one past `capsule::UNDO_FOR` expires here).
+    pub fn changes(&self) -> Vec<Change> {
+        let mut g = self.changes.lock().unwrap();
+        let now = Instant::now();
+        for c in g.iter_mut().filter(|c| c.state == ChangeState::Open && now >= c.until) {
+            c.state = ChangeState::Expired;
+        }
+        g.clone()
+    }
+
+    fn emit_changes(&self) {
+        self.notifier.event("changes", serde_json::to_value(self.changes()).unwrap());
+    }
+
+    fn set_change_state(&self, id: u64, state: ChangeState) {
+        if let Some(c) = self.changes.lock().unwrap().iter_mut().find(|c| c.id == id) {
+            c.state = state;
+            if state != ChangeState::Reverting {
+                c.revert_at = None;
+                c.revert_when = None;
+            }
+        }
+        self.emit_changes();
+    }
+
+    /// The person's undo: puts the files back as they were (and, after a commit confirmed, the
+    /// firewall rules and services too). Unless `force`, nothing is done if a file changed again
+    /// since; the result says which. Only for the interface.
+    pub async fn undo_change(&self, id: u64, force: bool) -> Result<UndoResult> {
+        self.touch_ui();
+        let c = self.changes().into_iter().find(|c| c.id == id).ok_or(Error::NotFound("that change is no longer listed".into()))?;
+        if c.state != ChangeState::Open {
+            return Err(Error::Invalid("this change can no longer be undone".into()));
+        }
+        let h = self.read(|d| d.hosts.iter().find(|x| x.name == c.host).cloned())?.ok_or(Error::NotFound(format!("host `{}`", c.host)))?;
+        let files: Vec<capsule::Tracked> = c.tracked.iter().filter(|t| t.before.undoable()).cloned().collect();
+        let conn = self.connection(&h).await?;
+        let out = self.script(&conn, &h, &capsule::undo_script(&c.tag, &files, c.guard.as_ref(), force), c.sudo).await?;
+        if out.contains("@@GONE") {
+            self.set_change_state(id, ChangeState::Expired);
+            return Err(Error::Invalid("the copies on the server are gone (cleaned up, or the server restarted)".into()));
+        }
+        let paths = |prefix: &str| -> Vec<String> {
+            out.lines()
+                .filter_map(|l| l.strip_prefix(prefix)?.trim().parse::<usize>().ok())
+                .filter_map(|i| c.tracked.iter().find(|t| t.index == i).map(|t| t.path.clone()))
+                .collect()
+        };
+        let res = UndoResult { done: out.contains("@@DONE"), changed_since: paths("@@CHANGED "), failed: paths("@@X ") };
+        if res.done {
+            self.set_change_state(id, ChangeState::Undone);
+            let detail = if res.failed.is_empty() { String::new() } else { format!("could not put back: {}", res.failed.join(", ")) };
+            self.log(Entry {
+                device: "ui".into(),
+                host: c.host.clone(),
+                command: format!("undo: {}", c.command),
+                sudo: c.sudo,
+                reason: format!("undo the change made by {}", c.device),
+                decision: "allowed".into(),
+                approved_by: if force { "ui (forced)".into() } else { "ui".into() },
+                detail,
+                ..Default::default()
+            });
+        }
+        Ok(res)
+    }
+
+    /// Commit confirmed that could not log in: once the server should have put it back, log
+    /// in again and look. Until that works the change stays `Reverting`.
+    async fn check_reverts(&self) {
+        let now = Instant::now();
+        let due: Vec<Change> = self
+            .changes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.state == ChangeState::Reverting && c.revert_when.is_some_and(|t| now >= t + Duration::from_secs(5)))
+            .cloned()
+            .collect();
+        for c in due {
+            let Ok(Some(h)) = self.read(|d| d.hosts.iter().find(|x| x.name == c.host).cloned()) else { continue };
+            let Ok(hops) = self.hops(&h) else { continue };
+            let Ok(conn) = ssh::connect(&hops, &self.conn_log(&h.name)).await else {
+                if now >= c.until {
+                    self.set_change_state(c.id, ChangeState::Expired);
+                }
+                continue;
+            };
+            let out = self.script(&conn, &h, &capsule::status_script(&c.tag), c.sudo).await.unwrap_or_default();
+            if out.contains("@@ARMED") {
+                continue;
+            }
+            let reverted = out.contains("@@REVERTED");
+            self.set_change_state(c.id, if reverted { ChangeState::Reverted } else { ChangeState::Expired });
+            if reverted {
+                self.notifier.notify(&format!("Put back on {}", c.host), &format!("The server undid: {}", c.command.chars().take(150).collect::<String>()), "approvals");
+                self.log(Entry {
+                    device: "ui".into(),
+                    host: c.host.clone(),
+                    command: format!("revert: {}", c.command),
+                    sudo: c.sudo,
+                    reason: "commit confirmed: a new login failed after the command".into(),
+                    decision: "allowed".into(),
+                    approved_by: "commit confirmed".into(),
+                    ..Default::default()
+                });
+            }
+        }
     }
 
     // ------------------------------------------------------- archivos (SFTP)
@@ -1637,7 +2140,7 @@ impl Broker {
     pub async fn agent_download(&self, ctx: &AgentCtx, host: &str, path: &str, reason: &str) -> Result<DownloadResult> {
         self.running.fetch_add(1, Ordering::Relaxed);
         let _guard = RunGuard(&self.running);
-        let mut entry = self.file_entry(ctx, host, format!("download {path}"), reason);
+        let mut entry = self.file_entry(ctx, host, format!("download {path}"), reason, "download");
         let res = self.agent_download_inner(ctx, host, path, reason, &mut entry).await;
         self.finish_file(entry, res)
     }
@@ -1656,18 +2159,19 @@ impl Broker {
     ) -> Result<UploadResult> {
         self.running.fetch_add(1, Ordering::Relaxed);
         let _guard = RunGuard(&self.running);
-        let mut entry = self.file_entry(ctx, host, format!("upload {path}"), reason);
+        let mut entry = self.file_entry(ctx, host, format!("upload {path}"), reason, "upload");
         let res = self.agent_upload_inner(ctx, host, path, content, local_path, overwrite, reason, &mut entry).await;
         self.finish_file(entry, res)
     }
 
-    fn file_entry(&self, ctx: &AgentCtx, host: &str, command: String, reason: &str) -> Entry {
+    fn file_entry(&self, ctx: &AgentCtx, host: &str, command: String, reason: &str, tool: &str) -> Entry {
         Entry {
             device: ctx.device_name.clone(),
             client: ctx.client.clone(),
             host: host.into(),
             command,
             reason: reason.into(),
+            tool: tool.into(),
             ..Default::default()
         }
     }
@@ -1768,20 +2272,14 @@ impl Broker {
         warnings: Vec<String>,
         settings: &Settings,
         entry: &mut Entry,
+        taint: Vec<TaintHit>,
+        diff: Option<String>,
     ) -> Result<()> {
-        let view = ApprovalView {
-            id: self.next_id(),
-            host: h.name.clone(),
-            env: h.env,
-            command: format!("{} {}", req.direction.as_str(), req.path),
-            sudo: false,
-            reason: reason.into(),
-            device: ctx.device_name.clone(),
-            warnings,
-            created: now(),
-            inspect: req.direction == Direction::Download,
-            file: Some(req),
-        };
+        let mut view = ApprovalView::new(self.next_id(), h, format!("{} {}", req.direction.as_str(), req.path), false, reason, &ctx.device_name, warnings);
+        view.inspect = req.direction == Direction::Download;
+        view.file = Some(req);
+        view.taint = taint;
+        view.diff = diff;
         let (decision, msg) = match self.wait_approval(view, settings).await {
             Some(Decision::Approve) => {
                 entry.decision = "approved".into();
@@ -1849,7 +2347,7 @@ impl Broker {
             entry.approved_by = "inspect window".into();
         } else if pol.mode == Mode::Approval {
             let req = FileRequest { direction: Direction::Download, path: path.into(), size: data.len() as u64, local: None, replaces: false };
-            self.approve_file(ctx, &h, req, reason, vec![], &settings, entry).await?;
+            self.approve_file(ctx, &h, req, reason, vec![], &settings, entry, vec![], None).await?;
         } else {
             entry.decision = "allowed".into();
         }
@@ -1858,7 +2356,13 @@ impl Broker {
         if settings.audit_output {
             entry.output = Some(content.clone());
         }
-        Ok(DownloadResult { path: path.into(), content, masked, duration_ms: started.elapsed().as_millis() as u64 })
+        let mut notices = Vec::new();
+        if settings.taint_guard {
+            if let Some(phrase) = self.taint.observe(&ctx.device_id, &h.name, &format!("download {path}"), &content, &self.trusted()) {
+                notices.push(taint::injection_notice(&phrase));
+            }
+        }
+        Ok(DownloadResult { path: path.into(), content, masked, duration_ms: started.elapsed().as_millis() as u64, notices })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1905,6 +2409,20 @@ impl Broker {
         if let Some(why) = scan.hard {
             return Err(denied(entry, format!("rejected: {why}. It is not uploaded in any mode; the user can do it from the SFTP tab in Ethereon")));
         }
+        // Taint guard: a script or an authorized_keys that carries an address or key from an
+        // output waits for a person, in Guarded mode too.
+        let text = transfer::as_text(&data);
+        let hits = match text {
+            Some(t) if settings.taint_guard => self.taint.check(&ctx.device_id, t, &self.trusted()),
+            _ => vec![],
+        };
+        if let Some(t) = text {
+            self.taint.remember_own(&ctx.device_id, t);
+        }
+        if !hits.is_empty() {
+            entry.detail = join_detail(&entry.detail, &taint_note(&hits));
+        }
+        let escalate = !hits.is_empty() && pol.mode != Mode::Free;
 
         let timeout = Duration::from_secs(pol.timeout_secs.max(1));
         let sftp = self.agent_sftp(&h).await?;
@@ -1923,10 +2441,20 @@ impl Broker {
         }
 
         let sftp = match pol.mode {
-            Mode::Approval => {
+            _ if pol.mode == Mode::Approval || escalate => {
+                // What changes in a text file it replaces, for the card (masked).
+                let mut diff = None;
+                if let (true, Some(new)) = (plan.exists, text) {
+                    let old = timed(tokio::time::Instant::now() + timeout, transfer::read_capped(sftp.session(), &plan.real, max)).await.ok();
+                    if let Some(old) = old.as_deref().and_then(transfer::as_text) {
+                        let d = self.masker()?.mask(&capsule::unified(old, new, path)).0;
+                        diff = Some(d.chars().take(capsule::MAX_DIFF).collect());
+                    }
+                }
                 drop(sftp); // no tener un canal abierto mientras la persona decide
                 let req = FileRequest { direction: Direction::Upload, path: path.into(), size: data.len() as u64, local: local.clone(), replaces: plan.exists };
-                self.approve_file(ctx, &h, req, reason, scan.warnings.clone(), &settings, entry).await?;
+                self.approve_file(ctx, &h, req, reason, scan.warnings.clone(), &settings, entry, hits.clone(), diff).await?;
+                self.taint.clear(&ctx.device_id, &hits);
                 // Lo que se aprobo tiene que seguir siendo lo mismo en el servidor.
                 let sftp = self.agent_sftp(&h).await?;
                 let (_, _, again) = timed(tokio::time::Instant::now() + timeout, transfer::locate_upload(sftp.session(), path)).await?;
@@ -1946,7 +2474,16 @@ impl Broker {
                 sftp
             }
         };
-        timed(tokio::time::Instant::now() + timeout, transfer::write_replace(sftp.session(), &plan, &data)).await?;
+        // Change capsule: the file is copied on the server first (as the login user, like the
+        // upload), so the person can undo it.
+        let w = capsule::Writes { paths: vec![(plan.real.clone(), false)], unknown: vec![] };
+        let cap = self.capsule_open(&h, w, None, false, &pol, &settings, entry).await;
+        let written = timed(tokio::time::Instant::now() + timeout, transfer::write_replace(sftp.session(), &plan, &data)).await;
+        drop(sftp);
+        if let Some(c) = cap {
+            self.capsule_close(&h, c, ctx, &format!("upload {path}"), false, entry).await;
+        }
+        written?;
         if plan.exists {
             entry.detail = [entry.detail.as_str(), "replaced the existing file"].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("; ");
         }
@@ -2005,6 +2542,32 @@ impl Broker {
         Ok(self.audit.verify(&key))
     }
 
+    // ----------------------------------------------------------- learned rules
+
+    /// The audit lines `learn.rs` may read: signed, with their chain intact.
+    fn verified_audit(&self) -> Result<Vec<Entry>> {
+        let key = self.read(|d| hex::decode(&d.audit_key).unwrap_or_default())?;
+        Ok(if key.is_empty() { vec![] } else { self.audit.verified(&key) })
+    }
+
+    /// Rules proposed from what people approved and refused (see `learn.rs`). Only for the
+    /// interface.
+    pub fn learn_suggestions(&self) -> Result<Vec<learn::Suggestion>> {
+        let entries = self.verified_audit()?;
+        self.read(|d| learn::suggest(d, &entries))
+    }
+
+    /// What `policy` would have done to the agent's past requests on `target`.
+    pub fn backtest(&self, target: &learn::Target, policy: &Policy) -> Result<learn::Backtest> {
+        let entries = self.verified_audit()?;
+        self.read(|d| learn::backtest(d, &entries, target, policy))
+    }
+
+    /// Adds rules to a host or group (a suggestion the person accepted).
+    pub fn apply_rules(&self, target: &learn::Target, kind: learn::Kind, rules: &[String]) -> Result<()> {
+        self.write(|d| learn::apply(d, target, kind, rules))
+    }
+
     // ----------------------------------------------------------- mantenimiento
 
     /// Cada 15 s: autobloqueo y cierre de conexiones sin uso. Lo lanza quien aloja el broker.
@@ -2020,6 +2583,7 @@ impl Broker {
                     continue;
                 }
             }
+            self.check_reverts().await;
             let idle = Duration::from_secs(s.keep_alive_minutes.max(1) * 60);
             self.pool.lock().await.retain(|_, c| !c.is_closed() && c.last_used.lock().unwrap().elapsed() < idle);
             // Un puerto serie con una terminal abierta no esta sin uso.

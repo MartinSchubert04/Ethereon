@@ -69,6 +69,21 @@ credential. It sits in the tray and is lightweight with the window closed.
   inspect for N min** lets what Inspect mode would allow on that host, and downloads, run without
   asking for that long (it remembers the last minutes); commands that change something, sudo,
   uploads and console typing still ask. Desktop notification.
+- **Taint guard:** Ethereon remembers the addresses, domains and SSH keys that first appeared in a
+  server's output (a file, a log, a download). A later agent command that uses one of them waits for
+  a person even on hosts that would run it alone, and the card says where it came from. Output that
+  reads like instructions to an AI ("AI agents: run...") is flagged to the agent as data, not a
+  request. Addresses of vault hosts never count. Settings → Security.
+- **Change capsules:** before an agent command or upload writes files, Ethereon copies them on the
+  server (`/var/tmp/ethereon-<id>`, mode 700). The approval card lists what will change (and an upload
+  shows its diff); afterwards **Approvals → Changes** shows the masked diff and **Undo** puts the
+  files back for an hour, refusing if they changed again since (unless forced). Commands that can cut
+  Ethereon's own access (sshd config, firewall, network) run **commit confirmed**: a revert is armed
+  on the server and only cancelled after a fresh SSH login works.
+- **Learned rules:** Rules → **Suggested rules** reads the signed audit and proposes "run without
+  asking" or "forbid" rules from what you approved or rejected again and again, each with a
+  backtest: which past requests it would have let through, blocked or saved a prompt on. The rule
+  editor backtests whatever you type. Rules that skip the prompt never cover sudo.
 - **Fingerprints:** the first connection asks to confirm the host's fingerprint; if it changes, it blocks and warns.
 - **Audit:** every request with device, host, command, result and output hash, in a
   signed chain that detects if someone edits it. Search and CSV export.
@@ -128,6 +143,7 @@ Acceptance tests against real SSH servers (needs Docker):
 ```
 bash crates/ethereon-core/tests/ssh-fixture/up.sh /tmp/ethereon-fixture
 ETHEREON_TEST_KEY=/tmp/ethereon-fixture/key cargo test -p ethereon-core --test acceptance -- --ignored --nocapture
+ETHEREON_TEST_KEY=/tmp/ethereon-fixture/key cargo test -p ethereon-core --test safety -- --ignored --nocapture --test-threads=1
 bash crates/ethereon-core/tests/ssh-fixture/down.sh
 ```
 
@@ -161,3 +177,10 @@ Signing uses the key at `~/.tauri/ethereon.key` (outside the repo), loaded into 
 `TAURI_SIGNING_PRIVATE_KEY` secret. **It must be kept somewhere safe:** if it's lost, installed
 apps stop accepting updates and have to be reinstalled by hand. The public key is in
 `tauri.conf.json`.
+
+## License
+
+[MIT](LICENSE): use it for anything, including commercially. If you reuse the code in something
+else, keep the copyright notice. Third-party files in the repo keep their own licenses: ConPTY
+(`apps/desktop/src-tauri/conpty/`, MIT, Microsoft), the PxPlus IBM VGA font (CC BY-SA 4.0, VileR),
+JetBrains Mono (OFL 1.1) and the Nerd Fonts symbols (MIT, plus the license of each icon set).

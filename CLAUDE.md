@@ -56,6 +56,9 @@ crates/ethereon-core/src/   broker without a UI
   intent.rs               Inspect mode: whether a command only looks, by what it does (oc, curl, exec...)
   mask.rs                 output masking
   audit.rs                log with chained HMAC
+  taint.rs                taint guard: indicators from outputs that show up in a later command
+  capsule.rs              change capsules: what a command writes, snapshot/diff/undo scripts, commit confirmed
+  learn.rs                rules suggested from the signed audit, with a backtest
   ssh.rs                  connections, jumps, fingerprints, exec, PTY
   serial.rs               serial console (console cable): shared port, prompt-based exec,
                           pagers, login, live console (history with a cursor, keys, Break),

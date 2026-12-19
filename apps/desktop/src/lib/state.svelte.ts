@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
 import { prefs } from "./prefs.svelte";
-import { api, errText, fileProtoOf, type Alert, type Approval, type InspectWindow, type Snapshot, type Status, type UpdateInfo } from "./api";
+import { api, errText, fileProtoOf, type Alert, type Approval, type Change, type InspectWindow, type Snapshot, type Status, type UpdateInfo } from "./api";
 
 export type View = "hosts" | "keychain" | "network" | "rules" | "approvals" | "agents" | "audit" | "settings" | "terminal";
 
@@ -86,6 +86,8 @@ export const app = $state({
   approvals: [] as Approval[],
   /** Hosts con una ventana de inspeccion abierta (ver broker.rs). */
   inspectWindows: [] as InspectWindow[],
+  /** Changes the agent made that can be undone (see capsule.rs). */
+  changes: [] as Change[],
   alerts: [] as Alert[],
   view: "hosts" as View,
   terms: [] as TermTab[],
@@ -215,11 +217,18 @@ export async function refresh() {
   app.status = await api.status();
   flushOpenHere();
   if (app.status.unlocked) {
-    const [snap, approvals, alerts, inspectWindows] = await Promise.all([api.snapshot(), api.approvals(), api.alerts(), api.inspectWindows()]);
+    const [snap, approvals, alerts, inspectWindows, changes] = await Promise.all([
+      api.snapshot(),
+      api.approvals(),
+      api.alerts(),
+      api.inspectWindows(),
+      api.changes(),
+    ]);
     app.snap = snap;
     app.approvals = approvals;
     app.alerts = alerts;
     app.inspectWindows = inspectWindows;
+    app.changes = changes;
   } else {
     app.snap = null;
     app.approvals = [];
@@ -238,6 +247,9 @@ export function start() {
   });
   listen<InspectWindow[]>("inspect_windows", (e) => {
     app.inspectWindows = e.payload;
+  });
+  listen<Change[]>("changes", (e) => {
+    app.changes = e.payload;
   });
   listen<Alert[]>("alerts", (e) => {
     app.alerts = e.payload;

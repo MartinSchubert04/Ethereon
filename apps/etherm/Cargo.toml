@@ -3,6 +3,7 @@ name = "etherm"
 version = "0.21.0"
 description = "Etherm: terminal nativa (Win32 + Direct3D 11) para PowerShell, bash, WSL y cmd"
 edition = "2021"
+license = "MIT"
 
 [[bin]]
 name = "etherm"
