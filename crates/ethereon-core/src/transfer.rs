@@ -75,6 +75,9 @@ pub struct DownloadResult {
     /// Cuantos secretos se taparon.
     pub masked: usize,
     pub duration_ms: u64,
+    /// What Ethereon tells the agent about it (see `RunResult::notices`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
