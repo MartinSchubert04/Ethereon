@@ -528,6 +528,9 @@ pub struct Emu {
     cover_sheet: Vec<Option<u64>>,
     /// Para que tamaño de grilla se armo el que esta en pantalla.
     cover_for: (usize, usize),
+    /// El cover rehecho mientras un programa tenia la pantalla alternativa (`redraw_cover`): bytes,
+    /// para que tamaño se armo y el de la grilla. Se pone cuando el programa termina.
+    cover_wait: Option<(Vec<u8>, (usize, usize), (usize, usize))>,
 }
 
 /// `Emu::cover_check`: (`feeds`, desplazamiento, columnas, filas, `cover_shift`, `cover_gen`).
@@ -593,6 +596,7 @@ impl Emu {
             cover_rows: (0, 0),
             cover_sheet: Vec::new(),
             cover_for: (0, 0),
+            cover_wait: None,
         }
     }
 
@@ -632,15 +636,28 @@ impl Emu {
     /// que no entra de cada una se guarda aparte (`cover_tails`) y vuelve al ensancharla.
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let old = self.term.columns();
-        // En la pantalla alternativa `Term` no deja tocar la principal: se reacomoda como siempre.
-        let alt = self.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
-        if self.any_cover && !alt && cols < old {
-            self.cover_cut(cols);
+        if self.any_cover && cols < old {
+            self.on_primary(|e| e.cover_cut(cols));
         }
         self.term.resize(Size { cols, rows });
-        if self.any_cover && !alt && cols > old {
-            self.cover_back(cols);
+        if self.any_cover && cols > old {
+            self.on_primary(|e| e.cover_back(cols));
         }
+    }
+
+    /// Corre `f` con la pantalla principal en `term.grid()`, tambien si un programa (vim, less) tiene la
+    /// alternativa: `Term` no deja tocar la otra, asi que se va y se vuelve, guardando la del programa
+    /// (volver a entrar la borra).
+    fn on_primary(&mut self, f: impl FnOnce(&mut Self)) {
+        if !self.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) {
+            return f(self);
+        }
+        let (grid, selection) = (self.term.grid().clone(), self.term.selection.take());
+        self.term.swap_alt();
+        f(self);
+        self.term.swap_alt();
+        *self.term.grid_mut() = grid;
+        self.term.selection = selection;
     }
 
     /// Antes de angostar a `cols`: lo de cada fila del cover desde `cols` va a su cola (una letra
@@ -755,9 +772,14 @@ impl Emu {
     /// cover, o el nuevo necesita mas filas de las que tiene.
     fn redraw_cover(&mut self, bytes: &[u8], built: (usize, usize), grid: (usize, usize)) -> bool {
         let cols = self.term.columns();
-        if (cols, self.term.screen_lines()) != grid || self.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) {
+        if (cols, self.term.screen_lines()) != grid {
             return false;
         }
+        if self.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) {
+            self.cover_wait = Some((bytes.to_vec(), built, grid));
+            return false;
+        }
+        self.cover_wait = None;
         let lines = self.cover_lines();
         let g = self.term.grid();
         let same = |&(k, l): &(usize, i32)| {
@@ -1008,6 +1030,11 @@ impl Emu {
         while let Some(at) = self.feed_inner(rest, &mut cmd) {
             self.recover(&mut cmd);
             rest = &rest[at..];
+        }
+        if self.cover_wait.is_some() && !self.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) {
+            if let Some((bytes, built, grid)) = self.cover_wait.take() {
+                self.redraw_cover(&bytes, built, grid);
+            }
         }
         // Una marca nueva o cambiada (OSC 133, o la que esperaba ubicarse): la lista se recorre entera.
         if cmd.marked || self.marking {
@@ -2543,16 +2570,54 @@ mod tests {
         assert!(!e.redraw_cover(&tall, (40, 10), (40, 10)));
         assert_eq!(text(&e, 0), panel(30, 1));
         assert!(e.cover_marks_ok());
-        e.feed(b"\x1b[?1049h");
+        e.feed(b"\x1b[?1049h\x1b[2;3Hvim");
         assert!(!e.redraw_cover(&new(), (40, 10), (40, 10)));
-        e.feed(b"\x1b[?1049l");
+        assert_eq!(text(&e, 1), "  vim");
         // Una fila borrada o escrita por un programa.
+        let mut e = fitted_tab();
         e.feed(b"\x1b7\x1b[2;5Hzz\x1b8");
         assert!(!e.redraw_cover(&new(), (40, 10), (40, 10)));
         assert_eq!(text(&e, 0), panel(30, 1));
         let mut e = fitted_tab();
         e.feed(b"\x1b7\x1b[2;1H\x1b[2K\x1b8");
         assert!(!e.redraw_cover(&new(), (40, 10), (40, 10)));
+    }
+
+    /// Cambiar el tamaño dentro de vim o less: al salir el cover esta entero, con lo de la shell y su
+    /// cursor en su lugar, y si se rehizo para el ancho nuevo mientras tanto, es ese.
+    #[test]
+    fn a_resize_inside_a_program_keeps_the_cover() {
+        let vim = b"\x1b7\x1b[?1049h\x1b[2J\x1b[2;3Hvim";
+        let mut e = fitted_tab();
+        let before = cursor(&e);
+        e.feed(vim);
+        for cols in [20, 33, 12, 40] {
+            e.resize(cols, 10);
+            assert_eq!((text(&e, 1), text(&e, 0)), ("  vim".into(), String::new()), "{cols}: lo del programa no se toca");
+            assert_eq!(cursor(&e), (1, 5));
+        }
+        e.feed(b"\x1b[?1049l");
+        assert_eq!((text(&e, 0), text(&e, 2), text(&e, 3)), (panel(30, 1), panel(30, 3), "$ ls".into()));
+        assert_eq!(cursor(&e), before);
+        assert!(e.cover_marks_ok());
+        e.feed(b"\x1b8");
+        assert_eq!(cursor(&e), before, "el cursor guardado sigue");
+
+        // Queda mas angosta, y el cover armado para ese ancho llega con el programa abierto.
+        let mut e = fitted_tab();
+        e.feed(vim);
+        e.resize(24, 10);
+        assert!(!e.redraw_cover(&fitted(12), (24, 10), (24, 10)));
+        e.feed(b"\x1b[?1049l");
+        assert_eq!((text(&e, 0), text(&e, 3)), (panel(12, 1), "$ ls".into()));
+        assert_eq!(cursor(&e), before);
+        assert!(e.cover_marks_ok());
+        // Uno que llego y ya no es de este tamaño no se usa.
+        e.feed(vim);
+        assert!(!e.redraw_cover(&fitted(12), (24, 10), (24, 10)));
+        e.resize(40, 10);
+        e.feed(b"\x1b[?1049l");
+        assert_eq!(text(&e, 0), panel(12, 1));
     }
 
     /// Despues de un clear el cover tambien sigue al ancho, y lo de ConPTY queda en su lugar.
