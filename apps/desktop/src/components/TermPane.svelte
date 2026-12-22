@@ -356,7 +356,9 @@
     term.writeln(`\x1b[2mConnecting to ${live.me().host}...\x1b[0m`);
     // La primera vez hay que confirmar la huella (y la de cada salto).
     const fail = { text: "", at: undefined as string | undefined };
-    if (!(await testHost(live.me().host, true, (text, at) => Object.assign(fail, { text, at })))) {
+    const ok = await testHost(live.me().host, true, (text, at) => Object.assign(fail, { text, at }));
+    if (live.closed) return;
+    if (!ok) {
       term.writeln(`\x1b[31m${fail.text || "Not connected."}\x1b[0m \x1b[2m${pretty(prefs.binds.refresh)} tries again\x1b[0m`);
       live.me().error = fail.text || undefined;
       live.me().failedAt = fail.at;
@@ -367,12 +369,21 @@
     try {
       fit.fit();
       const [c, r] = [term.cols, term.rows];
-      opened(await api.termOpen(live.me().host, c, r, ch), c, r);
+      const sid = await api.termOpen(live.me().host, c, r, ch);
+      if (!late(live, sid)) opened(sid, c, r);
     } catch (e) {
+      if (live.closed) return;
       term.writeln(`\x1b[31m${errText(e)}\x1b[0m \x1b[2m${pretty(prefs.binds.refresh)} tries again\x1b[0m`);
       live.me().error = errText(e);
       setAlive(false);
     }
+  }
+
+  /** La pestaña se cerro (o se fue a otra ventana, que abre la suya) mientras conectaba: la
+   *  sesion que llega se cierra. */
+  function late(live: Live, sid: number) {
+    if (live.closed) api.termClose(sid).catch(() => {});
+    return !!live.closed;
   }
 
   // La sesion ya esta abierta. Si mientras arrancaba la terminal cambio de tamaño (cargo la
@@ -426,8 +437,10 @@
     try {
       fit.fit();
       const [c, r] = [term.cols, term.rows];
-      opened(await api.termOpenLocal(live.me().local!, c, r, live.me().cwd ?? null, channel()), c, r);
+      const sid = await api.termOpenLocal(live.me().local!, c, r, live.me().cwd ?? null, channel());
+      if (!late(live, sid)) opened(sid, c, r);
     } catch (e) {
+      if (live.closed) return;
       term.writeln(`\x1b[31m${errText(e)}\x1b[0m \x1b[2m${pretty(prefs.binds.refresh)} tries again\x1b[0m`);
       live.me().error = errText(e);
       setAlive(false);
@@ -465,7 +478,7 @@
 
   // Ctrl R en una pestaña sin conexion vuelve a conectar, en la misma pestaña.
   function onRefresh(e: Event) {
-    if ((e as CustomEvent).detail !== key || L.id) return;
+    if ((e as CustomEvent).detail !== key || L.id || L.me().connecting) return;
     term.writeln(`\r\n\x1b[2mReconnecting...\x1b[0m`);
     setAlive(true);
     connect();
@@ -655,6 +668,7 @@
     if (L.parked) return;
     dbgGone(L.term);
     drop(key, L);
+    L.closed = true;
     // Lo que llegue despues de la sesion que se cierra (su "termino") ya no es de nadie: si
     // no, marcaria como terminada a la pestaña, que al volver a montarse abre otra sesion.
     L.handle = () => {};

@@ -98,6 +98,7 @@
   const fsLeft = $derived(makeFs("left", sides.left.host));
   const fsRight = $derived(makeFs("right", sides.right.host));
 
+  let gone = false;
   /** Conecta un lado (o reconecta). Con `keep`, el panel se queda en la carpeta en la que estaba. */
   async function open(slot: Slot, keep = false) {
     const s = sides[slot];
@@ -116,7 +117,7 @@
       }
       try {
         const o = await api.sftpOpen(host);
-        if (sides[slot].host !== host) return void api.sftpClose(o.id); // se cambio mientras tanto
+        if (gone || sides[slot].host !== host) return void api.sftpClose(o.id); // se cambio o se cerro mientras tanto
         if (s.id) api.sftpClose(s.id);
         s.id = o.id;
         s.home = o.home;
@@ -269,6 +270,7 @@
   window.addEventListener("ethereon:refresh", onRefresh);
 
   onDestroy(() => {
+    gone = true;
     window.removeEventListener("ethereon:refresh", onRefresh);
     unlisten?.();
     for (const x of xfers) if (x.state === "running" && x.tid) api.sftpCancel(x.tid);

@@ -24,6 +24,8 @@ export interface Live {
   keys: (e: KeyboardEvent) => boolean;
   selection: () => void;
   parked: boolean;
+  /** Se cerro (la pestaña, no la sesion): una conexion que llegue despues ya no es de nadie. */
+  closed?: boolean;
   /** El resaltado de sintaxis de esta terminal (ver lib/highlight.ts). */
   hl?: import("./highlight").Highlighter;
   /** Las sugerencias en gris de esta terminal (ver lib/suggest.ts). */
@@ -57,6 +59,7 @@ export function park(key: number): boolean {
   setTimeout(() => {
     if (!l.parked || parkedByKey.get(key) !== l) return;
     parkedByKey.delete(key);
+    l.closed = true;
     if (l.id) api.termClose(l.id).catch(() => {});
     l.term.dispose();
   }, 5000);
