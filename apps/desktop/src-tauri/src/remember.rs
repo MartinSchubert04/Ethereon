@@ -25,13 +25,10 @@ pub fn is_on(dir: &Path) -> bool {
     path(dir).exists()
 }
 
-/// Guarda la clave cifrada con DPAPI (escribe al lado y renombra).
+/// Guarda la clave cifrada con DPAPI.
 pub fn save(dir: &Path, key: &Key) -> std::io::Result<()> {
     let blob = protect(key.as_ref())?;
-    let p = path(dir);
-    let tmp = p.with_extension("tmp");
-    std::fs::write(&tmp, blob)?;
-    std::fs::rename(&tmp, &p)
+    ethereon_core::disk::replace(&path(dir), &blob)
 }
 
 /// La clave guardada, si hay y se puede descifrar.

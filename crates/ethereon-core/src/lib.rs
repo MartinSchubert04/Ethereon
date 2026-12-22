@@ -12,12 +12,14 @@
 //! - `broker`: une todo; lo usan la interfaz y el servidor MCP.
 //! - `mcp`: el servidor MCP por HTTP para los agentes.
 //! - `import`: ~/.ssh/config y archivos de clave.
+//! - `disk`: reemplazar un archivo local sin que un corte de luz lo deje a medias.
 //! - `files`: SFTP y disco local para la persona.
 //! - `transfer`: archivos del agente por SFTP (`download` / `upload`), con sus reglas.
 
 pub mod audit;
 pub mod broker;
 pub mod diag;
+pub mod disk;
 pub mod export;
 pub mod files;
 pub mod import;

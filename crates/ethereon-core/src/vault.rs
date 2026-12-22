@@ -121,10 +121,8 @@ impl Unlocked {
             .encrypt(Nonce::from_slice(&nonce), Payload { msg: &pt, aad: &aad(&self.kdf) })
             .map_err(|_| Error::Corrupt)?;
         let f = File { v: 1, kdf: self.kdf.clone(), nonce: B64.encode(nonce), data: B64.encode(ct) };
-        // Se escribe al lado y se renombra: un corte de luz no deja el vault a medias.
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&f).unwrap())?;
-        std::fs::rename(&tmp, path)?;
+        // Un corte de luz deja el vault de antes o el nuevo, nunca uno a medias.
+        crate::disk::replace(path, &serde_json::to_vec_pretty(&f).unwrap())?;
         Ok(())
     }
 

@@ -63,15 +63,34 @@ impl Default for LocalConfig {
 /// Guarda `config.json` con la ventana como quedo. El puerto se respeta tal como estaba
 /// en el archivo (no el de `ETHEREON_PORT`).
 pub fn save_config(app: &AppHandle) {
+    // Dos ventanas pueden guardar a la vez (mover una mientras se cierra la otra).
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let st = app.state::<AppState>();
     let path = st.broker.dir().join("config.json");
-    let mut cfg: LocalConfig = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let Some(mut cfg) = config_to_update(&path) else { return };
     cfg.window = *st.window.lock().unwrap();
     cfg.hotkey = st.hotkey.combo.lock().unwrap().clone();
     cfg.open_in = st.hotkey.open_in.lock().unwrap().clone();
     cfg.glass = st.glass.load(std::sync::atomic::Ordering::SeqCst);
     cfg.update_every_mins = st.update_every.minutes();
-    let _ = std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap());
+    if let Err(e) = ethereon_core::disk::replace(&path, &serde_json::to_vec_pretty(&cfg).unwrap()) {
+        log::warn!("no se pudo guardar config.json: {e}");
+    }
+}
+
+/// Lo que dice `config.json` para cambiarle algo; sin archivo (o con uno que no se entiende), los
+/// valores por defecto. `None` si esta pero no se pudo leer (otro programa lo tiene tomado): ahi
+/// no se guarda, para no perder el puerto y lo demas.
+fn config_to_update(path: &std::path::Path) -> Option<LocalConfig> {
+    match std::fs::read(path) {
+        Ok(b) => Some(serde_json::from_slice(&b).unwrap_or_default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(LocalConfig::default()),
+        Err(e) => {
+            log::warn!("config.json no se pudo leer, no se guarda: {e}");
+            None
+        }
+    }
 }
 
 pub struct AppState {
@@ -473,4 +492,23 @@ pub fn run() {
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Guardar la ventana no pierde el puerto; y si el archivo esta pero no se puede leer, no se
+    /// guarda encima.
+    #[test]
+    fn an_unreadable_config_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("ethereon-config-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder.json")).unwrap();
+        assert_eq!(config_to_update(&dir.join("none.json")).unwrap().port, DEFAULT_PORT);
+        std::fs::write(dir.join("config.json"), br#"{"port": 9123}"#).unwrap();
+        assert_eq!(config_to_update(&dir.join("config.json")).unwrap().port, 9123);
+        // Una carpeta con ese nombre: esta, pero leerla falla.
+        assert!(config_to_update(&dir.join("folder.json")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
