@@ -235,6 +235,12 @@ export interface Status {
   data_dir: string;
 }
 
+/** Copias diarias del vault (`AAAA-MM-DD`, la mas nueva primero) y si el archivo se rompio. */
+export interface VaultCopies {
+  damaged: boolean;
+  days: string[];
+}
+
 export interface Approval {
   id: number;
   host: string;
@@ -359,6 +365,8 @@ export const api = {
   status: () => invoke<Status>("status"),
   create: (password: string) => invoke<void>("vault_create", { password }),
   unlock: (password: string) => invoke<void>("vault_unlock", { password }),
+  vaultCopies: () => invoke<VaultCopies>("vault_copies"),
+  vaultRestoreCopy: (day: string, password: string) => invoke<void>("vault_restore_copy", { day, password }),
   lock: () => invoke<void>("vault_lock"),
   changePassword: (old: string, nw: string) => invoke<void>("vault_change_password", { old, new: nw }),
   startPasswordGet: () => invoke<boolean>("start_password_get"),

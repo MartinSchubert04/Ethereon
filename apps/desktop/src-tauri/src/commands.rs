@@ -54,6 +54,19 @@ pub async fn vault_unlock(s: State<'_, AppState>, password: String) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || b.unlock(&password)).await.map_err(|e| invalid(e.to_string()))?
 }
 
+/// Las copias diarias del vault y si el archivo se rompio.
+#[tauri::command]
+pub fn vault_copies(s: State<AppState>) -> ethereon_core::broker::VaultCopies {
+    s.broker.vault_copies()
+}
+
+/// Vuelve a la copia de un dia y la abre (con el vault roto o borrado).
+#[tauri::command]
+pub async fn vault_restore_copy(s: State<'_, AppState>, day: String, password: String) -> R<()> {
+    let b = s.broker.clone();
+    tauri::async_runtime::spawn_blocking(move || b.restore_copy(&day, &password)).await.map_err(|e| invalid(e.to_string()))?
+}
+
 #[tauri::command]
 pub async fn vault_lock(s: State<'_, AppState>) -> R<()> {
     s.broker.lock().await;

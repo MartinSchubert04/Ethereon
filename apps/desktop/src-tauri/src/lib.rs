@@ -353,6 +353,8 @@ pub fn run() {
             commands::status,
             commands::vault_create,
             commands::vault_unlock,
+            commands::vault_copies,
+            commands::vault_restore_copy,
             commands::vault_lock,
             commands::vault_change_password,
             commands::start_password_get,

@@ -137,7 +137,9 @@ To test without touching the real vault:
 - `ETHEREON_PORT=<port>` changes the MCP port (47321 by default, or whatever `config.json` says).
 
 Data lives in `%APPDATA%\app.ethereon.ssh`: `vault.json` (encrypted), `audit.jsonl` and `config.json`
-(port and window position).
+(port and window position). `backups` keeps the vault as it was before the first change of each of the
+last 7 days with changes, encrypted with the same master password; if `vault.json` is damaged or
+missing, the unlock screen offers those copies.
 
 ## Publishing a version
 

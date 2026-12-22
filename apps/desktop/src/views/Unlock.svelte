@@ -2,8 +2,29 @@
   import { LoaderCircle, Lock } from "@lucide/svelte";
   import { api, errText } from "../lib/api";
   import { app, refresh } from "../lib/state.svelte";
+  import Select from "../components/Select.svelte";
 
-  const creating = $derived(!app.status?.exists);
+  // Con el vault roto o borrado y copias de otros dias, se ofrece volver a una.
+  let days = $state<string[]>([]);
+  let day = $state("");
+  let damaged = $state(false);
+  let fresh = $state(false);
+  const missing = $derived(!app.status?.exists);
+  const restoring = $derived(days.length > 0 && (damaged || missing) && !fresh);
+  const creating = $derived(missing && !restoring);
+
+  const dayName = (d: string) => new Date(`${d}T12:00`).toLocaleDateString([], { weekday: "short", year: "numeric", month: "short", day: "numeric" });
+
+  async function look() {
+    const c = await api.vaultCopies();
+    damaged = c.damaged;
+    days = c.days;
+    if (!days.includes(day)) day = days[0] ?? "";
+  }
+  $effect(() => {
+    void missing;
+    look().catch(() => {});
+  });
   let password = $state("");
   let confirm = $state("");
   let error = $state("");
@@ -19,11 +40,13 @@
     }
     busy = true;
     try {
-      await (creating ? api.create(password) : api.unlock(password));
+      await (restoring ? api.vaultRestoreCopy(day, password) : creating ? api.create(password) : api.unlock(password));
       password = confirm = "";
       await refresh();
     } catch (err) {
       error = errText(err);
+      // Si el archivo se rompio recien ahora, aparecen las copias.
+      if (!restoring) await look().catch(() => {});
       // Contraseña incorrecta: la tarjeta tiembla, como en macOS.
       shake = false;
       requestAnimationFrame(() => (shake = true));
@@ -40,14 +63,20 @@
   <div class="shaker" class:shake onanimationend={(e) => e.animationName === "shake" && (shake = false)}>
   <form class="card box stagger" onsubmit={submit}>
     <div class="logo titlebar"><span><Lock size={20} /></span></div>
-    <h1>{creating ? "Create your vault" : "Ethereon is locked"}</h1>
+    <h1>{restoring ? "Restore your vault" : creating ? "Create your vault" : "Ethereon is locked"}</h1>
     <p class="muted">
-      {#if creating}
+      {#if restoring}
+        The vault file is {damaged ? "damaged" : "missing"}. Pick a daily copy and enter the master password. Each one is the vault before that day's
+        first change, so later changes are lost, and agents you revoked or rules you tightened since then come back.
+      {:else if creating}
         Your hosts, keys and rules are encrypted with this password. Nobody can recover it, so keep it somewhere safe.
       {:else}
         Enter the master password. While it is locked, agents get no access.
       {/if}
     </p>
+    {#if restoring}
+      <Select bind:value={day} options={days.map((d) => ({ value: d, label: dayName(d) }))} />
+    {/if}
     <!-- svelte-ignore a11y_autofocus -->
     <input type="password" placeholder="Master password" bind:value={password} autofocus />
     {#if creating}
@@ -56,8 +85,11 @@
     {#if error}<div class="err">{error}</div>{/if}
     <button class="btn primary big" disabled={busy || password.length < (creating ? 8 : 1)}>
       {#if busy}<LoaderCircle size={15} class="spin" />{/if}
-      {creating ? "Create vault" : "Unlock"}
+      {restoring ? "Restore and unlock" : creating ? "Create vault" : "Unlock"}
     </button>
+    {#if restoring && missing}
+      <button type="button" class="btn ghost" onclick={() => (fresh = true)}>Create a new vault</button>
+    {/if}
     {#if creating}<div class="faint small">At least 8 characters.</div>{/if}
   </form>
   </div>

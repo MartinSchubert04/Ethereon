@@ -309,6 +309,15 @@ struct Open {
     masker: Arc<Masker>,
 }
 
+/// Lo que hace falta para ofrecer volver a una copia del vault.
+#[derive(Clone, Debug, Serialize)]
+pub struct VaultCopies {
+    /// El archivo esta y no se entiende.
+    pub damaged: bool,
+    /// `AAAA-MM-DD`, del mas nuevo al mas viejo: como estaba antes del primer cambio de ese dia.
+    pub days: Vec<String>,
+}
+
 /// Una huella pendiente o un cambio de clave, para mostrar en la interfaz.
 #[derive(Clone, Debug, Serialize)]
 pub struct Alert {
@@ -500,6 +509,30 @@ impl Broker {
     pub fn unlock(&self, password: &str) -> Result<()> {
         let (v, data) = vault::open(&self.vault_path(), password)?;
         self.set_open(v, data);
+        Ok(())
+    }
+
+    /// Las copias diarias del vault, y si el archivo se rompio (ver vault.rs).
+    pub fn vault_copies(&self) -> VaultCopies {
+        let path = self.vault_path();
+        VaultCopies { damaged: vault::damaged(&path), days: vault::copies(&path) }
+    }
+
+    /// Vuelve a la copia de ese dia y la abre. Solo si el vault falta o esta roto: con uno sano,
+    /// volver atras traeria reglas y tokens viejos sin que haga falta. Solo para la interfaz.
+    pub fn restore_copy(&self, day: &str, password: &str) -> Result<()> {
+        if self.is_unlocked() || (self.vault_exists() && !vault::damaged(&self.vault_path())) {
+            return Err(Error::Invalid("the vault is fine: there is nothing to restore".into()));
+        }
+        let (v, data) = vault::restore(&self.vault_path(), day, password)?;
+        self.set_open(v, data);
+        self.log(Entry {
+            device: "ui".into(),
+            command: format!("restore the vault from the copy of {day}"),
+            reason: "the vault file was damaged or missing".into(),
+            decision: "allowed".into(),
+            ..Default::default()
+        });
         Ok(())
     }
 
@@ -2305,6 +2338,38 @@ mod tests {
     impl Notifier for Quiet {
         fn event(&self, _: &str, _: serde_json::Value) {}
         fn notify(&self, _: &str, _: &str, _: &str) {}
+    }
+
+    /// Volver a una copia del vault: solo con el de ahora roto o borrado, y queda en la auditoria.
+    #[tokio::test]
+    async fn a_copy_is_restored_only_when_the_vault_is_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.json");
+        let b = Broker::new(dir.path().to_path_buf(), Arc::new(Quiet));
+        b.create("tester-pass-123").unwrap();
+        b.write(|d| Ok(d.denylist.push("uno".into()))).unwrap();
+        let day = b.vault_copies().days.remove(0);
+        assert!(b.restore_copy(&day, "tester-pass-123").is_err(), "abierto");
+        b.lock().await;
+        assert!(!b.vault_copies().damaged);
+        assert!(b.restore_copy(&day, "tester-pass-123").is_err(), "cerrado pero sano");
+        for broken in [true, false] {
+            if broken {
+                std::fs::write(&path, vec![0; 500]).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            assert_eq!(b.vault_copies().damaged, broken);
+            assert!(b.restore_copy(&day, "otra-clave").is_err());
+            assert!(!b.is_unlocked());
+            b.restore_copy(&day, "tester-pass-123").unwrap();
+            assert!(b.is_unlocked() && !b.read(|d| d.denylist.contains(&"uno".to_string())).unwrap());
+            b.lock().await;
+            b.unlock("tester-pass-123").unwrap();
+            b.lock().await;
+        }
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert_eq!(log.matches("restore the vault from the copy of").count(), 2);
     }
 
     /// Un switch por consola serial, con login y `enable`: el agente corre un comando de solo
