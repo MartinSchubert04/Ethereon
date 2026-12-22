@@ -3,6 +3,7 @@
   import { open, save } from "@tauri-apps/plugin-dialog";
   import { api, errText, type ExportFormat, type OpenIn, type Settings, type SettingsFile } from "../lib/api";
   import { app, attempt, openEthermSettings, toast } from "../lib/state.svelte";
+  import { forgetAll } from "../lib/cmdhistory";
   import KeyBinds from "../components/KeyBinds.svelte";
   import { comboOf, matches, prefs, prefsExport, prefsImport, pretty } from "../lib/prefs.svelte";
   import Select from "../components/Select.svelte";
@@ -483,6 +484,10 @@
         <Switch bind:checked={prefs.term.copyOnSelect}>Copy as soon as text is selected</Switch>
         <Switch bind:checked={prefs.term.syntax}>Syntax highlighting in every terminal: IPs, MACs, interfaces, up / down, errors and prompts (network gear, Linux and Windows). Off: turn it on per tab with right click</Switch>
         <Switch bind:checked={prefs.term.suggest}>Gray suggestions while typing in a local shell, from your history and the folders where you are (like Warp). Accept with {pretty(prefs.binds.acceptSuggestion)}; change the key in Keyboard shortcuts or with the label next to the suggestion</Switch>
+        <div class="row">
+          <span class="muted">Commands typed here are remembered on this PC for the suggestions, except lines that look like they carry a password or token</span>
+          <button class="btn sm" onclick={() => (forgetAll(), toast("Remembered commands cleared"))}>Clear</button>
+        </div>
         <Switch bind:checked={prefs.term.osc52Copy}>Programs in the terminal can copy to the clipboard (OSC 52: Claude Code, tmux, vim over SSH)</Switch>
         <Switch bind:checked={prefs.term.sixelLikeWt}>Show Sixel images at the size Windows Terminal uses (10×20 pixels per cell)</Switch>
         <Switch bind:checked={prefs.term.ctrlWToShell}>Inside a terminal, Ctrl W goes to the shell (close the tab with Ctrl Shift W)</Switch>

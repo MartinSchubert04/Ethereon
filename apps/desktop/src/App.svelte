@@ -16,6 +16,7 @@
   import { api } from "./lib/api";
   import { app, attempt, localInEtherm, openLocal, start, type View } from "./lib/state.svelte";
   import { initEtherm, prestart } from "./lib/etherm.svelte";
+  import { tidy } from "./lib/cmdhistory";
   import { prefs } from "./lib/prefs.svelte";
   import { dragApprovals } from "./lib/tiles.svelte";
   import { installShortcuts } from "./lib/shortcuts";
@@ -45,6 +46,7 @@
 
   start();
   installShortcuts();
+  tidy();
   initEtherm();
   // Pestañas que vuelven de otras ventanas.
   initWindows();

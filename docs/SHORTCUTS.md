@@ -150,7 +150,9 @@ browser.
   key. The label next to it picks the key that accepts it (`Tab`, `→`, `Shift →` or any other in
   Keyboard shortcuts) and can turn them off. They only show at the shell's prompt, never inside a
   program (Claude Code, vim, ssh), and never on top of the shell's own suggestion. On by default;
-  on and off in **Settings → Terminal**.
+  on and off in **Settings → Terminal**. What you type is remembered on this PC in plain text, except
+  lines that look like they carry a password or token; **Clear** there forgets it, and nothing is
+  remembered while suggestions are off.
 - **Pasting an image into Claude Code** running in a local shell works like Warp: `Ctrl V` with an
   image in the clipboard sends Claude Code its image-paste key (`Alt V` on Windows) and it attaches
   the image (`[Image #1]`).

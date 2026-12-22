@@ -13,34 +13,10 @@
 
 import type { IDisposable, Terminal } from "@xterm/xterm";
 import { api, type FileEntry } from "./api";
+import { commandsOf, remember } from "./cmdhistory";
 import { comboOf, prefs, pretty, setBind } from "./prefs.svelte";
 
-// ---- historial: lo que se escribio en Ethereon (por shell o host), y el de la propia shell
-
-const KEY = "ethereon.history";
-const MAX = 500;
-let mine: Record<string, string[]> | null = null;
-
-function ownHistory(): Record<string, string[]> {
-  if (!mine) {
-    try {
-      mine = JSON.parse(localStorage.getItem(KEY) ?? "{}");
-    } catch {
-      mine = {};
-    }
-  }
-  return mine!;
-}
-
-function remember(profile: string, cmd: string) {
-  const h = ownHistory();
-  const list = (h[profile] ?? []).filter((c) => c !== cmd);
-  list.push(cmd);
-  h[profile] = list.slice(-MAX);
-  try {
-    localStorage.setItem(KEY, JSON.stringify(h));
-  } catch {}
-}
+// ---- historial: lo que se escribio en Ethereon (cmdhistory.ts), y el de la propia shell
 
 const fromShell = new Map<string, Promise<string[]>>();
 function shellHistory(shell: string | undefined): Promise<string[]> {
@@ -169,7 +145,7 @@ export class Suggester {
     if (!this.start) this.start = { y: b.baseY + b.cursorY, x: b.cursorX };
     if (d.includes("\r")) {
       const cmd = (this.current() ?? "").trim();
-      if (cmd) remember(this.ctx.profile(), cmd);
+      if (cmd && prefs.term.suggest) remember(this.ctx.profile(), cmd);
       this.atPrompt = false;
       this.start = null;
       this.line = "";
@@ -223,7 +199,7 @@ export class Suggester {
     const n = ++this.seq;
     const line = this.line;
     if (!this.atPrompt || !prefs.term.suggest || !line.trim()) return this.set("", line);
-    const hist = [...(ownHistory()[this.ctx.profile()] ?? []), ...(await shellHistory(this.ctx.shell()))];
+    const hist = [...commandsOf(this.ctx.profile()), ...(await shellHistory(this.ctx.shell()))];
     // `cd algo` del historial solo sirve si `algo` existe aca: el mismo comando escrito en
     // otra carpeta no lleva a ningun lado. En una shell local se revisa; si no, se confia.
     const cmd = line.trimStart().split(/\s+/)[0].toLowerCase();
