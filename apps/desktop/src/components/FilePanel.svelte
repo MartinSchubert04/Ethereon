@@ -112,6 +112,8 @@
   let anchor = -1;
   let renaming = $state<string | null>(null);
   let renameTo = $state("");
+  /** La carpeta donde se empezo: si despues se fue a otra, no se renombra ahi. */
+  let renameIn = "";
   let menu = $state<{ x: number; y: number } | null>(null);
   let root: HTMLDivElement;
   let listEl = $state<HTMLDivElement>();
@@ -146,12 +148,19 @@
     return out;
   });
 
+  // Solo cuenta el ultimo pedido: una carpeta que contesta tarde no reemplaza a la que se eligio
+  // despues.
+  let turn = 0;
+  let goal = "";
   export async function go(p: string, keepSelection = false) {
+    const mine = ++turn;
+    goal = p;
     loading = true;
     error = "";
     try {
       if (fs.real && p) p = await fs.real(p);
       const l = await fs.list(p);
+      if (mine !== turn) return;
       entries = l;
       if (p !== path) {
         filter = "";
@@ -161,14 +170,15 @@
       typed = p;
       selected = selected.filter((n) => l.some((e) => e.name === n));
     } catch (e) {
+      if (mine !== turn) return;
       error = errText(e);
       typed = path;
     } finally {
-      loading = false;
+      if (mine === turn) loading = false;
     }
   }
 
-  export const refresh = () => go(path, true);
+  export const refresh = () => go(loading ? goal : path, true);
   export const current = () => path;
   export const names = () => entries.map((e) => e.name);
   export const selection = () => selPaths();
@@ -233,6 +243,7 @@
     const n = name ?? selected[0];
     if (!n) return;
     renaming = n;
+    renameIn = path;
     renameTo = n;
     await tick();
     const input = listEl?.querySelector<HTMLInputElement>("input.rename");
@@ -246,7 +257,7 @@
     const from = renaming;
     renaming = null;
     const to = renameTo.trim();
-    if (!from || !to || to === from) return root.focus();
+    if (!from || !to || to === from || renameIn !== path) return root.focus();
     try {
       await fs.rename(full(from), full(to));
       await refresh();
@@ -262,16 +273,18 @@
     if (!selected.length) return;
     const what = selected.length === 1 ? `"${selected[0]}"` : `${selected.length} items`;
     const dirs = entries.filter((e) => selected.includes(e.name) && e.dir).length;
+    // Lo que se borra es lo elegido ahora, aunque la carpeta cambie con el aviso abierto.
+    const paths = selPaths();
     const ok = await ask({
       title: `Delete ${what}?`,
-      body: `${dirs ? "Folders are deleted with everything inside. " : ""}This cannot be undone${fs.kind === "local" ? " (it does not go to the Recycle Bin)" : ""}.`,
+      body: `From ${path}. ${dirs ? "Folders are deleted with everything inside. " : ""}This cannot be undone${fs.kind === "local" ? " (it does not go to the Recycle Bin)" : ""}.`,
       confirm: "Delete",
       danger: true,
     });
     root.focus();
     if (!ok) return;
     try {
-      await fs.remove(selPaths());
+      await fs.remove(paths);
       toast(`Deleted ${what}`);
     } catch (e) {
       toast(errText(e), true);
