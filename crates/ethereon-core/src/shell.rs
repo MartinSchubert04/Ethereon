@@ -25,6 +25,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+use crate::opts;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Word {
     /// Texto sin comillas. Las expansiones quedan como `$VAR` o `$(...)`.
@@ -1886,8 +1888,13 @@ fn expand(mut simple: Simple, out: &mut Out, depth: usize) -> Result<(), String>
     if let Some(n) = note {
         simple.note.get_or_insert(n);
     }
+    let mut timed = false;
     while simple.argv.first().is_some_and(is_keyword) {
-        simple.argv.remove(0);
+        timed = simple.argv.remove(0).text == "time";
+    }
+    // `time -p cmd` (y `time -f FORMATO cmd`, si `time` es el programa).
+    if timed && simple.argv.first().is_some_and(opts::is_opt) {
+        simple.argv.insert(0, op_word("time"));
     }
     // `for NOMBRE in palabras` (o `select`): es la estructura del bucle, no un programa (lo
     // que haya en `$( )` dentro de las palabras ya se reviso aparte). Si algo esta oculto, queda.
@@ -1951,14 +1958,21 @@ fn expand(mut simple: Simple, out: &mut Out, depth: usize) -> Result<(), String>
         return Ok(());
     }
     // Envoltorios: el comando de adentro tambien se revisa.
-    if let Some(skip) = wrapper_skip(&prog, &args) {
-        let inner_start = skip.min(args.len());
-        let mut inner = Simple { argv: args[inner_start..].to_vec(), stdin_piped, ..Default::default() };
+    if let Some(start) = wrapped_at(&prog, &args) {
+        let start = match start {
+            Ok(i) => i,
+            Err(opt) => {
+                simple.hidden = Some(format!("`{prog} {opt}`: cannot tell which command runs"));
+                out.push(simple);
+                return Ok(());
+            }
+        };
+        let mut inner = Simple { argv: args[start..].to_vec(), stdin_piped, ..Default::default() };
         if prog == "env" {
-            if args.iter().any(|a| a.text == "-S" || a.text.starts_with("--split-string")) {
+            if args[..start].iter().any(|a| a.text.starts_with("--s") || (a.text.starts_with('-') && !a.text.starts_with("--") && a.text.contains('S'))) {
                 simple.hidden = Some("`env -S` builds the command from a string".into());
             }
-            for a in args.iter().filter(|a| is_assignment(a)) {
+            for a in args[..start].iter().filter(|a| is_assignment(a)) {
                 let n = assignment_name(a);
                 if risky_var(&n) {
                     simple.note.get_or_insert(risk_note(&n));
@@ -1968,8 +1982,24 @@ fn expand(mut simple: Simple, out: &mut Out, depth: usize) -> Result<(), String>
         if prog == "xargs" && inner.argv.is_empty() {
             inner.argv.push(Word { text: "echo".into(), ..Default::default() });
         }
+        // `watch` junta las palabras y se las da a una shell (salvo con -x); `flock F -c '...'`, igual.
+        let script = match prog.as_str() {
+            "watch" if !args[..start].iter().any(|a| a.text == "--exec" || (!a.text.starts_with("--") && a.text.starts_with('-') && a.text.contains('x'))) => Some(&inner.argv[..]),
+            "flock" if inner.argv.first().is_some_and(|a| a.text == "-c" || a.text == "--command") => Some(&inner.argv[1..]),
+            _ => None,
+        };
         // Sin comando adentro, es el programa solo (`env` muestra el entorno).
         simple.wrapper = !inner.argv.is_empty();
+        if let Some(words) = script.filter(|w| !w.is_empty()) {
+            if words.iter().any(|w| w.dynamic) {
+                simple.hidden = Some(format!("`{prog}` gives its command to a shell, and part of it comes from a variable"));
+                out.push(simple);
+                return Ok(());
+            }
+            let text = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            out.push(simple);
+            return script_parse(&text, out, depth + 1);
+        }
         out.push(simple);
         if !inner.argv.is_empty() {
             inner_expand(inner, out, depth + 1)?;
@@ -2026,7 +2056,19 @@ fn expand(mut simple: Simple, out: &mut Out, depth: usize) -> Result<(), String>
         ("gdb", &["-ex"]),
     ];
     if let Some((_, flags)) = INLINE_CODE.iter().find(|(name, _)| *name == prog) {
-        if args.iter().any(|a| flags.iter().any(|f| a.text == *f || (f.len() == 2 && a.text.starts_with(f)))) {
+        // Tambien juntas (`perl -ne`), hasta la primera letra que lleva un valor pegado.
+        let value = match prog.as_str() {
+            "perl" => "iImMFxCD",
+            "ruby" => "iIFxCTKE",
+            "php" => "cdfBRFEStz",
+            p if p.starts_with("python") => "WXmQ",
+            _ => "",
+        };
+        let packed = |t: &str, f: &str| {
+            f.len() == 2 && t.len() > 1 && t.starts_with('-') && !t.starts_with("--")
+                && t[1..].chars().take_while(|c| !value.contains(*c)).any(|c| f.ends_with(c))
+        };
+        if args.iter().any(|a| flags.iter().any(|f| a.text == *f || packed(&a.text, f) || (f.starts_with("--") && a.text.starts_with(&format!("{f}="))))) {
             simple.hidden = Some(format!("`{prog}` runs code given in an argument"));
         }
         out.push(simple);
@@ -2058,14 +2100,15 @@ fn expand(mut simple: Simple, out: &mut Out, depth: usize) -> Result<(), String>
     // cualquier otro (es un envoltorio). rsh, debug, attach, port-forward, cp, proxy o un
     // exec sin `--` no se pueden seguir: ocultos.
     if matches!(prog.as_str(), "kubectl" | "oc" | "kubectl.exe") {
-        let dash = args.iter().position(|a| a.text == "--").unwrap_or(args.len());
-        let before = &args[..dash];
-        if before.iter().any(|a| matches!(a.text.as_str(), "rsh" | "debug" | "attach" | "port-forward" | "cp" | "proxy")) {
+        let at = opts::kube_verb(&args, 0);
+        let verb = args.get(at).map_or("", |a| a.text.as_str());
+        if matches!(verb, "rsh" | "debug" | "attach" | "port-forward" | "cp" | "proxy") {
             simple.hidden = Some(format!("`{prog}` runs a command on a pod that cannot be checked here"));
             out.push(simple);
             return Ok(());
         }
-        if before.iter().any(|a| a.text == "exec") {
+        if verb == "exec" {
+            let dash = args.iter().skip(at).position(|a| a.text == "--").map_or(args.len(), |p| p + at);
             if dash + 1 >= args.len() {
                 simple.hidden = Some(format!("`{prog} exec` without `-- command` cannot be checked here"));
                 out.push(simple);
@@ -2078,13 +2121,25 @@ fn expand(mut simple: Simple, out: &mut Out, depth: usize) -> Result<(), String>
     // SERVICIO programa`): el programa se revisa aparte. Una opcion desconocida (no se sabe
     // si lleva valor) lo deja oculto.
     if matches!(prog.as_str(), "docker" | "podman" | "nerdctl" | "docker-compose") {
-        let compose = prog == "docker-compose" || args.first().is_some_and(|a| a.text == "compose");
-        let verb_at = if prog == "docker-compose" { 0 } else { compose as usize };
-        // Opciones de compose antes del verbo (`-f archivo`, `-p proyecto`).
-        let mut i = verb_at;
-        while compose && i < args.len() && args[i].text.starts_with('-') {
-            i += if matches!(args[i].text.as_str(), "-f" | "--file" | "-p" | "--project-name" | "--profile" | "--env-file" | "--project-directory") { 2 } else { 1 };
+        let verb = |key: &str, from: usize| opts::global(key).map_or(Ok(from), |o| o.first(&args, from));
+        let mut at = verb(&prog, 0);
+        if let (Ok(i), false) = (&at, prog == "docker-compose") {
+            match args.get(*i).map(|a| a.text.as_str()) {
+                Some("compose") => at = verb("docker compose", i + 1),
+                Some("container") => at = Ok(i + 1),
+                _ => {}
+            }
         }
+        let mut i = match at {
+            Ok(i) => i,
+            Err(opt) => {
+                if args.iter().any(|a| a.text == "exec") {
+                    simple.hidden = Some(format!("`{prog} {opt}`: cannot tell which command runs"));
+                }
+                out.push(simple);
+                return Ok(());
+            }
+        };
         if args.get(i).is_some_and(|a| a.text == "exec") {
             const VAL: &[&str] = &["-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "--detach-keys", "--index"];
             const FLAG: &[&str] = &["-i", "-t", "-it", "-ti", "-d", "-T", "--interactive", "--tty", "--detach", "--privileged", "--no-TTY"];
@@ -2199,53 +2254,27 @@ fn expand(mut simple: Simple, out: &mut Out, depth: usize) -> Result<(), String>
     Ok(())
 }
 
-/// Si `prog` es un envoltorio, cuantos argumentos saltear hasta el comando de adentro.
-fn wrapper_skip(prog: &str, args: &[Word]) -> Option<usize> {
-    // Opciones que llevan un valor aparte.
-    let with_value: &[&str] = match prog {
-        "sudo" => &["-u", "-g", "-h", "-p", "-C", "-U", "-r", "-t", "-T", "-D", "--user", "--group", "--prompt"],
-        "doas" => &["-u", "-C"],
-        "env" => &["-u", "-C", "--unset", "--chdir"],
-        "nice" => &["-n", "--adjustment"],
-        "ionice" => &["-c", "-n", "-p", "-P", "-u"],
-        "timeout" => &["-s", "-k", "--signal", "--kill-after"],
-        "stdbuf" => &["-i", "-o", "-e"],
-        "exec" => &["-a"],
-        "xargs" => &["-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--max-args", "--max-procs", "--delimiter"],
-        "watch" => &["-n", "--interval", "-d"],
-        "strace" | "ltrace" => &["-e", "-o", "-p", "-s", "-u"],
-        "nohup" | "command" | "builtin" | "unbuffer" | "setsid" | "time" | "chrt" | "taskset" | "flock" | "chroot"
-        | "busybox" => &[],
-        _ => return None,
+/// Si `prog` es un envoltorio, donde empieza el comando de adentro (`args.len()` si no hay).
+/// `Err` con la opcion que no se conoce: no se sabe si la palabra que sigue es su valor.
+fn wrapped_at(prog: &str, args: &[Word]) -> Option<Result<usize, String>> {
+    let (known, before) = opts::wrapper(prog)?;
+    let mut i = match known.first(args, 0) {
+        Ok(i) => i,
+        Err(e) => return Some(Err(e)),
     };
-    let mut i = 0;
-    // timeout DURACION cmd / chroot DIR cmd / flock ARCHIVO cmd / taskset MASK cmd / chrt PRIO cmd
-    let mut positional_before = matches!(prog, "timeout" | "chroot" | "flock" | "taskset" | "chrt") as usize;
-    while i < args.len() {
-        let t = &args[i].text;
-        if t == "--" {
+    if prog == "env" {
+        while args.get(i).is_some_and(|a| a.text == "-" || is_assignment(a)) {
             i += 1;
-            break;
         }
-        if t.starts_with('-') && t.len() > 1 {
-            if with_value.contains(&t.as_str()) {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if prog == "env" && is_assignment(&args[i]) {
-            i += 1;
-            continue;
-        }
-        if positional_before > 0 {
-            positional_before -= 1;
-            i += 1;
-            continue;
-        }
-        break;
     }
-    Some(i)
+    // timeout DURACION cmd / chroot DIR cmd / flock ARCHIVO cmd / taskset MASK cmd / chrt PRIO cmd
+    if before > 0 {
+        let numeric = matches!(prog, "timeout" | "taskset" | "chrt");
+        if args.get(i).is_some_and(|a| !numeric || a.dynamic || a.text.starts_with(|c: char| c.is_ascii_hexdigit() || c == '.') || a.text == "infinity") {
+            i += 1;
+        }
+    }
+    Some(Ok(i.min(args.len())))
 }
 
 #[cfg(test)]
@@ -2493,6 +2522,45 @@ mod tests {
         assert_eq!(argvs(r#"sh -c "echo \"\$(ls)\"""#).len(), 3);
         assert_eq!(argvs("ls\r\npwd\r\n"), [["ls"], ["pwd"]]);
         assert!(suspicious_char("ls\r\npwd").is_none() && suspicious_char("echo a\r#; reboot").is_some());
+    }
+
+    /// El comando de adentro se encuentra aunque el envoltorio tenga opciones con valor, y el
+    /// verbo de docker y kubectl tambien; si no se puede saber, queda oculto.
+    #[test]
+    fn finds_the_command_behind_options() {
+        for cmd in [
+            "xargs --process-slot-var X reboot",
+            "sudo --chdir /tmp reboot",
+            "watch -d reboot",
+            "watch 'ls; reboot'",
+            "flock /l -c 'ls; reboot'",
+            "flock -n /l reboot",
+            "time -p reboot",
+            "time -f %e reboot",
+            "timeout -k 5 10 reboot",
+            "env -i A=1 reboot",
+            "env '-Sls reboot'",
+            "pkexec --user root reboot",
+            "chrt -i reboot",
+            "nice -5 reboot",
+            "xargs --whatever x reboot",
+            "docker --log-level info exec web reboot",
+            "docker container exec web reboot",
+            "docker --whatever x exec web reboot",
+            "docker compose -p x exec web reboot",
+            "kubectl --cache-dir x exec pod -- reboot",
+            "perl -ne 'system(1)' f",
+            "python3 -Ic 'x'",
+            "node --eval=x",
+        ] {
+            let c = parse(cmd).unwrap();
+            assert!(c.iter().any(|s| s.hidden.is_some() || s.program() == "reboot"), "{cmd} -> {:?}", argvs(cmd));
+        }
+        // Una palabra que solo se parece a un verbo no esconde nada.
+        for cmd in ["kubectl -n proxy get pods", "oc logs debug", "kubectl get pods -l app=cp", "timeout 5 ls", "xargs -0 -n1 ls", "xargs -I{} ls {}", "sudo -n -u root ls"] {
+            assert!(parse(cmd).unwrap().iter().all(|s| s.hidden.is_none()), "{cmd}");
+        }
+        assert_eq!(progs("watch -n 2 oc get pods"), ["watch", "oc"]);
     }
 
     #[test]

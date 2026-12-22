@@ -25,6 +25,7 @@ pub mod intent;
 pub mod mask;
 pub mod mcp;
 pub mod model;
+mod opts;
 pub mod policy;
 pub mod remote;
 pub mod serial;
