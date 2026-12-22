@@ -90,7 +90,11 @@ async fn acceptance() {
 
     // Sin huella confirmada no hay conexion.
     let e = b.agent_run(&ctx, "app", "uptime", false, "check").await.unwrap_err();
-    assert!(matches!(e, Error::Ssh(SshError::HostKeyUnknown { .. })), "{e}");
+    // Al agente se le dice que falta confirmarla, sin direcciones ni usuarios; la persona ve
+    // la huella en la alerta.
+    let leaks = |s: &str| ["127.0.0.1", "target", "tester", "SHA256:"].iter().any(|x| s.contains(x));
+    assert!(e.to_string().contains("not confirmed yet") && !leaks(&e.to_string()), "{e}");
+    assert!(matches!(b.alerts()[0].error, SshError::HostKeyUnknown { .. }));
     trust_all(&b, "app").await;
 
     // El agente no ve IPs, usuarios ni credenciales.
@@ -181,8 +185,9 @@ async fn acceptance() {
     b.drop_connections().await;
     let e = b.agent_run(&ctx, "app", "uptime", false, "x").await.unwrap_err();
     println!("key changed -> {e}");
-    assert!(matches!(e, Error::Ssh(SshError::HostKeyChanged { .. })));
+    assert!(e.to_string().contains("CHANGED") && !leaks(&e.to_string()));
     assert_eq!(b.alerts().len(), 1);
+    assert!(matches!(b.alerts()[0].error, SshError::HostKeyChanged { .. }));
 
     // Interruptor general.
     b.set_agent_enabled(false).unwrap();

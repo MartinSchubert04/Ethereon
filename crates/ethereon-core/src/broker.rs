@@ -1582,7 +1582,7 @@ impl Broker {
             let id = h.sudo_credential.clone().unwrap_or_default();
             let pw = self
                 .read(|d| d.credentials.iter().find(|c| c.id == id).map(|c| Zeroizing::new(c.secret.clone())))?
-                .ok_or(Error::NotFound(format!("sudo credential `{id}`")))?;
+                .ok_or_else(|| self.agent_conn_err(h, Error::NotFound(format!("sudo credential `{id}`"))))?;
             Some(pw)
         } else {
             None
@@ -1593,7 +1593,7 @@ impl Broker {
         let timeout = Duration::from_secs(pol.timeout_secs.max(1));
         let mut attempt = 0;
         let out = loop {
-            let conn = self.connection(h).await?;
+            let conn = self.connection(h).await.map_err(|e| self.agent_conn_err(h, e))?;
             match ssh::exec(&conn, &real, stdin.clone(), timeout, max).await {
                 Ok(o) => break o,
                 // La conexion guardada se cayo: una vez mas con una nueva.
@@ -1601,7 +1601,10 @@ impl Broker {
                     self.pool.lock().await.remove(&h.name);
                     attempt += 1;
                 }
-                Err(e) => return Err(Error::Invalid(format!("ssh error: {e}"))),
+                Err(e) => {
+                    self.conn_log(&h.name)(format!("Command failed: {e}"));
+                    return Err(Error::Invalid(format!("the connection to `{}` failed (details in the connection log in Ethereon)", h.name)));
+                }
             }
         };
         let masker = self.masker()?;
@@ -2632,6 +2635,12 @@ mod tests {
         // Muy grande, antes de conectar.
         let big = "x".repeat(1024 * 1024 + 1);
         assert!(up_err(b.agent_upload(&ctx, "guarded", "/tmp/big", Some(&big), None, false, "x").await).contains("limit"));
+
+        // `run` contra un host que no responde: el error tampoco dice la direccion ni el usuario
+        // (ni al agente ni en la auditoria).
+        let e = b.agent_run(&ctx, "guarded", "uptime", false, "x").await.unwrap_err().to_string();
+        assert!(e.contains("could not connect to `guarded`") && !e.contains("127.0.0.1") && !e.contains("deploy"), "{e}");
+        assert_eq!(b.audit().search("uptime", 1)[0].detail, e);
 
         // La auditoria tiene cada intento, rechazado, con tamano y hash cuando hay contenido.
         let log = b.audit().search("upload /tmp/", 20);
