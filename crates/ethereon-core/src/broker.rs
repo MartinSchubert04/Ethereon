@@ -329,6 +329,39 @@ pub struct Broker {
 
 /// Cuenta un comando en curso mientras vive.
 struct RunGuard<'a>(&'a AtomicUsize);
+/// Lo que se va a anotar de un pedido del agente. Si el agente corta la conexion, el pedido se
+/// abandona a mitad de camino: al soltarse sin haber terminado igual se anota (el comando pudo
+/// llegar al host).
+struct Unlogged<'a> {
+    broker: &'a Broker,
+    entry: Option<Entry>,
+}
+
+impl Unlogged<'_> {
+    fn entry(&mut self) -> &mut Entry {
+        self.entry.get_or_insert_default()
+    }
+
+    /// Termino: lo que se anota pasa a quien lo escribe.
+    fn done(mut self) -> Entry {
+        self.entry.take().unwrap_or_default()
+    }
+}
+
+impl Drop for Unlogged<'_> {
+    fn drop(&mut self) {
+        let Some(mut e) = self.entry.take() else { return };
+        let what = if e.decision.is_empty() {
+            e.decision = "withdrawn".into();
+            "the agent disconnected before it ran"
+        } else {
+            "the agent disconnected before the result; it may have run anyway"
+        };
+        e.detail = if e.detail.is_empty() { what.into() } else { format!("{}; {what}", e.detail) };
+        self.broker.log(e);
+    }
+}
+
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
@@ -764,7 +797,7 @@ impl Broker {
     pub async fn agent_run(&self, ctx: &AgentCtx, host: &str, command: &str, sudo: bool, reason: &str) -> Result<RunResult> {
         self.running.fetch_add(1, Ordering::Relaxed);
         let _guard = RunGuard(&self.running);
-        let mut entry = Entry {
+        let mut p = self.unlogged(Entry {
             device: ctx.device_name.clone(),
             client: ctx.client.clone(),
             host: host.into(),
@@ -772,20 +805,27 @@ impl Broker {
             sudo,
             reason: reason.into(),
             ..Default::default()
-        };
-        match self.agent_run_inner(ctx, host, command, sudo, reason, &mut entry).await {
-            Ok(r) => Ok(r),
-            Err(e) => {
-                if entry.decision.is_empty() {
-                    entry.decision = if matches!(e, Error::Locked) { "locked".into() } else { "error".into() };
-                }
-                if entry.detail.is_empty() {
-                    entry.detail = e.to_string();
-                }
-                self.log(entry);
-                Err(e)
+        });
+        let res = self.agent_run_inner(ctx, host, command, sudo, reason, p.entry()).await;
+        self.finish(p.done(), res)
+    }
+
+    fn unlogged(&self, entry: Entry) -> Unlogged<'_> {
+        Unlogged { broker: self, entry: Some(entry) }
+    }
+
+    /// Anota un `run` o una lectura/escritura de consola que termino, y devuelve el resultado.
+    fn finish<T>(&self, mut entry: Entry, res: Result<T>) -> Result<T> {
+        if let Err(e) = &res {
+            if entry.decision.is_empty() {
+                entry.decision = if matches!(e, Error::Locked) { "locked".into() } else { "error".into() };
+            }
+            if entry.detail.is_empty() {
+                entry.detail = e.to_string();
             }
         }
+        self.log(entry);
+        res
     }
 
     fn log(&self, e: Entry) {
@@ -901,7 +941,6 @@ impl Broker {
         if settings.audit_output {
             entry.output = Some(masked_text);
         }
-        self.log(entry.clone());
         Ok(RunResult { edited_command: edited, ..r })
     }
 
@@ -1346,27 +1385,16 @@ impl Broker {
     ) -> Result<ConsoleResult> {
         self.running.fetch_add(1, Ordering::Relaxed);
         let _guard = RunGuard(&self.running);
-        let mut entry = Entry {
+        let mut p = self.unlogged(Entry {
             device: ctx.device_name.clone(),
             client: ctx.client.clone(),
             host: host.into(),
             command: send.as_ref().map(|s| s.display()).unwrap_or_else(|| "[console read]".into()),
             reason: reason.into(),
             ..Default::default()
-        };
-        match self.agent_console_inner(ctx, host, send, cursor, wait_ms, reason, &mut entry).await {
-            Ok(r) => Ok(r),
-            Err(e) => {
-                if entry.decision.is_empty() {
-                    entry.decision = if matches!(e, Error::Locked) { "locked".into() } else { "error".into() };
-                }
-                if entry.detail.is_empty() {
-                    entry.detail = e.to_string();
-                }
-                self.log(entry);
-                Err(e)
-            }
-        }
+        });
+        let res = self.agent_console_inner(ctx, host, send, cursor, wait_ms, reason, p.entry()).await;
+        self.finish(p.done(), res)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1475,7 +1503,6 @@ impl Broker {
         if settings.audit_output && send.is_some() {
             entry.output = Some(output.clone());
         }
-        self.log(entry.clone());
         Ok(ConsoleResult { output, cursor: got.cursor, skipped: got.skipped, masked, edited_text: send.and_then(|s| s.edited) })
     }
 
@@ -1640,9 +1667,9 @@ impl Broker {
     pub async fn agent_download(&self, ctx: &AgentCtx, host: &str, path: &str, reason: &str) -> Result<DownloadResult> {
         self.running.fetch_add(1, Ordering::Relaxed);
         let _guard = RunGuard(&self.running);
-        let mut entry = self.file_entry(ctx, host, format!("download {path}"), reason);
-        let res = self.agent_download_inner(ctx, host, path, reason, &mut entry).await;
-        self.finish_file(entry, res)
+        let mut p = self.unlogged(self.file_entry(ctx, host, format!("download {path}"), reason));
+        let res = self.agent_download_inner(ctx, host, path, reason, p.entry()).await;
+        self.finish_file(p.done(), res)
     }
 
     /// Sube `content` (texto del pedido) o el archivo `local_path` de esta PC a `path`.
@@ -1659,9 +1686,9 @@ impl Broker {
     ) -> Result<UploadResult> {
         self.running.fetch_add(1, Ordering::Relaxed);
         let _guard = RunGuard(&self.running);
-        let mut entry = self.file_entry(ctx, host, format!("upload {path}"), reason);
-        let res = self.agent_upload_inner(ctx, host, path, content, local_path, overwrite, reason, &mut entry).await;
-        self.finish_file(entry, res)
+        let mut p = self.unlogged(self.file_entry(ctx, host, format!("upload {path}"), reason));
+        let res = self.agent_upload_inner(ctx, host, path, content, local_path, overwrite, reason, p.entry()).await;
+        self.finish_file(p.done(), res)
     }
 
     fn file_entry(&self, ctx: &AgentCtx, host: &str, command: String, reason: &str) -> Entry {
@@ -2298,6 +2325,37 @@ mod tests {
         assert!(link.written().len() > 0);
         let e = b.agent_run(&ctx, "sw1", "show run", false, "x").await.unwrap_err();
         assert!(matches!(e, Error::Locked));
+    }
+
+    /// El agente corta mientras el comando corre: se anota igual, porque ya salio hacia el equipo.
+    #[tokio::test]
+    async fn a_dropped_request_is_still_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Broker::new(dir.path().to_path_buf(), Arc::new(Quiet));
+        b.create("tester-pass-123").unwrap();
+        b.write(|d| {
+            d.hosts.push(Host {
+                name: "sw1".into(),
+                transport: Transport::Serial,
+                serial: SerialConfig { port: "COM99".into(), ..Default::default() },
+                policy: Some(Policy { mode: Mode::Guarded, timeout_secs: 2, ..Default::default() }),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+        // Contesta al Enter y a nada mas: el comando se queda esperando el prompt.
+        let link = FakeLink::new(&[("\r", "\r\nsw1#")]);
+        b.add_serial_connection("sw1", serial::Conn::new(Box::new(link.clone())).unwrap());
+        let (_, token) = b.create_device("pc", None, vec![]).unwrap();
+        let ctx = b.authenticate(&token, "127.0.0.1", "s1").unwrap();
+        let run = tokio::time::timeout(Duration::from_millis(1500), b.agent_run(&ctx, "sw1", "reload in 5", false, "x")).await;
+        assert!(run.is_err(), "it was cut while running");
+        assert!(link.written().contains("reload in 5"));
+        let log = b.audit().search("reload in 5", 10);
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].decision, "allowed");
+        assert!(log[0].detail.contains("disconnected before the result"), "{}", log[0].detail);
     }
 
     /// Ventana de inspeccion en un host con aprobacion: aprobar un pedido que solo mira con

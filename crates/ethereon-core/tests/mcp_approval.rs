@@ -63,6 +63,11 @@ async fn approval_streams_and_withdraws_on_disconnect() {
     };
     tokio::time::timeout(Duration::from_secs(5), gone).await.expect("approval withdrawn after the agent disconnects");
 
+    // Y el pedido queda en la auditoria.
+    let log = b.audit().search("touch /tmp/x", 10);
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].decision, "withdrawn");
+
     // Con la conexion abierta, la decision llega como evento y el stream termina.
     let req = req.replace("Content-Length", "Connection: close\r\nContent-Length");
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();

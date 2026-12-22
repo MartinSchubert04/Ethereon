@@ -25,7 +25,8 @@ pub struct Entry {
     pub sudo: bool,
     #[serde(default)]
     pub reason: String,
-    /// allowed, denied, approved, rejected, timeout, error, locked
+    /// allowed, denied, approved, rejected, timeout, error, locked, withdrawn (el agente corto
+    /// antes de que se decidiera)
     pub decision: String,
     #[serde(default)]
     pub detail: String,
