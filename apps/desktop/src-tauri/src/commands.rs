@@ -234,6 +234,17 @@ pub fn host_move(s: State<AppState>, name: String, group: Option<String>, before
     })
 }
 
+/// Lo que nombraba al host con el nombre viejo: los saltos de otros, y los agentes limitados a el
+/// (si no, dejaban de verlo).
+fn host_renamed(d: &mut VaultData, from: &str, to: &str) {
+    let jumps = d.hosts.iter_mut().flat_map(|h| h.jump.iter_mut());
+    for name in jumps.chain(d.devices.iter_mut().flat_map(|x| x.hosts.iter_mut())) {
+        if name == from {
+            *name = to.to_string();
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn host_save(s: State<'_, AppState>, host: Host, original: Option<String>) -> R<()> {
     let mut host = host;
@@ -287,15 +298,8 @@ pub async fn host_save(s: State<'_, AppState>, host: Host, original: Option<Stri
                 return Err(invalid(format!("jump host `{j}` does not exist")));
             }
         }
-        // Renombrar: los saltos que apuntaban al nombre viejo siguen funcionando.
         if host.name != orig {
-            for h in d.hosts.iter_mut() {
-                for j in h.jump.iter_mut() {
-                    if *j == orig {
-                        *j = host.name.clone();
-                    }
-                }
-            }
+            host_renamed(d, &orig, &host.name);
         }
         match d.hosts.iter_mut().find(|h| h.name == orig) {
             Some(h) => {
@@ -840,6 +844,24 @@ pub async fn update_now(app: tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renaming_a_host_keeps_what_pointed_to_it() {
+        let mut d = VaultData::default();
+        d.hosts.push(Host { name: "db".into(), jump: vec!["web".into()], ..Default::default() });
+        d.devices.push(Device {
+            id: "1".into(),
+            name: "agent".into(),
+            token_hash: String::new(),
+            created: String::new(),
+            expires: None,
+            hosts: vec!["db".into(), "web".into()],
+            revoked: false,
+        });
+        host_renamed(&mut d, "web", "bastion");
+        assert_eq!(d.hosts[0].jump, ["bastion"]);
+        assert_eq!(d.devices[0].hosts, ["db", "bastion"]);
+    }
 
     #[test]
     fn a_new_item_never_replaces_one_with_the_same_name() {
