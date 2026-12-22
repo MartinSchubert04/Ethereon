@@ -189,7 +189,7 @@ has one object per table of `etherm.toml`, with only what differs from the defau
 - **Edit as JSON** (Advanced, the footer's "JSON" button, or the palette) writes `etherm.json` and
   `etherm.schema.json` next to `etherm.toml` and opens it. VS Code reads the schema: it completes the
   keys, shows each one's help and default, and marks the values that don't fit. While `etherm.json`
-  exists, the two files say the same: whichever was saved last wins. The JSON is copied into the TOML
+  exists, the two files say the same: whichever was edited wins (`.etherm.sync.json` keeps what they last agreed on). The JSON is copied into the TOML
   (only the keys that change, comments stay), or a newer TOML rewrites the JSON. A JSON with an error
   changes nothing, and the notice says where (`etherm.json:2:24: ...`). Delete `etherm.json` to stop.
 - **Copy settings as JSON** puts the same text on the clipboard. **Paste settings from JSON**

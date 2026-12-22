@@ -6,7 +6,7 @@
 //!   se busca en el registro y se guarda con su `set`; una que no esta es un aviso, un valor que no
 //!   sirve (o un error de sintaxis) es un error: quien carga se queda con la config anterior.
 //! - Escribir (`Doc`) usa `toml_edit`: solo se guarda lo que difiere del valor por defecto
-//!   (`set` con el valor por defecto borra la clave) y se escribe en `etherm.toml.tmp` y despues
+//!   (`set` con el valor por defecto borra la clave) y se escribe en un temporal al lado y despues
 //!   se reemplaza (atomico: la recarga nunca lee medio archivo).
 //! - Nombres viejos (`OLD_NAMES`): `[splash]` es el nombre de antes de `[cover]`. Se lee igual que
 //!   `[cover]` (si estan las dos, `[cover]` gana clave por clave) y al guardar se reescribe como
@@ -314,14 +314,20 @@ impl Doc {
         }
     }
 
-    /// Guarda: a `etherm.toml.tmp` y despues reemplaza el archivo.
+    /// Guarda: a un temporal (uno por proceso: varios pueden guardar a la vez) y despues reemplaza el
+    /// archivo, con el contenido ya en el disco por si se corta la luz.
     pub fn save(&self) -> Result<(), String> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let tmp = self.path.with_extension("toml.tmp");
-        std::fs::write(&tmp, self.doc.to_string()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| format!("{}: {e}", self.path.display()))
+        let tmp = self.path.with_extension(format!("toml.tmp{}", std::process::id()));
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            std::io::Write::write_all(&mut f, self.doc.to_string().as_bytes())?;
+            f.sync_all()
+        });
+        written.map_err(|e| format!("{}: {e}", tmp.display())).and_then(|()| std::fs::rename(&tmp, &self.path).map_err(|e| format!("{}: {e}", self.path.display()))).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
     }
 }
 

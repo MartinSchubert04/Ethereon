@@ -692,9 +692,11 @@ impl App {
             Ok(()) => {
                 ed.saved = ed.committed.clone();
                 // etherm.json (si se pidio) dice lo mismo.
-                config::json::refresh(&dir, &ed.saved);
-                // La escritura propia no es una edicion de afuera: no se recarga.
-                self.stamp = self.watch.stamp();
+                // La escritura propia no es una edicion de afuera: no se recarga. Si el JSON tiene
+                // algo sin leer, si.
+                if config::json::refresh(&dir, &ed.saved) {
+                    self.stamp = self.watch.stamp();
+                }
                 if self.notice.as_deref().is_some_and(|n| n.starts_with("Could not save")) {
                     self.set_notice(None);
                 }
@@ -1552,7 +1554,7 @@ impl App {
         self.save_now();
         let Some(dir) = config::config_dir() else { return };
         let cfg = self.edits.as_ref().map(|e| e.committed.clone()).unwrap_or_else(|| self.cfg.clone());
-        match config::json::write(&dir, &cfg) {
+        match config::json::write_to_edit(&dir, &cfg) {
             Ok(()) => {
                 // La escritura propia no es una edicion de afuera.
                 self.stamp = self.watch.stamp();

@@ -607,7 +607,7 @@ if ($etherm -and [IO.File]::Exists("$HOME\.config\etherm\shell\etherm.ps1")) { .
 | Frame cost | Drawer open: ≤ +0.2 ms (a few hundred quads); hints mode ≤ +0.3 ms; minimum contrast ≤ +0.05 ms; nothing when the features are off | HUD (Ctrl+Shift+F12) numbers in each package's acceptance |
 | UI text atlas | Today 1024² bold only. Settings needs regular weight and per-family font names: second atlas page created when the drawer opens, freed when it closes | — |
 | Live reload | Stamp of `etherm.toml`, `schemes/` dir mtime and (only if used) the athanor files on the existing 250 ms tick; `metadata` ~15 µs each | — |
-| Writes | Debounced 500 ms, write to `etherm.toml.tmp` then `MoveFileEx(REPLACE_EXISTING)` (atomic; the reload never reads half a file) | — |
+| Writes | Debounced 500 ms, write to `etherm.toml.tmp<pid>`, flush to disk, then `MoveFileEx(REPLACE_EXISTING)` (atomic; the reload never reads half a file) | — |
 
 ## 7. Security and what not to do
 
