@@ -273,10 +273,18 @@ pub fn open_path(editor: &str, s: &str) {
     }
     if runs(path) {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn();
+        let _ = apart("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn();
         return;
     }
     crate::os::open(path);
+}
+
+/// Un programa que no hereda la entrada ni las salidas de Etherm: como pestaña de Ethereon son los
+/// tubos por donde hablan (embed.rs), y un editor abierto los dejaria tomados o escribiria ahi.
+fn apart(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut c = std::process::Command::new(exe);
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    c
 }
 
 /// La linea de comandos del editor con `{path}`, `{line}` y `{col}` reemplazados, partida en
@@ -321,7 +329,7 @@ fn spawn(argv: &[String]) {
     };
     if let Some(p) = found {
         // CREATE_NO_WINDOW: `code.cmd` no abre una consola.
-        let _ = std::process::Command::new(p).args(&argv[1..]).creation_flags(0x0800_0000).spawn();
+        let _ = apart(p).args(&argv[1..]).creation_flags(0x0800_0000).spawn();
     }
 }
 
@@ -352,6 +360,23 @@ mod tests {
         // Lo que venga en la ruta queda en un solo argumento.
         assert_eq!(editor_command("notepad++ -n{line} {path}", r"C:\x & calc.exe", None, None).unwrap(), ["notepad++", "-n1", r"C:\x & calc.exe"]);
         assert!(editor_command("  ", "x", None, None).is_none());
+    }
+
+    /// Lo que escribe el programa abierto no sale por la salida de Etherm (con `spawn` y no `output`,
+    /// que pondria tubos propios), y su entrada esta vacia.
+    #[test]
+    fn opened_programs_do_not_share_the_pipes() {
+        // `sort` lee la entrada hasta el final: con la de Etherm heredada podria quedarse esperando.
+        let mut c = apart("sort.exe").spawn().unwrap();
+        assert!(c.stdin.is_none() && c.stdout.is_none() && c.stderr.is_none());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while c.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > end {
+                let _ = c.kill();
+                panic!("espera una entrada que no es suya");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// Lo que un enlace de la salida puede abrir, y lo que no.
