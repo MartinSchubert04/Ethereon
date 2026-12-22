@@ -481,15 +481,30 @@ pub fn find(name: &str) -> Option<PathBuf> {
     })
 }
 
-/// Las fechas y los tamaños de los archivos de la carpeta, en un numero.
+/// Las fechas y los tamaños de los archivos de la carpeta y de las de adentro (shaders, imagenes), en un
+/// numero. Hasta tres niveles y mil archivos: se mira seguido.
 pub fn stamp(dir: &Path) -> u64 {
     let mut s = 0u64;
+    let mut left = 1000;
+    stamp_in(dir, 3, &mut left, &mut s);
+    s
+}
+
+fn stamp_in(dir: &Path, deep: u32, left: &mut u32, sum: &mut u64) {
+    let mut s = *sum;
     for e in std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok()) {
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
         let Ok(m) = e.metadata() else { continue };
+        if m.is_dir() && deep > 1 {
+            stamp_in(&e.path(), deep - 1, left, &mut s);
+        }
         let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
         s = s.wrapping_mul(0x100_0000_01b3) ^ t.wrapping_add(m.len() << 44);
     }
-    s
+    *sum = s;
 }
 
 /// Los archivos de una lista de imagenes: rutas, carpetas y patrones (`carpeta/*.png`).
@@ -1369,6 +1384,22 @@ mod tests {
         i.extend(b.issues);
         let _ = std::fs::remove_dir_all(&d.dir);
         (String::from_utf8(b.bytes.unwrap_or_default()).unwrap(), i.iter().map(|i| i.to_string()).collect())
+    }
+
+    /// Editar un archivo de una carpeta de adentro (un shader, una imagen) tambien cuenta como cambio.
+    #[test]
+    fn the_stamp_sees_files_in_subfolders() {
+        let dir = tempdir("stamp");
+        std::fs::create_dir_all(dir.join("art/small")).unwrap();
+        std::fs::write(dir.join("art/small/a.hlsl"), b"one").unwrap();
+        let before = stamp(&dir);
+        assert_eq!(before, stamp(&dir));
+        std::fs::write(dir.join("art/small/a.hlsl"), b"other").unwrap();
+        assert_ne!(before, stamp(&dir));
+    }
+
+    fn tempdir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("etherm-test-{name}-{}", std::process::id()))
     }
 
     #[test]
