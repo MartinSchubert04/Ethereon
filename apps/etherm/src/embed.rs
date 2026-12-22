@@ -1281,11 +1281,9 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     a.on_exit(id as usize, wp.0 as u32)
                 }
             });
-            // Ocupado (un mensaje adentro de otro): mas tarde.
+            // Ocupado (un mensaje adentro de otro, un dialogo abierto): cuando se desocupe.
             if done.is_none() && app_rc(id).is_some() {
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), msg, wp, lp);
-                }
+                crate::later(hwnd, msg, wp, lp);
             }
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },

@@ -168,8 +168,31 @@ fn set_app(hwnd: HWND, app: Option<std::rc::Rc<RefCell<App>>>) {
 /// por defecto).
 fn with_app_for<R>(hwnd: HWND, f: impl FnOnce(&mut App) -> R) -> Option<R> {
     let app = app_of(hwnd)?;
-    let mut g = app.try_borrow_mut().ok()?;
-    Some(f(&mut g))
+    let r = f(&mut *app.try_borrow_mut().ok()?);
+    for (h, msg, wp, lp) in LATE.with(|l| std::mem::take(&mut *l.borrow_mut())) {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(wp), LPARAM(lp));
+        }
+    }
+    Some(r)
+}
+
+thread_local! {
+    /// Avisos que no se pueden perder y llegaron con la app ocupada (ver `later`).
+    static LATE: RefCell<Vec<(isize, u32, usize, isize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Un aviso para una app ocupada: un dialogo de Windows (elegir un archivo, una pregunta) atiende los
+/// mensajes mientras esta abierto. Vuelve a la cola cuando alguna se desocupa: sin esto la salida de la
+/// shell quedaba sin dibujar, o la pestaña abierta con la shell ya cerrada.
+fn later(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
+    LATE.with(|l| {
+        let mut l = l.borrow_mut();
+        let m = (hwnd.0 as isize, msg, wp.0, lp.0);
+        if !l.contains(&m) {
+            l.push(m);
+        }
+    });
 }
 
 #[derive(Default)]
@@ -2254,6 +2277,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_TEST if test_mode() && wp.0 == 8 => {
             dragdrop::test(hwnd, lp.0);
+            Some(())
+        }
+        WM_WAKE | WM_EXIT | WM_OVERLAY | WM_SETTINGS_WAKE | WM_GPU_READY | WM_RESIZE_LATER | WM_SPARE if app_of(hwnd).is_some_and(|a| a.try_borrow_mut().is_err()) => {
+            later(hwnd, msg, wp, lp);
             Some(())
         }
         WM_WAKE => with_app_for(hwnd, |a| a.on_wake(wp.0)),
