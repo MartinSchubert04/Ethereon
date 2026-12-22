@@ -194,6 +194,13 @@ fn tool_text(text: String, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
 }
 
+/// `http://localhost:1420` si; `http://localhost.example.com`, que tambien empieza asi, no.
+fn local_origin(origin: &str) -> bool {
+    let rest = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"));
+    let host = rest.map(|r| r.split(['/', ':']).next().unwrap_or_default());
+    matches!(host, Some("127.0.0.1" | "localhost"))
+}
+
 async fn handle(
     State(b): State<Arc<Broker>>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
@@ -202,8 +209,7 @@ async fn handle(
 ) -> Response {
     // Una pagina web no puede hablarle al broker (proteccion contra DNS rebinding).
     if let Some(origin) = headers.get("origin").and_then(|o| o.to_str().ok()) {
-        let local = ["http://127.0.0.1", "http://localhost", "https://127.0.0.1", "https://localhost"];
-        if !local.iter().any(|p| origin.starts_with(p)) {
+        if !local_origin(origin) {
             return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
         }
     }
@@ -423,4 +429,19 @@ fn console_input(args: &Value) -> crate::broker::ConsoleInput {
         _ => Vec::new(),
     };
     crate::broker::ConsoleInput::new(text, &keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_origin;
+
+    #[test]
+    fn only_local_pages_may_call() {
+        for o in ["http://127.0.0.1", "http://localhost:1420", "https://localhost/"] {
+            assert!(local_origin(o), "{o}");
+        }
+        for o in ["http://localhost.example.com", "http://127.0.0.1.example.com:80", "http://localhost@example.com", "null", "https://example.com"] {
+            assert!(!local_origin(o), "{o}");
+        }
+    }
 }
