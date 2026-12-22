@@ -30,6 +30,8 @@ change touches `ssh`, `broker`, `policy` or `mcp`, also the acceptance tests (se
 Every finished fix or feature (tests and check green) gets published without waiting to be asked:
 bump the version, commit, tag, and push `main` and the tag.
 
+- **One commit per fix or improvement**, each with its test and working on its own, so any of them can
+  be undone with `git revert`. The release commit (`vX.Y.Z`) comes last and only bumps the version.
 - **Which number goes up** (semver, `MAJOR.MINOR.PATCH`):
   - `x.y.Z` (patch): fixes and small tweaks to something that already existed (a text, a width,
     a bug).
@@ -54,6 +56,7 @@ crates/ethereon-core/src/   broker without a UI
   model.rs                what's inside the vault
   shell.rs, policy.rs     command parser and rules
   intent.rs               Inspect mode: whether a command only looks, by what it does (oc, curl, exec...)
+  opts.rs, sed.rs         which options take a value (wrappers, docker, systemctl...); what a sed script does
   mask.rs                 output masking
   audit.rs                log with chained HMAC
   ssh.rs                  connections, jumps, fingerprints, exec, PTY
