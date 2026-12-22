@@ -350,7 +350,9 @@ file, Etherm behaves as before; the extras below start off.
   `"open"`), the label letters, which kinds are offered, and your own patterns
   (`[[hints.pattern]] regex = 'pod/([a-z0-9-]+)'`, `group = 1`). The nearest to the cursor get the
   shortest labels.
-- **Links** (`[links]`): URLs and OSC 8 links open with Ctrl click. `[[links.rule]]` turns text into a
+- **Links** (`[links]`): URLs and OSC 8 links open with Ctrl click: web, mail, files of this PC and editors
+  (`vscode:`, `cursor:`, `zed:`...). Any other kind of link stays closed and a notice says why; programs and
+  scripts are shown in Explorer instead of run. `[[links.rule]]` turns text into a
   link (`regex = 'INC\d{7}'`, `url = "https://desk.example.com/ticket/$0"`; `$1`, `${name}`; the result
   must be http or https). `paths = true` makes Windows paths links too, with `:line:col`; `editor =
   'code -g "{path}:{line}:{col}"'` opens them in an editor (run directly, without a shell). Output never

@@ -320,7 +320,7 @@ impl App {
                 self.write(&b);
             }
             HintAction::Open => match hit.kind {
-                "url" => crate::os::open(&hit.text),
+                "url" => self.link_opened(crate::links::open_url(&hit.text)),
                 "path" => crate::links::open_path(&self.cfg.links.editor, &hit.text),
                 // Lo que no se abre se copia.
                 _ => crate::os::copy(self.hwnd, &hit.text),

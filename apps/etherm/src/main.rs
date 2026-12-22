@@ -81,6 +81,8 @@ use session::{Session, Target};
 use ui::Quad;
 use view::ViewState;
 
+/// Como empieza el aviso de un enlace que no se abre.
+const LINK_NOTICE: &str = "Link not opened";
 /// Salida nueva de una pestaña (wparam = su id).
 const WM_WAKE: u32 = WM_APP + 1;
 /// Termino la shell de una pestaña (wparam = codigo, lparam = id).
@@ -1411,7 +1413,7 @@ impl App {
                 self.mouse.down = true;
                 if mods().ctrl {
                     if let Some(l) = self.tab().v.link.clone() {
-                        links::open(&l);
+                        self.link_opened(links::open(&l));
                         self.mouse.down = false;
                         return;
                     }
@@ -1483,6 +1485,17 @@ impl App {
         let link = links::link_at(&self.tab().emu.lock().unwrap().term, col, row);
         if link != self.tab().v.link {
             self.tab_mut().v.link = link;
+            if self.notice.as_deref().is_some_and(|n| n.starts_with(LINK_NOTICE)) {
+                self.set_notice(None);
+            }
+            self.render();
+        }
+    }
+
+    /// Si un enlace no se abrio, dice por que (hasta que el mouse sale del enlace).
+    fn link_opened(&mut self, r: Result<(), String>) {
+        if let Err(why) = r {
+            self.set_notice(Some(format!("{LINK_NOTICE}: {why}")));
             self.render();
         }
     }

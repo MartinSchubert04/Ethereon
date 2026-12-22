@@ -3,9 +3,11 @@
 //! Windows (con `:linea:columna`, que abre el editor configurado). Bajo el mouse se subrayan
 //! (overlay.rs) y Ctrl+clic los abre.
 //!
-//! Abrir nunca ejecuta lo que dice la salida: las URLs solo http(s), ftp y file; las plantillas de
-//! las reglas tienen que dar http(s) (se valida al leer la config); un programa o script (`.exe`,
-//! `.ps1`, `.bat`, `.lnk`...) no se abre: se muestra en el Explorador.
+//! Abrir nunca ejecuta lo que dice la salida: las URLs solo de los tipos de `target` (web, mail,
+//! archivos y editores); las plantillas de las reglas tienen que dar http(s) (se valida al leer la
+//! config); un programa o script (`.exe`, `.ps1`, `.bat`, `.lnk`...) no se abre: se muestra en el
+//! Explorador. En un enlace de OSC 8 el texto que se ve puede no ser el destino: por eso todo pasa
+//! por `target`, tambien las pistas (hints.rs).
 
 use std::sync::OnceLock;
 
@@ -145,19 +147,86 @@ pub fn expand(template: &str, c: &regex::Captures) -> String {
     out
 }
 
-/// Abre el enlace (Ctrl+clic).
-pub fn open(l: &Link) {
+/// Que hacer con una URL que vino en la salida.
+#[derive(Debug, PartialEq)]
+pub enum Target {
+    /// Se la da a Windows tal cual.
+    Url,
+    /// Una ruta del disco (`file://`, o la ruta escrita): va por `open_path`.
+    Path(String),
+    /// No se abre: por que.
+    No(String),
+}
+
+/// Programas que Windows abre con su propio tipo de URL y que los comandos usan de verdad en sus
+/// enlaces (`rg --hyperlink-format=vscode`, delta): abren el archivo en el editor.
+const EDITORS: &[&str] = &["vscode", "vscode-insiders", "vscodium", "cursor", "windsurf", "zed"];
+
+/// Clasifica una URL. Lo que no esta en la lista no se abre: Windows tiene cientos de tipos
+/// (`ms-msdt:`, `search-ms:`...) y una ruta suelta es un programa si termina en `.exe`.
+pub fn target(url: &str) -> Target {
+    let url = url.trim();
+    let b = url.as_bytes();
+    // C:\x o C:/x, sin file://.
+    if b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+        return path(url);
+    }
+    let Some((scheme, rest)) = url.split_once(':') else { return Target::No("it has no address".into()) };
+    let scheme = scheme.to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" | "https" | "ftp" if rest.starts_with("//") => Target::Url,
+        "mailto" => Target::Url,
+        s if EDITORS.contains(&s) => Target::Url,
+        "file" => {
+            // file:///C:/x, file://localhost/C:/x o file://<esta PC>/C:/x.
+            let Some(rest) = rest.strip_prefix("//") else { return Target::No("it is not a file address".into()) };
+            let (host, p) = rest.split_once('/').unwrap_or((rest, ""));
+            let here = std::env::var("COMPUTERNAME").unwrap_or_default();
+            if host.eq_ignore_ascii_case("wsl.localhost") || host.eq_ignore_ascii_case("wsl$") {
+                return path(&format!("//{host}/{}", crate::emu::percent_decode(p)));
+            }
+            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") && !host.eq_ignore_ascii_case(&here) {
+                return Target::No(format!("the file is on another computer ({host})"));
+            }
+            path(&crate::emu::percent_decode(p))
+        }
+        s if s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) => Target::No("it is not an address".into()),
+        s => Target::No(format!("Etherm does not open {s}: links")),
+    }
+}
+
+/// Una ruta que vino en una URL. Las de red no: con solo mirarlas Windows le manda a ese servidor
+/// las credenciales de la persona. (Las de WSL son de esta PC.)
+fn path(p: &str) -> Target {
+    let p = p.replace('/', "\\");
+    let low = p.to_ascii_lowercase();
+    if p.starts_with("\\\\") && !low.starts_with(r"\\wsl.localhost\") && !low.starts_with(r"\\wsl$\") {
+        return Target::No("the file is on another computer".into());
+    }
+    // No van en un nombre de Windows, y una comilla cortaria el argumento del Explorador.
+    if p.is_empty() || p.contains(['"', '<', '>', '|', '*', '?']) || p.contains(char::is_control) {
+        return Target::No("it is not a valid path".into());
+    }
+    Target::Path(p)
+}
+
+/// Abre el enlace (Ctrl+clic). El error dice por que no.
+pub fn open(l: &Link) -> Result<(), String> {
     if l.path {
         open_path(&crate::emu::options().editor, &l.url);
-        return;
+        return Ok(());
     }
-    // file:///C:/... es una ruta: la misma regla para programas.
-    if let Some(p) = l.url.strip_prefix("file:///").or_else(|| l.url.strip_prefix("file://")) {
-        let p = crate::emu::percent_decode(p).replace('/', "\\");
-        open_path("", &p);
-        return;
+    open_url(&l.url)
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    match target(url) {
+        Target::Url => crate::os::open(url.trim()),
+        // La misma regla para programas que una ruta escrita.
+        Target::Path(p) => open_path("", &p),
+        Target::No(why) => return Err(why),
     }
-    crate::os::open(&l.url);
+    Ok(())
 }
 
 /// Extensiones que Windows ejecuta al abrirlas: esas se muestran en el Explorador.
@@ -185,6 +254,9 @@ pub fn split_line(s: &str) -> (&str, Option<u32>, Option<u32>) {
 
 /// Si abrir la ruta la ejecutaria.
 pub fn runs(path: &str) -> bool {
+    // Windows ignora los puntos y espacios del final, y `a.exe::$DATA` es `a.exe`.
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let path = name.split(':').next().unwrap_or(name).trim_end_matches(['.', ' ']);
     let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     RUNS.contains(&ext.as_str())
 }
@@ -272,6 +344,7 @@ mod tests {
         assert_eq!(split_line(r"C:"), ("C:", None, None));
         assert!(runs(r"C:\Users\me\Downloads\setup.EXE") && runs(r"C:\x\a.ps1") && runs(r"\\srv\s\x.lnk"));
         assert!(!runs(r"C:\x\a.log") && !runs(r"C:\x"));
+        assert!(runs(r"C:\x\a.exe.") && runs(r"C:\x\a.bat ") && runs(r"C:\x\a.exe::$DATA") && runs("C:/x/a.exe"));
         assert_eq!(
             editor_command(r#"code -g "{path}:{line}:{col}""#, r"C:\a b\c.rs", Some(3), None).unwrap(),
             ["code", "-g", r"C:\a b\c.rs:3:1"]
@@ -279,5 +352,40 @@ mod tests {
         // Lo que venga en la ruta queda en un solo argumento.
         assert_eq!(editor_command("notepad++ -n{line} {path}", r"C:\x & calc.exe", None, None).unwrap(), ["notepad++", "-n1", r"C:\x & calc.exe"]);
         assert!(editor_command("  ", "x", None, None).is_none());
+    }
+
+    /// Lo que un enlace de la salida puede abrir, y lo que no.
+    #[test]
+    fn only_known_addresses_open() {
+        for ok in ["https://a.example/x?y#z", "HTTP://a.example", "ftp://a/b", "mailto:a@b.example", "vscode://file/C:/x/a.rs:3:1"] {
+            assert_eq!(target(ok), Target::Url, "{ok}");
+        }
+        let p = |s: &str| Target::Path(s.into());
+        assert_eq!(target("file:///C:/a%20b/c.rs"), p(r"C:\a b\c.rs"));
+        assert_eq!(target("FILE:///C:/x.exe"), p(r"C:\x.exe"));
+        assert_eq!(target("file://localhost/C:/x.log"), p(r"C:\x.log"));
+        assert_eq!(target(&format!("file://{}/C:/x.log", std::env::var("COMPUTERNAME").unwrap())), p(r"C:\x.log"));
+        assert_eq!(target("file://wsl.localhost/Ubuntu/home/a/x.log"), p(r"\\wsl.localhost\Ubuntu\home\a\x.log"));
+        assert_eq!(target(r"C:\x\a.exe"), p(r"C:\x\a.exe"));
+        for no in [
+            r"\\evil.example\share\x.exe",
+            "//evil.example/share/x.exe",
+            "file://evil.example/share/x.txt",
+            "file://///evil.example/share/x.txt",
+            "file:///%5C%5Cevil.example/share/x.txt",
+            "file:///C:/x%22%20,calc.exe",
+            "file:C:/x.exe",
+            "file://",
+            "ms-msdt:/id PCWDiagnostic",
+            "search-ms:query=x&crumb=location:evil",
+            "javascript:alert(1)",
+            "https:calc.exe",
+            "calc.exe",
+            "",
+            r"..\x.exe",
+            "shell:startup",
+        ] {
+            assert!(matches!(target(no), Target::No(_)), "{no}: {:?}", target(no));
+        }
     }
 }
