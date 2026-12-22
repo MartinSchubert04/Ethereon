@@ -171,8 +171,24 @@ impl ConsoleInput {
     /// Las lineas que quedan escritas, como las veria el equipo: los retrocesos borran, el
     /// espacio y el tab siguen la linea, y Enter (o cualquier otra tecla) la corta. Es lo
     /// que se revisa contra las reglas.
+    #[cfg(test)]
     fn lines(&self) -> Vec<String> {
-        let mut all = String::new();
+        self.lines_after("")
+    }
+
+    /// Lo mismo, si en la linea ya habia algo escrito sin mandar: mandar `rm ` y despues
+    /// `-rf /x` es escribir `rm -rf /x`.
+    fn lines_after(&self, before: &str) -> Vec<String> {
+        self.strokes(before).split('\r').map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
+    }
+
+    /// Lo que queda escrito en la ultima linea, sin mandar.
+    fn unsent(&self, before: &str) -> String {
+        self.strokes(before).rsplit('\r').next().unwrap_or_default().to_string()
+    }
+
+    fn strokes(&self, before: &str) -> String {
+        let mut all = before.to_string();
         for p in &self.parts {
             match p {
                 ConsolePart::Text(t) => all.push_str(&typed(t)),
@@ -188,7 +204,7 @@ impl ConsoleInput {
                 },
             }
         }
-        all.split('\r').map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
+        all
     }
 
     /// Solo despierta la consola: Enter, o texto en blanco.
@@ -1444,6 +1460,7 @@ impl Broker {
             return Err(Error::Invalid(format!("rate limit: too many console calls per minute on `{host}`")));
         }
 
+        let generic = |what: &str| Error::Invalid(format!("serial console of `{}`: {what} (details in the connection log in Ethereon)", h.name));
         if let Some(s) = send.as_mut() {
             // Las teclas, antes de pedir nada: un nombre mal escrito no llega a la persona.
             s.check()?;
@@ -1454,7 +1471,6 @@ impl Broker {
 
         let started = Instant::now();
         let max = pol.max_output_kb.max(1) * 1024;
-        let generic = |what: &str| Error::Invalid(format!("serial console of `{}`: {what} (details in the connection log in Ethereon)", h.name));
         let conn = self.serial_connection(&h).map_err(|_| generic("could not open the port"))?;
         // Por defecto: escribir espera la respuesta unos segundos; leer devuelve lo que hay.
         let wait = Duration::from_millis(wait_ms.unwrap_or(if send.is_some() { 3000 } else { 0 }).min(60_000));
@@ -1467,6 +1483,10 @@ impl Broker {
                 (None, None) => c.cursor().saturating_sub(SCREEN as u64),
             };
             if let Some(i) = &input {
+                {
+                    let mut unsent = c.unsent.lock().unwrap();
+                    *unsent = i.unsent(&unsent);
+                }
                 for p in &i.parts {
                     match p {
                         ConsolePart::Text(t) => c.write(typed(t).as_bytes())?,
@@ -1530,11 +1550,25 @@ impl Broker {
         reason: &str,
         entry: &mut Entry,
     ) -> Result<()> {
+        // Lo que ya hay en la linea sin mandar: lo que escribio el agente antes, y lo que se ve
+        // despues del prompt (tambien lo pudo escribir la persona).
+        let screen = || {
+            let Some(c) = self.serial_pool.lock().unwrap().get(&h.name).cloned() else { return (vec![String::new()], false) };
+            let line = c.screen_line();
+            let prompt = Regex::new(&h.serial.prompt).ok();
+            let typed = prompt.as_ref().and_then(|p| serial::typed_text(&line, p));
+            let asking = prompt.as_ref().is_some_and(|p| serial::pending(&line, p));
+            let own = c.unsent.lock().unwrap().clone();
+            let busy = asking || !own.trim().is_empty();
+            (std::iter::once(own).chain(typed).collect::<Vec<_>>(), busy)
+        };
         // Lo prohibido sigue prohibido en cualquier modo que escriba.
         let forbidden = |s: &ConsoleInput| {
             let free = Policy { mode: Mode::Guarded, ..pol.clone() };
-            s.lines().into_iter().find_map(|l| match Self::evaluate(h, &l, &free, deny) {
-                Verdict::Deny(why) => Some(format!("`{l}`: {why}")),
+            let lines = screen().0.into_iter().flat_map(|before| s.lines_after(&before)).collect::<Vec<_>>();
+            lines.into_iter().find_map(|l| match Self::evaluate(h, &l, &free, deny) {
+                // La linea puede tener algo que escribio la persona: enmascarada.
+                Verdict::Deny(why) => Some(format!("`{}`: {why}", self.masker().map(|m| m.mask(&l).0).unwrap_or_default())),
                 _ => None,
             })
         };
@@ -1560,8 +1594,10 @@ impl Broker {
                     entry.decision = "denied".into();
                     return Err(Error::Invalid(format!("rejected: {why}")));
                 }
-                // Despertar la consola con un Enter no cambia nada: no se pregunta.
-                if s.only_enter() {
+                // Despertar la consola con un Enter no cambia nada: no se pregunta. Si hay una
+                // pregunta en pantalla o algo escrito sin mandar, ese Enter si hace algo.
+                let busy = screen().1;
+                if s.only_enter() && !busy {
                     entry.decision = "allowed".into();
                     return Ok(());
                 }
@@ -1575,6 +1611,8 @@ impl Broker {
                     device: ctx.device_name.clone(),
                     warnings: if s.has_break() {
                         vec!["sends a Break: on many devices this stops the boot and enters the ROM monitor".into()]
+                    } else if busy {
+                        vec!["the console is waiting for an answer or already has text typed: check it before approving".into()]
                     } else {
                         vec!["typed into the console as is".into()]
                     },
@@ -2567,6 +2605,17 @@ mod tests {
         let e = b.agent_console(&ctx, "sw", send("rm -rf /x", &["backspace", "enter"]), None, None, "x").await.unwrap_err().to_string();
         assert!(e.contains("rejected"), "{e}");
         assert!(!link.written().contains("rm -rf"));
+        // Ni en dos partes: la primera sola no dice nada, la segunda completa la linea.
+        assert!(b.agent_console(&ctx, "sw", send("rm ", &[]), None, Some(100), "x").await.is_ok());
+        let e = b.agent_console(&ctx, "sw", send("-rf /x", &["enter"]), None, None, "x").await.unwrap_err().to_string();
+        assert!(e.contains("rejected") && e.contains("rm -rf /x"), "{e}");
+        assert!(!link.written().contains("rm -rf"));
+        // Con eso sin mandar, `run` no toca la consola: su Enter lo mandaria.
+        let before = link.written();
+        let e = b.agent_run(&ctx, "sw", "show version", false, "x").await.unwrap_err().to_string();
+        assert!(e.contains("text typed and not sent"), "{e}");
+        assert_eq!(link.written(), before);
+        assert!(b.agent_console(&ctx, "sw", send("", &["ctrl-c"]), None, Some(100), "x").await.is_ok());
         // Una tecla que no existe se rechaza antes de escribir nada.
         let e = b.agent_console(&ctx, "sw", send("", &["f13"]), None, None, "x").await.unwrap_err().to_string();
         assert!(e.contains("unknown key"), "{e}");
@@ -2580,6 +2629,15 @@ mod tests {
         // Con aprobacion: un Enter solo pasa; lo demas espera a la persona.
         set_mode(Mode::Approval);
         assert!(b.agent_console(&ctx, "sw", send("", &["enter"]), None, Some(300), "x").await.is_ok());
+        // Salvo que en pantalla haya una pregunta: ahi ese Enter la contesta, y lo ve la persona.
+        link.push(b"\r\nProceed with reload? [confirm]");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let writes = link.written();
+        let ask = tokio::time::timeout(Duration::from_millis(300), b.agent_console(&ctx, "sw", send("", &["enter"]), None, Some(100), "x")).await;
+        assert!(ask.is_err(), "it waits for a person");
+        assert_eq!(link.written(), writes);
+        link.push(b"n\r\nswitch: ");
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let b2 = b.clone();
         let ctx2 = ctx.clone();
         let pending = tokio::spawn(async move { b2.agent_console(&ctx2, "sw", send_owned("reset", &["enter"]), None, Some(300), "reboot").await });

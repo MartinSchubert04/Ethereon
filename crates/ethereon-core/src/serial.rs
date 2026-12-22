@@ -324,6 +324,8 @@ pub struct Conn {
     history: Arc<Mutex<History>>,
     /// Los comandos del agente van de a uno; `ready` y `exec` lo toman.
     turn: Mutex<()>,
+    /// Lo que el agente escribio en la consola y todavia no mando con un Enter.
+    pub unsent: Mutex<String>,
     pub last_used: Mutex<Instant>,
 }
 
@@ -387,8 +389,14 @@ impl Conn {
             closed,
             history,
             turn: Mutex::new(()),
+            unsent: Default::default(),
             last_used: Mutex::new(Instant::now()),
         })
+    }
+
+    /// La ultima linea de la pantalla.
+    pub fn screen_line(&self) -> String {
+        last_line(&self.read_since(None, TAIL).data)
     }
 
     /// Hasta donde llego el puerto (la posicion del proximo byte).
@@ -891,7 +899,7 @@ pub fn ready(conn: &Conn, prompt: &Regex, login: &Login, timeout: Duration, sile
     let _turn = conn.turn.lock().unwrap();
     let tap = conn.tap();
     let mut col = Collector::new(prompt.clone(), 64 * 1024);
-    if pending(&last_line(&conn.read_since(None, TAIL).data), prompt) {
+    if pending(&conn.screen_line(), prompt) || !conn.unsent.lock().unwrap().trim().is_empty() {
         return Err(io::Error::other(Told("it is waiting for an answer, or has text typed and not sent. Look at it with console_read and answer with console_send, or ask the user")));
     }
     conn.write(b"\r")?;
