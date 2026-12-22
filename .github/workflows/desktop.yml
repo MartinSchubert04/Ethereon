@@ -99,6 +99,9 @@ jobs:
       - name: Chequeo de tipos
         run: npm run check -w @ethereon/desktop
 
+      - name: Tests de la interfaz
+        run: npm test -w @ethereon/desktop
+
       - name: Tests de Rust
         run: cargo test -p ethereon -p ethereon-core
 
