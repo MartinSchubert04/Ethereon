@@ -21,6 +21,7 @@ on:
       - 'apps/etherm/**'
       - 'apps/desktop/src-tauri/conpty/**'
       - 'Cargo.toml'
+      - 'Cargo.lock'
       - '.github/workflows/etherm.yml'
       - '.github/scripts/release.sh'
   pull_request:
@@ -28,6 +29,7 @@ on:
       - 'apps/etherm/**'
       - 'apps/desktop/src-tauri/conpty/**'
       - 'Cargo.toml'
+      - 'Cargo.lock'
       - '.github/workflows/etherm.yml'
       - '.github/scripts/release.sh'
   workflow_dispatch:

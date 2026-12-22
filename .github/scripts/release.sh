@@ -28,8 +28,9 @@ NOTAS
     ;;
   v*)
     TITULO="Ethereon $V"
-    # Las apps instaladas buscan latest.json en el ultimo Release.
-    LATEST="--latest"
+    # Las apps instaladas buscan latest.json en el ultimo Release: pasa a serlo recien cuando
+    # tiene sus archivos (ver abajo).
+    LATEST="--latest=false"
     cat > notas.md <<NOTAS
 **Windows:** bajá \`Ethereon-$V-setup.exe\` y abrilo. Se instala solo para tu usuario, sin pedir permisos de administrador. Incluye Etherm, la terminal nativa, que queda instalada al lado de Ethereon.
 
@@ -46,3 +47,11 @@ if ! gh release view "$TAG" >/dev/null 2>&1; then
   gh release create "$TAG" --title "$TITULO" --notes-file notas.md "$LATEST" || gh release view "$TAG" >/dev/null
 fi
 gh release upload "$TAG" "$@" --clobber
+
+# Repetir el workflow de una version vieja no la vuelve a poner como la ultima.
+if [[ "$TAG" == v* ]]; then
+  ACTUAL=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+  if [ -z "$ACTUAL" ] || [ "$(printf '%s\n' "$ACTUAL" "$TAG" | sort -V | tail -n 1)" = "$TAG" ]; then
+    gh release edit "$TAG" --latest
+  fi
+fi
