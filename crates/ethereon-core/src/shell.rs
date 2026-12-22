@@ -83,6 +83,9 @@ pub struct Simple {
     pub note: Option<String>,
     /// Llama a una funcion definida antes en la misma linea (su cuerpo se reviso aparte).
     pub func: bool,
+    /// Solo corre si la shell no es bash (`[[ $x =~ a|b ]]`: en dash, `b` es un programa). Las
+    /// reglas de lo prohibido lo miran; para Inspect es la prueba que parece.
+    pub maybe: bool,
 }
 
 impl Simple {
@@ -105,9 +108,12 @@ pub fn basename(s: &str) -> &str {
 /// Caracteres que no se ven pero cambian lo que corre: control (menos tab/nl/cr), marcas
 /// de direccion (bidi), de ancho cero y espacios que no son ASCII (la shell no los toma como
 /// separador: `ls<U+00A0>-la` es un solo programa). Si aparece uno, el comando no es lo que parece.
+/// Un `\r` solo vale en un fin de linea de Windows: suelto, bash lo toma como parte de la palabra
+/// y una consola serie como un Enter.
 pub fn suspicious_char(src: &str) -> Option<String> {
-    for c in src.chars() {
-        let bad = (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    let mut it = src.chars().peekable();
+    while let Some(c) = it.next() {
+        let bad = (c.is_control() && !matches!(c, '\t' | '\n') && !(c == '\r' && it.peek() == Some(&'\n')))
             || (c.is_whitespace() && !c.is_ascii())
             || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{00AD}');
         if bad {
@@ -432,7 +438,7 @@ fn parse_into(s: &[char], out: &mut Out, depth: usize) -> Result<(), String> {
     let n = s.len();
     while i < n {
         let c = s[i];
-        if c == ' ' || c == '\t' || c == '\r' {
+        if c == ' ' || c == '\t' || line_end_cr(s, i) {
             i += 1;
             continue;
         }
@@ -443,6 +449,10 @@ fn parse_into(s: &[char], out: &mut Out, depth: usize) -> Result<(), String> {
         if cases.last() == Some(&true) && cur.argv.is_empty() {
             if c == '\n' || c == ';' {
                 i += 1;
+                continue;
+            }
+            if c == '#' {
+                i = line_end(s, i);
                 continue;
             }
             if word_at(s, i, "esac") {
@@ -511,6 +521,10 @@ fn parse_into(s: &[char], out: &mut Out, depth: usize) -> Result<(), String> {
                         let mut w = op_word("((");
                         arith(&s[i + 2..end], &mut w, out, depth)?;
                         cur.argv.push(w);
+                        // En una `sh` que no es bash, `((rm -rf x))` son dos subshells.
+                        if !for_head && reads_as_command(&s[i + 2..end]) {
+                            sub_parse(&s[i + 2..end], out, depth + 1)?;
+                        }
                         i = end + 2;
                         continue;
                     }
@@ -560,17 +574,17 @@ fn parse_into(s: &[char], out: &mut Out, depth: usize) -> Result<(), String> {
                 out.close();
                 i += 1;
             }
-            '#' => {
-                while i < n && s[i] != '\n' {
-                    i += 1;
-                }
-            }
+            '#' => i = line_end(s, i),
             '<' | '>' if i + 1 < n && s[i + 1] == '(' => {
                 // Sustitucion de proceso <( ) / >( ): se analiza adentro.
                 let end = matching_paren(s, i + 2)?;
                 sub_parse(&s[i + 2..end], out, depth + 1)?;
                 cur.argv.push(Word { text: "<(...)".into(), numtext: "x".into(), dynamic: true, ..Default::default() });
                 i = end + 1;
+                // Pegado a otra cosa sigue siendo la misma palabra (`<(x)#y` no es un comentario).
+                if i < n && !s[i].is_whitespace() && !is_op(s[i]) {
+                    return Err("text right after `<( )` is not supported".into());
+                }
             }
             '<' | '>' => {
                 let (op, ni) = read_redirect_op(s, i, String::new());
@@ -592,8 +606,12 @@ fn parse_into(s: &[char], out: &mut Out, depth: usize) -> Result<(), String> {
                     fd.push(s[i]);
                     i += 1;
                 }
+                let digits = fd.len();
                 let (op, ni) = read_redirect_op(s, i, fd);
                 i = ni;
+                if op[digits..].starts_with("<<") && !op[digits..].starts_with("<<<") {
+                    return Err("heredocs are not supported; use a file or printf".into());
+                }
                 let (w, ni) = redirect_target(s, i, out, depth)?;
                 i = ni;
                 let dup = op.ends_with('&') && (w.text == "-" || w.text.chars().all(|c| c.is_ascii_digit()));
@@ -714,7 +732,7 @@ fn read_test(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(V
     let n = s.len();
     let mut words = vec![op_word("[[")];
     loop {
-        while i < n && matches!(s[i], ' ' | '\t' | '\r' | '\n') {
+        while i < n && (matches!(s[i], ' ' | '\t' | '\n') || line_end_cr(s, i)) {
             i += 1;
         }
         if i + 1 < n && s[i] == '\\' && s[i + 1] == '\n' {
@@ -723,6 +741,10 @@ fn read_test(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(V
         }
         if i >= n {
             return Err("unterminated [[".into());
+        }
+        if s[i] == '#' {
+            i = line_end(s, i);
+            continue;
         }
         if s[i] == ']' && i + 1 < n && s[i + 1] == ']' && (i + 2 >= n || s[i + 2].is_whitespace() || matches!(s[i + 2], ';' | '&' | '|' | ')')) {
             words.push(op_word("]]"));
@@ -743,7 +765,14 @@ fn read_test(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(V
             if risky {
                 words[0].note = Some(ARITH_NOTE.into());
             }
+            test_as_commands(&words, out);
             return Ok((words, i + 2));
+        }
+        // Bash no acepta estos adentro; dash corre lo que sigue como otro comando.
+        let next = s.get(i + 1);
+        let regex = words.iter().any(|w| !w.quoted && w.text == "=~");
+        if s[i] == ';' || (s[i] == '&' && next != Some(&'&')) || (s[i] == '|' && next != Some(&'|') && !regex) {
+            return Err(format!("unexpected `{}` inside [[ ]]", s[i]));
         }
         if matches!(s[i], '&' | '|' | '<' | '>' | '(' | ')') {
             let st = i;
@@ -765,6 +794,42 @@ fn read_test(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(V
         }
         words.push(w);
         i = ni;
+    }
+}
+
+/// En una `sh` que no es bash (`sudo` corre `sh -c`), `[[ a || reboot ]]` son dos comandos: lo
+/// que sigue a un `&&` o `||` se revisa tambien asi, si puede ser un programa. Una prueba de
+/// verdad (`-f x`, `$a == b`) no lo parece.
+fn test_as_commands(words: &[Word], out: &mut Out) {
+    let inner = &words[1..words.len() - 1];
+    for seg in inner.split(|w| !w.quoted && matches!(w.text.as_str(), "&&" | "||")).skip(1) {
+        let seg: Vec<Word> = seg.iter().skip_while(|w| !w.quoted && matches!(w.text.as_str(), "!" | "(")).take_while(|w| w.quoted || w.text != ")").cloned().collect();
+        let Some(first) = seg.first() else { continue };
+        let named = !first.dynamic && first.text.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '.' | '~'));
+        if named || (first.dynamic && seg.len() == 1 && first.text.starts_with('$')) {
+            let hidden = first.dynamic.then(|| format!("in a plain sh, `{}` here is a program that is only known at run time", first.text));
+            out.push(Simple { argv: seg, hidden, ..Default::default() });
+        }
+    }
+    for seg in inner.split(|w| !w.quoted && w.text == "|").skip(1) {
+        out.push(Simple { argv: seg.to_vec(), maybe: true, ..Default::default() });
+    }
+}
+
+/// Si lo de adentro de `(( ))` tambien se puede leer como un comando (`reboot`, `rm -rf /x`), y
+/// no solo como una cuenta (`i++`, `n > 1`).
+fn reads_as_command(body: &[char]) -> bool {
+    let t: String = body.iter().collect();
+    let t = t.trim();
+    if !t.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '.' | '~')) {
+        return false;
+    }
+    let rest = t.split_once(char::is_whitespace).map_or("", |(_, r)| r.trim_start());
+    let mut ch = rest.chars();
+    match ch.next() {
+        None => t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '.' | '-' | '~')),
+        Some('-') => ch.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '-'),
+        Some(c) => c.is_ascii_alphanumeric() || matches!(c, '/' | '~' | '"' | '\'' | '$' | ';'),
     }
 }
 
@@ -858,36 +923,126 @@ fn redirect_target(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Res
     read_word(s, i, out, depth)
 }
 
-/// Indice del `)` que cierra, empezando adentro del parentesis.
-fn matching_paren(s: &[char], mut i: usize) -> Result<usize, String> {
-    let mut depth = 1;
+/// `\r` de un fin de linea de Windows.
+fn line_end_cr(s: &[char], i: usize) -> bool {
+    s[i] == '\r' && s.get(i + 1) == Some(&'\n')
+}
+
+/// El fin de la linea (donde termina un comentario).
+fn line_end(s: &[char], mut i: usize) -> usize {
+    while i < s.len() && s[i] != '\n' {
+        i += 1;
+    }
+    i
+}
+
+/// Donde sigue el texto despues de lo que empieza en `i`: un caracter, o algo entero (lo
+/// escapado, entre comillas, `$( )`, `${ }`, backticks) aunque adentro tenga comillas,
+/// parentesis o llaves. Con `quoted` se esta entre comillas dobles: `'` es un caracter mas.
+/// Todo lo que busca un cierre pasa por aca, para partir el texto igual que lo hace bash.
+fn skip(s: &[char], i: usize, quoted: bool) -> Result<usize, String> {
+    let next = s.get(i + 1).copied();
+    match s[i] {
+        '\\' => Ok((i + 2).min(s.len())),
+        '`' => Ok(read_backtick(s, i + 1, quoted)?.1),
+        '\'' if !quoted => single_end(s, i + 1),
+        '"' if !quoted => double_end(s, i + 1),
+        '<' | '>' if !quoted && next == Some('(') => Ok(matching_paren(s, i + 2)? + 1),
+        '$' => match next {
+            Some('(') => Ok(matching_paren(s, i + 2)? + 1),
+            Some('{') => Ok(matching_brace(s, i + 2, quoted)? + 1),
+            Some('\'') if !quoted => ansi_end(s, i + 2),
+            // `$$'x'`: el pid y despues unas comillas comunes.
+            Some(c) if "$!?#@*-".contains(c) || c.is_ascii_digit() => Ok(i + 2),
+            _ => Ok(i + 1),
+        },
+        _ => Ok(i + 1),
+    }
+}
+
+/// Despues del `'` que cierra.
+fn single_end(s: &[char], i: usize) -> Result<usize, String> {
+    s[i.min(s.len())..].iter().position(|&c| c == '\'').map(|p| i + p + 1).ok_or_else(|| "unterminated single quote".into())
+}
+
+/// Despues del `'` que cierra un `$'...'`, donde `\'` no cierra.
+fn ansi_end(s: &[char], mut i: usize) -> Result<usize, String> {
     while i < s.len() {
         match s[i] {
-            '\\' => i += 1,
-            '\'' => {
-                i += 1;
-                while i < s.len() && s[i] != '\'' {
-                    i += 1;
-                }
+            '\\' => i += 2,
+            '\'' => return Ok(i + 1),
+            _ => i += 1,
+        }
+    }
+    Err("unterminated single quote".into())
+}
+
+/// Despues de la `"` que cierra.
+fn double_end(s: &[char], mut i: usize) -> Result<usize, String> {
+    while i < s.len() {
+        if s[i] == '"' {
+            return Ok(i + 1);
+        }
+        i = skip(s, i, true)?;
+    }
+    Err("unterminated double quote".into())
+}
+
+/// Si en `i` va un comando (para saber si `case` es la palabra clave), mirando desde `from`.
+fn command_position(s: &[char], from: usize, i: usize) -> bool {
+    let before = &s[from..i];
+    let Some(e) = before.iter().rposition(|c| !matches!(c, ' ' | '\t')) else { return true };
+    if matches!(before[e], ';' | '&' | '|' | '(' | ')' | '\n' | '{' | '`') {
+        return true;
+    }
+    let w: String = before[..=e].iter().rev().take_while(|c| !c.is_whitespace() && !is_op(**c)).collect::<Vec<_>>().into_iter().rev().collect();
+    matches!(w.as_str(), "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "in" | "!" | "time")
+}
+
+/// Indice del `)` que cierra, empezando adentro del parentesis. El `)` de un patron de `case` y
+/// el que esta en un comentario no cierran.
+fn matching_paren(s: &[char], from: usize) -> Result<usize, String> {
+    let mut depth = 1;
+    // A que profundidad se abrio cada `case`.
+    let mut cases: Vec<i32> = Vec::new();
+    let mut start = true;
+    let mut i = from;
+    while i < s.len() {
+        let c = s[i];
+        if start && c == '#' {
+            i = line_end(s, i);
+            continue;
+        }
+        if start && matches!(c, 'c' | 'e') && command_position(s, from, i) {
+            if c == 'c' && word_at(s, i, "case") && s.get(i + 4).is_some_and(|c| c.is_whitespace()) {
+                cases.push(depth);
+                i += 4;
+                continue;
             }
-            '"' => {
-                i += 1;
-                while i < s.len() && s[i] != '"' {
-                    if s[i] == '\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
+            if c == 'e' && word_at(s, i, "esac") && cases.last() == Some(&depth) {
+                cases.pop();
+                i += 4;
+                start = false;
+                continue;
             }
+        }
+        match c {
             '(' => depth += 1,
+            ')' if cases.last() == Some(&depth) => {}
             ')' => {
                 depth -= 1;
                 if depth == 0 {
                     return Ok(i);
                 }
             }
-            _ => {}
+            _ => {
+                let ni = skip(s, i, false)?;
+                start = ni == i + 1 && (c.is_whitespace() || is_op(c));
+                i = ni;
+                continue;
+            }
         }
+        start = true;
         i += 1;
     }
     Err("unbalanced parenthesis".into())
@@ -898,67 +1053,56 @@ fn arith_end(s: &[char], start: usize) -> Option<usize> {
     matching_paren(s, start).ok().filter(|&e| e + 1 < s.len() && s[e + 1] == ')')
 }
 
-/// Indice de la `}` que cierra un `${` cuyo contenido empieza en `i`.
-fn matching_brace(s: &[char], mut i: usize) -> Result<usize, String> {
-    let mut depth = 1;
+/// Indice de la `}` que cierra un `${` cuyo contenido empieza en `i`. Entre comillas dobles, un
+/// `'` adentro de las llaves lo leen distinto bash, sh y zsh: si importa donde cierra, no se analiza.
+fn matching_brace(s: &[char], mut i: usize, quoted: bool) -> Result<usize, String> {
     while i < s.len() {
         match s[i] {
-            '\\' => i += 1,
-            '\'' => {
-                i += 1;
-                while i < s.len() && s[i] != '\'' {
-                    i += 1;
+            '}' => return Ok(i),
+            '"' => i = double_end(s, i + 1)?,
+            '\'' if quoted => {
+                let end = single_end(s, i + 1)?;
+                if s[i + 1..end - 1].iter().any(|c| matches!(c, '}' | '"' | '`' | '\\' | '$' | '(')) {
+                    return Err("a single quote inside \"${...}\" is read differently by each shell".into());
                 }
+                i = end;
             }
-            '`' => {
-                let (_, ni) = read_backtick(s, i + 1)?;
-                i = ni;
-                continue;
-            }
-            '$' if i + 1 < s.len() && s[i + 1] == '(' => {
-                i = matching_paren(s, i + 2)?;
-            }
-            '$' if i + 1 < s.len() && s[i + 1] == '{' => {
-                depth += 1;
-                i += 1;
-            }
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(i);
-                }
-            }
-            _ => {}
+            _ => i = skip(s, i, quoted)?,
         }
-        i += 1;
     }
     Err("unterminated ${".into())
 }
 
-/// Busca comandos (`$( )`, backticks, `${}` anidados) dentro del cuerpo de un `${...}` o de
-/// una expresion aritmetica.
-fn scan_expansion(body: &[char], out: &mut Out, depth: usize) -> Result<(), String> {
+/// Busca comandos (`$( )`, backticks, `${}` anidados, `<( )`) dentro del cuerpo de un `${...}`,
+/// de un patron o de una expresion aritmetica. `quoted`: se esta entre comillas dobles (o en
+/// una cuenta), donde `'` no protege nada.
+fn scan_expansion(body: &[char], out: &mut Out, depth: usize, quoted: bool) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err("command is nested too deeply".into());
     }
     let mut k = 0;
     let mut scratch = Word::default();
+    let mut inner_dq = false;
     while k < body.len() {
+        let q = quoted || inner_dq;
         match body[k] {
             '\\' => k += 2,
-            '\'' => {
-                k += 1;
-                while k < body.len() && body[k] != '\'' {
-                    k += 1;
-                }
+            '"' => {
+                inner_dq = !inner_dq;
                 k += 1;
             }
-            '$' => k = read_dollar(body, k, &mut scratch, out, depth, true)?,
+            '\'' if !q => k = single_end(body, k + 1)?,
+            '$' => k = read_dollar(body, k, &mut scratch, out, depth, q)?,
             '`' => {
-                let (inner, ni) = read_backtick(body, k + 1)?;
+                let (inner, ni) = read_backtick(body, k + 1, q)?;
                 let chars: Vec<char> = inner.chars().collect();
                 sub_parse(&chars, out, depth + 1)?;
                 k = ni;
+            }
+            '<' | '>' if !q && body.get(k + 1) == Some(&'(') => {
+                let end = matching_paren(body, k + 2)?;
+                sub_parse(&body[k + 2..end], out, depth + 1)?;
+                k = end + 1;
             }
             _ => k += 1,
         }
@@ -966,11 +1110,16 @@ fn scan_expansion(body: &[char], out: &mut Out, depth: usize) -> Result<(), Stri
     Ok(())
 }
 
-fn read_backtick(s: &[char], mut i: usize) -> Result<(String, usize), String> {
+/// El comando de unos backticks y donde sigue el texto. Adentro, `\` solo escapa `` ` ``, `\`
+/// y `$` (y `"` si estan entre comillas dobles); delante de otra cosa queda para el comando.
+fn read_backtick(s: &[char], mut i: usize, quoted: bool) -> Result<(String, usize), String> {
     let mut inner = String::new();
     while i < s.len() {
         match s[i] {
             '\\' if i + 1 < s.len() => {
+                if !(matches!(s[i + 1], '`' | '\\' | '$') || (quoted && s[i + 1] == '"')) {
+                    inner.push('\\');
+                }
                 inner.push(s[i + 1]);
                 i += 2;
             }
@@ -982,6 +1131,44 @@ fn read_backtick(s: &[char], mut i: usize) -> Result<(String, usize), String> {
         }
     }
     Err("unterminated backtick".into())
+}
+
+/// El texto de un `$'...'` ya decodificado (`\x72m` es `rm`).
+fn ansi_text(s: &[char]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    let number = |from: usize, radix: u32, max: usize| {
+        let n = s[from.min(s.len())..].iter().take(max).take_while(|c| c.is_digit(radix)).count();
+        let t: String = s[from.min(s.len())..][..n].iter().collect();
+        (u32::from_str_radix(&t, radix).ok().and_then(char::from_u32), n)
+    };
+    while i < s.len() {
+        if s[i] != '\\' || i + 1 >= s.len() {
+            out.push(s[i]);
+            i += 1;
+            continue;
+        }
+        let c = s[i + 1];
+        i += 2;
+        let (value, used) = match c {
+            'x' => number(i, 16, 2),
+            'u' => number(i, 16, 4),
+            'U' => number(i, 16, 8),
+            '0'..='7' => {
+                let (v, n) = number(i - 1, 8, 3);
+                (v, n - 1)
+            }
+            'c' => (s.get(i).map(|c| char::from((*c as u32 & 0x1f) as u8)), 1),
+            'n' => (Some('\n'), 0),
+            't' => (Some('\t'), 0),
+            'r' => (Some('\r'), 0),
+            'a' | 'b' | 'e' | 'E' | 'f' | 'v' => (Some('\u{1b}'), 0),
+            _ => (Some(c), 0),
+        };
+        out.extend(value);
+        i += used;
+    }
+    out
 }
 
 /// El valor conocido de una variable, en lugar de `$NOMBRE`.
@@ -1028,7 +1215,8 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, 
             Ok(end + 1)
         }
         '[' => {
-            // $[ ]: la aritmetica vieja.
+            // $[ ]: la aritmetica vieja. Una sh que no es bash no la conoce y lee lo de adentro
+            // como texto comun: con comillas o separadores no se sabe donde termina.
             let mut j = i + 2;
             let mut d = 1;
             while j < n {
@@ -1040,6 +1228,7 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, 
                             break;
                         }
                     }
+                    '\'' | '"' | '`' | '\\' | ';' | '&' | '|' | '\n' => return Err("use $(( )) instead of $[ ]".into()),
                     _ => {}
                 }
                 j += 1;
@@ -1056,12 +1245,12 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, 
         '{' => {
             // La llave que cierra de verdad: puede haber `${` anidados, comillas, `$( )` y
             // backticks adentro (`${x:-${y:-$(cmd)}}`).
-            let j = matching_brace(s, i + 2)?;
+            let j = matching_brace(s, i + 2, quoted)?;
             let body = &s[i + 2..j];
             // Los comandos de adentro corren: se analizan como cualquier otro, y ademas el
             // comando entero queda marcado como oculto.
             let before = out.len();
-            scan_expansion(body, out, depth + 1)?;
+            scan_expansion(body, out, depth + 1, quoted)?;
             if out.len() > before {
                 w.hide = Some("a command inside `${...}` runs at run time".into());
             }
@@ -1123,19 +1312,20 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, 
             w.dynamic = true;
             Ok(i + 2)
         }
-        '\'' => {
-            // $'...' (ANSI-C): puede esconder cualquier caracter con \x..
-            let mut j = i + 2;
-            while j < n && s[j] != '\'' {
-                if s[j] == '\\' {
-                    j += 1;
-                }
-                j += 1;
-            }
-            w.text.push_str("$'...'");
+        '\'' if !quoted => {
+            // $'...' (ANSI-C): puede esconder cualquier caracter con \x..; las reglas ven el texto
+            // ya decodificado, pero sigue sin contar como fijo (sh no lo entiende igual).
+            let end = ansi_end(s, i + 2)?;
+            w.text.push_str(&ansi_text(&s[i + 2..end - 1]));
             w.numtext.push('x');
             w.dynamic = true;
-            Ok(j + 1)
+            w.quoted = true;
+            Ok(end)
+        }
+        '"' if !quoted => {
+            // $"...": una traduccion; sin una, el mismo texto.
+            w.dynamic = true;
+            Ok(i + 1)
         }
         _ => {
             w.text.push('$');
@@ -1148,7 +1338,7 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, 
 /// Una expresion aritmetica: corre los comandos de adentro, y si usa un valor que puede no
 /// ser un numero, la palabra queda con la nota.
 fn arith(body: &[char], w: &mut Word, out: &mut Out, depth: usize) -> Result<(), String> {
-    scan_expansion(body, out, depth + 1)?;
+    scan_expansion(body, out, depth + 1, true)?;
     if !arith_safe(body, out) {
         w.note.get_or_insert(ARITH_NOTE.into());
     }
@@ -1226,7 +1416,7 @@ fn arith_safe(b: &[char], out: &mut Out) -> bool {
                     ok &= num_cmd(&t);
                     k = e + 1;
                 } else if d == '{' {
-                    let Ok(e) = matching_brace(b, k + 2) else { return false };
+                    let Ok(e) = matching_brace(b, k + 2, true) else { return false };
                     ok &= brace_num(&b[k + 2..e], out);
                     k = e + 1;
                 } else if d.is_ascii_alphabetic() || d == '_' {
@@ -1354,7 +1544,7 @@ fn read_word(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(W
         let c = s[i];
         // Los mismos separadores que el bucle de `parse_into` (los de bash); si no, un espacio
         // Unicode daria una palabra vacia sin avanzar y el parser no terminaria nunca.
-        if matches!(c, ' ' | '\t' | '\r' | '\n') || is_op(c) {
+        if matches!(c, ' ' | '\t' | '\n') || line_end_cr(s, i) || is_op(c) {
             break;
         }
         match c {
@@ -1362,6 +1552,7 @@ fn read_word(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(W
             '?' | '*' | '+' | '@' | '!' if i + 1 < n && s[i + 1] == '(' && (c != '!' || !w.text.is_empty()) => {
                 let end = matching_paren(s, i + 2)?;
                 let pat: String = s[i..=end].iter().collect();
+                scan_expansion(&s[i + 2..end], out, depth + 1, false)?;
                 if pat.contains(['$', '`']) {
                     w.dynamic = true;
                 }
@@ -1417,7 +1608,7 @@ fn read_word(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(W
                         }
                         '$' => i = read_dollar(s, i, &mut w, out, depth, true)?,
                         '`' => {
-                            let (inner, ni) = read_backtick(s, i + 1)?;
+                            let (inner, ni) = read_backtick(s, i + 1, true)?;
                             let chars: Vec<char> = inner.chars().collect();
                             sub_parse(&chars, out, depth + 1)?;
                             w.text.push_str("`...`");
@@ -1435,7 +1626,7 @@ fn read_word(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(W
             }
             '$' => i = read_dollar(s, i, &mut w, out, depth, false)?,
             '`' => {
-                let (inner, ni) = read_backtick(s, i + 1)?;
+                let (inner, ni) = read_backtick(s, i + 1, false)?;
                 let chars: Vec<char> = inner.chars().collect();
                 sub_parse(&chars, out, depth + 1)?;
                 w.text.push_str("`...`");
@@ -2253,6 +2444,55 @@ mod tests {
         // `$((reboot))` es aritmetica, no un comando
         assert!(!progs("echo $((reboot))").contains(&"reboot".to_string()));
         assert!(progs("echo $(( $(reboot) ))").contains(&"reboot".to_string()));
+    }
+
+    /// Lo que esta afuera de unas comillas, llaves o backticks para bash tiene que estar afuera
+    /// tambien aca: si no, un comando queda escondido como si fuera texto.
+    #[test]
+    fn reads_quotes_like_bash() {
+        for cmd in [
+            r#"echo "$'"; reboot; echo "'""#,
+            r"echo `echo \'; reboot; echo \'`",
+            r#"echo ${x:-"}"}; reboot #""#,
+            "cat <(true)#; reboot",
+            "[[ x == @($(reboot)) ]]",
+            "echo @(a|`reboot`)",
+            "[[ a || reboot ]]",
+            "[[ -n a && ! reboot ]]",
+            "[[ a =~ x|reboot ]]",
+            "[[ ; reboot; ? ]]",
+            "((reboot))",
+            r#"echo "${x:-'$(reboot)'}""#,
+            r#"echo ${x:-"'$(reboot)'"}"#,
+            "echo ${x:-<(reboot)}",
+            "echo $(( '$(reboot)' ))",
+            r#"echo "$(case x in a) reboot;; esac)""#,
+            r#"echo "$(case x in (a) echo;; *) reboot;; esac)""#,
+            "echo $(echo a # ' )\n reboot; echo ')",
+            "[[ a # '\n ]]; reboot #'",
+            r#"$"reboot""#,
+            r"echo $'\''; reboot; echo '",
+            "echo $$'a'; reboot; echo 'b'",
+        ] {
+            let seen = match parse(cmd) {
+                Err(_) => true,
+                Ok(c) => c.iter().any(|s| s.hidden.is_some() || s.program() == "reboot"),
+            };
+            assert!(seen, "hides a command: {cmd} -> {:?}", argvs(cmd));
+        }
+        // Donde cada shell lee otra cosa, no se analiza.
+        for cmd in [r#"echo "${x:-'}"; reboot; echo "'}""#, "cat 0<<X\nx\nX", "echo $['] '; reboot; echo ' ']"] {
+            assert!(parse(cmd).is_err(), "{cmd}");
+        }
+        assert_eq!(argvs(r"echo $'\x72m' $'-\162f'")[0], ["echo", "rm", "-rf"]);
+        // Lo comun se lee igual que antes.
+        assert_eq!(argvs(r#"echo "it's" 'a "b"' "${x:-it}" # reboot"#).len(), 1);
+        assert_eq!(progs("n=$(grep -c case f); echo $(echo esac)"), ["grep", "echo", "echo"]);
+        assert_eq!(progs("(( i++ )); (( n > 1 )) && ls"), ["((", "((", "ls"]);
+        assert_eq!(argvs("diff --a=x <(ls a) <(ls b)").last().unwrap(), &["diff", "--a=x", "<(...)", "<(...)"]);
+        assert_eq!(argvs(r#"sh -c "echo \"\$(ls)\"""#).len(), 3);
+        assert_eq!(argvs("ls\r\npwd\r\n"), [["ls"], ["pwd"]]);
+        assert!(suspicious_char("ls\r\npwd").is_none() && suspicious_char("echo a\r#; reboot").is_some());
     }
 
     #[test]

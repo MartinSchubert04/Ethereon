@@ -1245,6 +1245,7 @@ mod tests {
             // sintaxis de la shell
             "[ -f /etc/x ] && cat /etc/x",
             "[[ -n $HOME && -d /tmp ]] && echo ok",
+            "[[ $HOME =~ ^/(home|root)|/srv$ ]] && echo ok",
             "chk() { echo == $1; oc get ns $1; }; chk a; chk b",
             "n=5; echo $((n+45))",
             "s=$(date +%s); sleep 1; echo $(( $(date +%s) - s ))",

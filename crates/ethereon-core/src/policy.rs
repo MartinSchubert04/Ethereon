@@ -178,7 +178,7 @@ pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], default
                     return Verdict::Deny(format!("inspect host: {n}"));
                 }
                 // Una funcion de la misma linea: su cuerpo ya se reviso como cualquier comando.
-                if c.argv.is_empty() || c.func || intent::wrapper_ok(c) {
+                if c.argv.is_empty() || c.func || c.maybe || intent::wrapper_ok(c) {
                     continue;
                 }
                 if !own {
