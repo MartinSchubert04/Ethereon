@@ -18,6 +18,7 @@
 //! - `awk`: un programa que no corre comandos (`system()`, `| getline`) ni escribe (`print >`).
 //! - `git`: los subcomandos que leen (`log`, `status`, `ls-remote`, `branch` sin crear...).
 //! - `tmsh` (F5): `list` y `show`, tambien en `-c "cd /; list ..."`.
+//! - `sed`: sin `-i`, y con un script que se puede leer y no corre ni escribe nada.
 //! - `hostname`, `set`, `declare`/`export`, `unzip -l|-p`, `bash -n`: lo que no cambia nada.
 //! - La prueba de puerto `echo > /dev/tcp/HOST/PUERTO`: abre la conexion sin mandar nada.
 //!
@@ -25,6 +26,7 @@
 //! una API mal hecha puede cambiar algo. Por eso lo prohibido y las reglas `path:` se aplican
 //! antes, y `sudo` nunca cuenta como inspeccion.
 
+use crate::sed;
 use crate::shell::{Simple, Word, SHELLS};
 
 /// Envoltorios que no cambian lo que hace el comando de adentro.
@@ -83,6 +85,15 @@ pub fn special(c: &Simple) -> Option<Result<(), String>> {
         "set" => set_builtin(c),
         "declare" | "typeset" | "local" | "export" | "readonly" => declare(c),
         "unzip" => unzip(c),
+        // `e` ya queda oculto y `w` cuenta como una redireccion (`shell.rs`).
+        "sed" => {
+            let does = sed::read(c.args());
+            match does.unknown {
+                _ if does.in_place => Err("`sed -i` changes the file".into()),
+                Some(why) => Err(why),
+                None => Ok(()),
+            }
+        }
         "mount" => mount(c),
         // `python3 --version`: solo la version.
         _ if p.strip_prefix("python").is_some_and(|v| v.chars().all(|ch| ch.is_ascii_digit() || ch == '.')) => {

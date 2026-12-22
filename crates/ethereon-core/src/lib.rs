@@ -28,6 +28,7 @@ pub mod model;
 mod opts;
 pub mod policy;
 pub mod remote;
+mod sed;
 pub mod serial;
 pub mod shell;
 pub mod ssh;

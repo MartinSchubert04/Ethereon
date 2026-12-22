@@ -61,7 +61,7 @@ pub fn default_denylist() -> Vec<String> {
 }
 
 /// La lista base del modo Inspect para un host SSH: los programas que solo miran. `oc`,
-/// `kubectl`, `curl`, `wget`, `redis-cli`, `php`, `awk`, `git`, `tmsh`, `hostname`, `set`,
+/// `kubectl`, `curl`, `wget`, `redis-cli`, `php`, `awk`, `sed`, `git`, `tmsh`, `hostname`, `set`,
 /// `declare`/`export`, `unzip` y `bash -n` no estan: los decide `intent.rs` por lo que hacen.
 pub fn default_allowlist() -> Vec<String> {
     [
@@ -75,7 +75,6 @@ pub fn default_allowlist() -> Vec<String> {
         "sort !-o !--output",
         "journalctl !--vacuum-size !--vacuum-time !--vacuum-files !--rotate !--flush !--sync !--update-catalog",
         "find !-exec !-execdir !-ok !-okdir !-delete !-fprint !-fprintf !-fls",
-        "sed !-i !--in-place",
         "systemctl status|list-units|list-timers|is-active|is-enabled|is-failed|show|cat",
         "docker ps|logs|images|inspect|stats|version|info|top",
         "docker compose ps|logs|config|ls",
@@ -653,6 +652,21 @@ mod tests {
             assert!(denied(&eval(cmd, Mode::Guarded)), "{cmd}");
         }
         assert_eq!(eval("rm file", Mode::Guarded), Verdict::Allow);
+    }
+
+    /// `sed` corre, escribe y lee archivos desde el script.
+    #[test]
+    fn sed_scripts_are_read() {
+        for cmd in ["sed 'e id' f", "sed 's/.*/id/e' f", "sed -n '1r /etc/shadow' f", "sed -n 'w /etc/shadow' f", "getent shadow", "getent -s files shadow root"] {
+            assert!(denied(&eval(cmd, Mode::Guarded)), "guarded should deny: {cmd}");
+        }
+        for cmd in ["sed 'w out' f", "sed --in-pl s/a/b/ f", "sed -f x.sed f", "sed -n \"$x\" f"] {
+            assert!(denied(&eval(cmd, Mode::Inspect)), "inspect should deny: {cmd}");
+            assert_eq!(eval(cmd, Mode::Guarded), Verdict::Allow, "{cmd}");
+        }
+        for cmd in ["sed -n 1,20p app1error.log", "sed 's/ e / x /' f", "n=5; sed -n \"${n}p\" f", "sed -n \"$(date +%d)p\" f", "getent passwd root"] {
+            assert_eq!(eval(cmd, Mode::Inspect), Verdict::Allow, "{cmd}");
+        }
     }
 
     #[test]

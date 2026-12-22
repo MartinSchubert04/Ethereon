@@ -25,7 +25,10 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use crate::opts;
+use crate::{opts, sed};
+
+/// En `numtext`, una parte que recien se sabe al correr y puede ser cualquier cosa.
+pub(crate) const VAGUE: char = '\u{1}';
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Word {
@@ -42,8 +45,8 @@ pub struct Word {
     /// Corre lo que se ve, pero no cuenta como inspeccion (aritmetica con un valor de
     /// afuera, una variable que cambia que corre un programa); el motivo.
     pub note: Option<String>,
-    /// El texto con cada parte dinamica que seguro es un numero escrita `0`, y las otras `x`:
-    /// para saber si el valor es un numero.
+    /// El texto con cada parte dinamica que seguro es un numero escrita `0`, y las otras
+    /// `VAGUE`: para saber si el valor es un numero.
     pub(crate) numtext: String,
     /// Tiene, sin comillas, el valor de una variable conocida: la shell la parte en palabras.
     pub(crate) split: bool,
@@ -586,7 +589,7 @@ fn parse_into(s: &[char], out: &mut Out, depth: usize) -> Result<(), String> {
                 // Sustitucion de proceso <( ) / >( ): se analiza adentro.
                 let end = matching_paren(s, i + 2)?;
                 sub_parse(&s[i + 2..end], out, depth + 1)?;
-                cur.argv.push(Word { text: "<(...)".into(), numtext: "x".into(), dynamic: true, ..Default::default() });
+                cur.argv.push(Word { text: "<(...)".into(), numtext: VAGUE.into(), dynamic: true, ..Default::default() });
                 i = end + 1;
                 // Pegado a otra cosa sigue siendo la misma palabra (`<(x)#y` no es un comentario).
                 if i < n && !s[i].is_whitespace() && !is_op(s[i]) {
@@ -867,7 +870,7 @@ fn push_word(cur: &mut Simple, mut w: Word) {
     }
     if w.quoted {
         w.dynamic = true;
-        w.numtext = "x".into();
+        w.numtext = VAGUE.into();
         cur.argv.push(w);
         return;
     }
@@ -875,7 +878,7 @@ fn push_word(cur: &mut Simple, mut w: Word) {
     for piece in w.text.split([' ', '\t', '\n']).filter(|p| !p.is_empty()) {
         let mut p = Word {
             text: piece.into(),
-            numtext: if w.dynamic { "x".into() } else { piece.into() },
+            numtext: if w.dynamic { VAGUE.into() } else { piece.into() },
             dynamic: w.dynamic,
             glob: w.glob,
             expanded: true,
@@ -912,7 +915,7 @@ fn braces(w: &Word, bare: &[usize]) -> Option<Result<Vec<Word>, ()>> {
         let some = t.iter().any(|(c, _)| *c == SOME_NUMBER);
         let text: String = t.iter().map(|(c, _)| *c).collect();
         Word {
-            numtext: if w.dynamic { "x".into() } else { text.replace(SOME_NUMBER, "0") },
+            numtext: if w.dynamic { VAGUE.into() } else { text.replace(SOME_NUMBER, "0") },
             text: text.replace(SOME_NUMBER, "$n"),
             dynamic: w.dynamic || some,
             ..w.clone()
@@ -1358,7 +1361,7 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, 
                 return Ok(end + 1);
             }
             w.text.push_str("$(...)");
-            w.numtext.push(if num_cmd(&inner) { '0' } else { 'x' });
+            w.numtext.push(if num_cmd(&inner) { '0' } else { VAGUE });
             w.dynamic = true;
             Ok(end + 1)
         }
@@ -1432,7 +1435,7 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, 
             let num = (body.first() == Some(&'#') && name_end == body.len()) || (start == 0 && is_name && name_end == body.len() && out.num(&name));
             w.text.push('$');
             w.text.push_str(&text);
-            w.numtext.push(if num { '0' } else { 'x' });
+            w.numtext.push(if num { '0' } else { VAGUE });
             w.dynamic = true;
             Ok(j + 1)
         }
@@ -1449,14 +1452,14 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, 
             }
             w.text.push('$');
             w.text.push_str(&name);
-            w.numtext.push(if out.num(&name) { '0' } else { 'x' });
+            w.numtext.push(if out.num(&name) { '0' } else { VAGUE });
             w.dynamic = true;
             Ok(j)
         }
         c if c.is_ascii_digit() || "@*#?$!-".contains(c) => {
             w.text.push('$');
             w.text.push(c);
-            w.numtext.push(if "#?$!".contains(c) { '0' } else { 'x' });
+            w.numtext.push(if "#?$!".contains(c) { '0' } else { VAGUE });
             w.dynamic = true;
             Ok(i + 2)
         }
@@ -1465,7 +1468,7 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, 
             // ya decodificado, pero sigue sin contar como fijo (sh no lo entiende igual).
             let end = ansi_end(s, i + 2)?;
             w.text.push_str(&ansi_text(&s[i + 2..end - 1]));
-            w.numtext.push('x');
+            w.numtext.push(VAGUE);
             w.dynamic = true;
             w.quoted = true;
             Ok(end)
@@ -1705,7 +1708,7 @@ fn read_word(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(W
                     w.dynamic = true;
                 }
                 w.text.push_str(&pat);
-                w.numtext.push('x');
+                w.numtext.push(VAGUE);
                 w.glob = true;
                 i = end + 1;
             }
@@ -1765,7 +1768,7 @@ fn read_word(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(W
                                 subst(&mut w, &v, true);
                             } else {
                                 w.text.push_str("`...`");
-                                w.numtext.push('x');
+                                w.numtext.push(VAGUE);
                                 w.dynamic = true;
                             }
                         }
@@ -1788,7 +1791,7 @@ fn read_word(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(W
                     subst(&mut w, &v, false);
                 } else {
                     w.text.push_str("`...`");
-                    w.numtext.push('x');
+                    w.numtext.push(VAGUE);
                     w.dynamic = true;
                 }
             }
@@ -1953,7 +1956,7 @@ fn xargs_words(opts: &[Word], inner: &mut Simple, feed: Option<String>) {
         }
     }
     let feed = feed.filter(|_| !from_file);
-    let unknown = || Word { text: FROM_STDIN.into(), numtext: "x".into(), dynamic: true, ..Default::default() };
+    let unknown = || Word { text: FROM_STDIN.into(), numtext: VAGUE.into(), dynamic: true, ..Default::default() };
     let Some(place) = place.filter(|p| !p.is_empty()) else {
         match feed {
             Some(f) => inner.argv.extend(f.split_whitespace().map(|p| Word { text: p.into(), numtext: p.into(), quoted: true, ..Default::default() })),
@@ -1973,7 +1976,7 @@ fn xargs_words(opts: &[Word], inner: &mut Simple, feed: Option<String>) {
             None if shell => w.note = Some("what `xargs` reads ends up inside a shell script".into()),
             None => {
                 w.text = w.text.replace(&place, FROM_STDIN);
-                w.numtext = "x".into();
+                w.numtext = VAGUE.into();
                 w.dynamic = true;
             }
         }
@@ -2302,16 +2305,31 @@ fn expand(mut simple: Simple, out: &mut Out, depth: usize) -> Result<(), String>
         return Ok(());
     }
     if prog == "sed" {
-        // Comandos `e` (ejecuta) o `w`/`W`/`r`/`R` (escriben/leen archivos) en el script.
-        if args.iter().any(|a| {
-            let t = a.text.trim_start_matches('-');
-            (a.text.starts_with("-e") || a.text.starts_with("--expression") || !a.text.starts_with('-'))
-                && (t.contains(" e ") || t.ends_with("e") && t.len() <= 2 || t.contains("1e") || t.contains(";e") || t.contains("}e"))
-        }) {
+        let does = sed::read(&args);
+        // Un script que no se puede leer entero y parece tener un `e` tambien queda oculto.
+        let maybe = || {
+            args.iter().any(|a| {
+                let t = a.text.trim_start_matches('-');
+                (a.text.starts_with("-e") || a.text.starts_with("--expression") || !a.text.starts_with('-'))
+                    && (t.contains(" e ") || t.ends_with('e') && t.len() <= 2 || t.contains("1e") || t.contains(";e") || t.contains("}e"))
+            })
+        };
+        if does.exec || (does.unknown.is_some() && maybe()) {
             simple.hidden = Some("this sed script can run a command (`e`)".into());
+        }
+        // `w archivo` y `r archivo` son como `> archivo` y `< archivo`.
+        for (write, name) in does.files {
+            let target = Word { numtext: name.clone(), text: name, quoted: true, ..Default::default() };
+            simple.redirs.push(Redir { op: if write { ">" } else { "<" }.into(), target });
         }
         out.push(simple);
         return Ok(());
+    }
+    // `getent shadow` lee /etc/shadow: para las reglas de rutas es lo mismo que abrirlo.
+    if prog == "getent" {
+        for a in args.iter().filter(|a| matches!(a.text.as_str(), "shadow" | "gshadow")) {
+            simple.redirs.push(Redir { op: "<".into(), target: Word { text: format!("/etc/{}", a.text), ..Default::default() } });
+        }
     }
     // Ejecutores cuyas opciones son dificiles de separar, o que corren en OTRO host (ssh):
     // no se intenta analizar, se marca oculto.
