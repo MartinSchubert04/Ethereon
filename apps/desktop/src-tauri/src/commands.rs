@@ -188,6 +188,16 @@ fn valid_name(n: &str) -> R<()> {
     Ok(())
 }
 
+/// Que el nombre no lo tenga otro. `original` es el nombre que tenia lo que se edita; algo
+/// nuevo no tiene, y entonces cualquier coincidencia es un repetido (guardarlo pisaria al
+/// que ya estaba).
+fn name_free<'a>(what: &str, name: &str, original: Option<&str>, mut names: impl Iterator<Item = &'a String>) -> R<()> {
+    if original != Some(name) && names.any(|n| n == name) {
+        return Err(invalid(format!("a {what} named `{name}` already exists")));
+    }
+    Ok(())
+}
+
 /// Mueve un host a un grupo (o a ninguno) y a una posicion: delante de `before`, o al final
 /// del grupo. El orden de la lista es el que se ve en Hosts.
 #[tauri::command]
@@ -242,6 +252,7 @@ pub async fn host_save(s: State<'_, AppState>, host: Host, original: Option<Stri
         }
         host.alt_addrs = alts;
     }
+    let before = original.clone();
     let orig = original.unwrap_or_else(|| host.name.clone());
     // El puerto serie de la version anterior ya no sirve si cambio algo de la consola.
     let reopen = s.broker.read(|d| d.hosts.iter().find(|h| h.name == orig).is_some_and(|h| h.is_serial() && (h.transport != host.transport || h.serial != host.serial)))?;
@@ -249,9 +260,7 @@ pub async fn host_save(s: State<'_, AppState>, host: Host, original: Option<Stri
         if !host.is_serial() && d.user_of(&host).is_empty() {
             return Err(invalid("type a user, or pick a credential that has one"));
         }
-        if host.name != orig && d.hosts.iter().any(|h| h.name == host.name) {
-            return Err(invalid(format!("a host named `{}` already exists", host.name)));
-        }
+        name_free("host", &host.name, before.as_deref(), d.hosts.iter().map(|h| &h.name))?;
         if !host.credential.is_empty() && !d.credentials.iter().any(|c| c.id == host.credential) {
             return Err(invalid(format!("credential `{}` does not exist", host.credential)));
         }
@@ -391,9 +400,7 @@ pub async fn cred_save(s: State<'_, AppState>, cred: CredInput) -> R<()> {
     valid_name(&id)?;
     s.broker.write(|d| {
         let orig = cred.original.clone().unwrap_or_else(|| id.clone());
-        if id != orig && d.credentials.iter().any(|c| c.id == id) {
-            return Err(invalid(format!("a credential `{id}` already exists")));
-        }
+        name_free("credential", &id, cred.original.as_deref(), d.credentials.iter().map(|c| &c.id))?;
         let existing = d.credentials.iter().position(|c| c.id == orig);
         let mut c = match existing {
             Some(i) => d.credentials[i].clone(),
@@ -469,13 +476,13 @@ pub async fn cred_delete(s: State<'_, AppState>, id: String) -> R<()> {
 
 #[tauri::command]
 pub fn group_save(s: State<AppState>, group: Group, original: Option<String>) -> R<()> {
-    valid_name(group.name.trim())?;
+    let mut group = group;
+    group.name = group.name.trim().to_string();
+    valid_name(&group.name)?;
     s.broker.write(|d| {
+        name_free("group", &group.name, original.as_deref(), d.groups.iter().map(|g| &g.name))?;
         let orig = original.unwrap_or_else(|| group.name.clone());
         if group.name != orig {
-            if d.groups.iter().any(|g| g.name == group.name) {
-                return Err(invalid("that group already exists"));
-            }
             for h in d.hosts.iter_mut().filter(|h| h.group.as_deref() == Some(&orig)) {
                 h.group = Some(group.name.clone());
             }
@@ -815,4 +822,22 @@ pub async fn update_check(app: tauri::AppHandle) -> Result<Option<String>, Strin
 #[tauri::command]
 pub async fn update_now(app: tauri::AppHandle) {
     crate::updater::update_now(&app).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_item_never_replaces_one_with_the_same_name() {
+        let names = ["web".to_string(), "db".to_string()];
+        let free = |name: &str, original: Option<&str>| name_free("host", name, original, names.iter());
+        // Nuevo: con un nombre que ya esta, no.
+        assert_eq!(free("web", None).unwrap_err().to_string(), invalid("a host named `web` already exists").to_string());
+        assert!(free("api", None).is_ok());
+        // Editar: guardar con el mismo nombre o uno libre, si; con el de otro, no.
+        assert!(free("web", Some("web")).is_ok());
+        assert!(free("api", Some("web")).is_ok());
+        assert!(free("db", Some("web")).is_err());
+    }
 }
