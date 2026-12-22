@@ -1510,7 +1510,7 @@ impl Broker {
         })
         .await
         .map_err(|e| Error::Invalid(e.to_string()))?;
-        let got = match res {
+        let mut got = match res {
             Ok(g) => g,
             Err(e) => {
                 self.conn_log(&h.name)(format!("Console failed: {e}"));
@@ -1527,9 +1527,17 @@ impl Broker {
         if !conn.in_use() {
             self.notifier.event("console", serde_json::json!({ "host": h.name }));
         }
-        let text = serial::console_text(&got.data);
+        // El agente elige desde donde lee: se enmascara con lo que venia antes, y el principio de
+        // un secreto que todavia esta llegando queda para la proxima lectura.
         let masker = self.masker()?;
-        let (output, masked) = masker.mask(&text);
+        let start = got.cursor - got.data.len() as u64;
+        let hold = masker.partial_tail(&got.data);
+        got.data.truncate(got.data.len() - hold);
+        got.cursor -= hold as u64;
+        let mut all = conn.before(start, SCREEN);
+        let before = serial::console_text(&all);
+        all.extend_from_slice(&got.data);
+        let (output, masked) = if got.data.is_empty() { Default::default() } else { masker.mask_after(&before, &serial::console_text(&all)) };
         entry.duration_ms = Some(started.elapsed().as_millis() as u64);
         entry.output_sha256 = audit::sha256_hex(&got.data);
         entry.masked = masked;
@@ -1691,8 +1699,10 @@ impl Broker {
             all.extend_from_slice(&out.stderr);
             audit::sha256_hex(&all)
         };
-        let (stdout, n1) = masker.mask(&String::from_utf8_lossy(&out.stdout));
-        let (stderr, n2) = masker.mask(&String::from_utf8_lossy(&out.stderr));
+        // Cortada en el limite, la salida puede terminar en medio de un secreto.
+        let whole = |b: &[u8]| String::from_utf8_lossy(&b[..b.len() - if out.truncated { masker.partial_tail(b) } else { 0 }]).into_owned();
+        let (stdout, n1) = masker.mask(&whole(&out.stdout));
+        let (stderr, n2) = masker.mask(&whole(&out.stderr));
         let joined = format!("{stdout}{}{stderr}", if stderr.is_empty() { "" } else { "\n--- stderr ---\n" });
         Ok((
             RunResult {
@@ -2597,6 +2607,18 @@ mod tests {
         assert!(screen.output.contains("Username:") && screen.output.contains("BOOT="), "{screen:?}");
         let none = b.agent_console(&ctx, "sw", None, Some(r.cursor), None, "").await.unwrap();
         assert_eq!(none.output, "");
+        // Empezar a leer en medio de un secreto, o cuando todavia no llego entero, no lo muestra.
+        link.push(b"\r\nkey s3cre");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let half = b.agent_console(&ctx, "sw", None, Some(r.cursor), None, "").await.unwrap();
+        assert_eq!(half.output.trim(), "key");
+        link.push(b"t-pass\r\nswitch: ");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for at in [half.cursor, half.cursor + 3, half.cursor + 6] {
+            let rest = b.agent_console(&ctx, "sw", None, Some(at), None, "").await.unwrap();
+            assert!(rest.output.contains("***\nswitch:") && !rest.output.contains("pass"), "{rest:?}");
+        }
+        let r = b.agent_console(&ctx, "sw", None, None, None, "").await.unwrap();
         // Lo que escribe la persona en su terminal tambien lo ve el agente, con el cursor.
         link.push(b"\r\nswitch: boot\r\n");
         let seen = b.agent_console(&ctx, "sw", None, Some(r.cursor), Some(1500), "").await.unwrap();

@@ -425,6 +425,14 @@ impl Conn {
         Since { data, cursor: end, skipped }
     }
 
+    /// Hasta `max` bytes de lo que llego justo antes de `pos` (lo que siga guardado).
+    pub fn before(&self, pos: u64, max: usize) -> Vec<u8> {
+        let h = self.history.lock().unwrap();
+        let to = pos.clamp(h.start, h.end());
+        let from = to.saturating_sub(max as u64).max(h.start);
+        h.buf.iter().skip((from - h.start) as usize).take((to - from) as usize).copied().collect()
+    }
+
     /// Manda un Break (la linea en 0 durante `dur`). Se turna con las escrituras.
     pub fn send_break(&self, dur: Duration) -> io::Result<()> {
         if self.is_closed() {

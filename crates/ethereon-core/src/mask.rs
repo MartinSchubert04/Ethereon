@@ -16,6 +16,9 @@ use zeroize::Zeroizing;
 use crate::model::VaultData;
 
 pub const MASK: &str = "***";
+/// Desde cuantos caracteres el principio de un secreto cuenta como tal (menos coincidiria con
+/// cualquier cosa).
+const PARTIAL: usize = 4;
 
 pub struct Masker {
     /// Ordenados de mas largo a mas corto: un secreto que contiene a otro se tapa entero.
@@ -64,6 +67,37 @@ impl Masker {
         }
         let (out, n) = mask_patterns(&out);
         (out, hits + n)
+    }
+
+    /// Enmascara `new` sabiendo lo que venia antes: un secreto que empieza en `before` y termina
+    /// en `new` se tapa igual (quien lee por partes elige donde cortar). Devuelve solo lo nuevo;
+    /// si lo nuevo cambia una linea que ya se habia visto, esa linea entera.
+    pub fn mask_after(&self, before: &str, all: &str) -> (String, usize) {
+        let (old, n_old) = self.mask(before);
+        let (full, n) = self.mask(all);
+        // `Username: ` pierde el espacio del final cuando termina la linea: no es un cambio.
+        let new = match full.strip_prefix(old.as_str()).or_else(|| full.strip_prefix(old.trim_end_matches(' '))) {
+            Some(new) => new.to_string(),
+            None => {
+                let same = old.bytes().zip(full.bytes()).take_while(|(a, b)| a == b).count();
+                let line = full.as_bytes()[..same].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+                full[line..].to_string()
+            }
+        };
+        (new, n.saturating_sub(n_old))
+    }
+
+    /// Cuantos bytes del final de `data` son el principio de un secreto que todavia no llego
+    /// entero (o que quedo cortado): sueltos no se reconocen, asi que no se muestran.
+    pub fn partial_tail(&self, data: &[u8]) -> usize {
+        self.secrets
+            .iter()
+            .filter_map(|s| {
+                let s = s.as_bytes();
+                (PARTIAL..s.len()).rev().find(|&n| data.ends_with(&s[..n]))
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     /// Cuantas veces aparece un secreto del vault (tal cual o en base64) en `data`. Sobre
@@ -175,6 +209,21 @@ mod tests {
         // `echo secreto | base64` le suma un salto de linea.
         let b64 = B64.encode("hunter2-very-secret\n");
         assert_eq!(m.mask(&b64).0, MASK);
+    }
+
+    #[test]
+    fn a_secret_cut_in_two_reads_is_still_masked() {
+        let mut v = VaultData::default();
+        v.credentials.push(cred("hunter2-very-secret"));
+        let m = Masker::from_vault(&v);
+        let after = |a: &str, b: &str| m.mask_after(a, &format!("{a}{b}")).0;
+        assert_eq!(after("pw hunter2-ve", "ry-secret\nok"), "pw ***\nok");
+        assert_eq!(after("one\ntwo ", "three\n"), "three\n");
+        assert_eq!(after("a hunter2-very-secret b", " c"), " c");
+        // Lo que llego hasta ahora es el principio del secreto: se guarda.
+        assert_eq!(m.partial_tail(b"pw hunter2-ve"), 10);
+        assert_eq!(m.partial_tail(b"pw hunter2-very-secret"), 0);
+        assert_eq!(m.partial_tail(b"the hun"), 0);
     }
 
     #[test]
