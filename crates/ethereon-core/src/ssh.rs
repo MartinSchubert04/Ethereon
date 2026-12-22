@@ -389,6 +389,11 @@ pub struct ExecResult {
     pub timed_out: bool,
 }
 
+/// Cuanto se espera a que una conexion ya abierta acepte un comando.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Lo menos que tiene que mandar un comando para cortarlo por escribir sin parar.
+const FLOOD: usize = 64 << 20;
+
 /// Corre `command` en el destino. `stdin` (la contrasena de sudo) se escribe por la
 /// entrada estandar y despues se cierra: nunca va en la linea de comando.
 pub async fn exec(
@@ -399,7 +404,9 @@ pub async fn exec(
     max_bytes: usize,
 ) -> Result<ExecResult, russh::Error> {
     conn.touch();
-    let mut ch = conn.target().channel_open_session().await?;
+    // Una conexion que se corto sin avisar no contesta: se da por caida enseguida, y como el
+    // comando todavia no salio, quien llama puede probar con una nueva.
+    let mut ch = tokio::time::timeout(OPEN_TIMEOUT, conn.target().channel_open_session()).await.map_err(|_| russh::Error::ConnectionTimeout)??;
     ch.exec(true, command).await?;
     // Desde aca el comando pudo haber arrancado: si la conexion se cae no es un error que
     // quien llama reintente (correria dos veces), sino un comando sin codigo de salida.
@@ -410,6 +417,7 @@ pub async fn exec(
     let _ = ch.eof().await;
 
     let mut r = ExecResult::default();
+    let mut got = 0;
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let msg = match tokio::time::timeout_at(deadline, ch.wait()).await {
@@ -420,6 +428,9 @@ pub async fn exec(
                 break;
             }
         };
+        if let Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) = &msg {
+            got += data.len();
+        }
         match msg {
             Some(ChannelMsg::Data { data }) => push(&mut r.stdout, &data, max_bytes, &mut r.truncated),
             Some(ChannelMsg::ExtendedData { data, .. }) => push(&mut r.stderr, &data, max_bytes, &mut r.truncated),
@@ -428,8 +439,9 @@ pub async fn exec(
             Some(ChannelMsg::Close) | None => break,
             Some(_) => {}
         }
-        // Mucho mas de lo que se va a devolver: no tiene sentido seguir bajando.
-        if r.stdout.len() + r.stderr.len() >= max_bytes * 2 && r.truncated {
+        // Mucho mas de lo que se va a devolver: no tiene sentido seguir bajando. El tope es alto
+        // porque cerrar corta el comando, y una instalacion que escribe mucho tiene que terminar.
+        if got >= max_bytes.saturating_mul(2).max(FLOOD) && r.truncated {
             let _ = ch.close().await;
             break;
         }

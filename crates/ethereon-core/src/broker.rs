@@ -330,7 +330,12 @@ pub struct Broker {
     dir: PathBuf,
     open: Mutex<Option<Open>>,
     audit: Audit,
-    pool: tokio::sync::Mutex<HashMap<String, Arc<Conn>>>,
+    pool: Mutex<HashMap<String, Arc<Conn>>>,
+    /// Quien esta conectando a cada host: los demas esperan esa misma conexion, y un host que no
+    /// responde no hace esperar a los otros.
+    dialing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Sube cada vez que las conexiones abiertas dejan de valer (`drop_connections`, `lock`).
+    pool_turn: AtomicUsize,
     /// Puertos serie abiertos, por host. Uno solo por puerto: lo comparten la terminal y
     /// el agente.
     serial_pool: Mutex<HashMap<String, Arc<serial::Conn>>>,
@@ -443,6 +448,8 @@ impl Broker {
             dir,
             open: Mutex::new(None),
             pool: Default::default(),
+            dialing: Default::default(),
+            pool_turn: AtomicUsize::new(0),
             serial_pool: Default::default(),
             approvals: Default::default(),
             inspect_windows: Default::default(),
@@ -563,7 +570,7 @@ impl Broker {
         let was = self.open.lock().unwrap().take().is_some();
         *self.reveal_until.lock().unwrap() = None;
         self.locks.fetch_add(1, Ordering::SeqCst);
-        self.pool.lock().await.clear();
+        self.forget_connections();
         self.close_serial(|_| true);
         for (_, p) in self.approvals.lock().unwrap().drain() {
             let _ = p.tx.send(Decision::Reject { note: Some("the vault was locked".into()) });
@@ -658,8 +665,33 @@ impl Broker {
         self.locks.load(Ordering::SeqCst)
     }
 
+    fn forget_connections(&self) {
+        let mut pool = self.pool.lock().unwrap();
+        self.pool_turn.fetch_add(1, Ordering::SeqCst);
+        pool.clear();
+    }
+
+    /// La conexion guardada de un host, si sigue viva.
+    fn pooled(&self, name: &str) -> Option<Arc<Conn>> {
+        let mut pool = self.pool.lock().unwrap();
+        let c = pool.get(name)?;
+        if c.is_closed() {
+            pool.remove(name);
+            return None;
+        }
+        Some(c.clone())
+    }
+
+    /// Saca `conn` del pool porque fallo; si otro pedido ya puso una nueva, esa se queda.
+    fn discard(&self, name: &str, conn: &Arc<Conn>) {
+        let mut pool = self.pool.lock().unwrap();
+        if pool.get(name).is_some_and(|c| Arc::ptr_eq(c, conn)) {
+            pool.remove(name);
+        }
+    }
+
     pub async fn drop_connections(&self) {
-        self.pool.lock().await.clear();
+        self.forget_connections();
         // Un puerto serie es exclusivo: si una terminal lo esta usando, se queda; si no,
         // se suelta para que la proxima conexion lo abra con los datos nuevos.
         self.close_serial(|c| !c.in_use());
@@ -1180,13 +1212,15 @@ impl Broker {
         if h.is_serial() {
             return Err(Error::Invalid(format!("`{}` is a serial console: it has no SSH connection", h.name)));
         }
-        let mut pool = self.pool.lock().await;
-        if let Some(c) = pool.get(&h.name) {
-            if !c.is_closed() {
-                return Ok(c.clone());
-            }
-            pool.remove(&h.name);
+        if let Some(c) = self.pooled(&h.name) {
+            return Ok(c);
         }
+        let turn = self.dialing.lock().unwrap().entry(h.name.clone()).or_default().clone();
+        let _one = turn.lock().await;
+        if let Some(c) = self.pooled(&h.name) {
+            return Ok(c);
+        }
+        let (locks, valid) = (self.lock_count(), self.pool_turn.load(Ordering::SeqCst));
         let hops = self.hops(h)?;
         let log = self.conn_log(&h.name);
         let conn = match ssh::connect(&hops, &log).await {
@@ -1199,7 +1233,15 @@ impl Broker {
                 return Err(e.into());
             }
         };
-        pool.insert(h.name.clone(), conn.clone());
+        // Se bloqueo mientras conectaba: esta conexion no sirve para nada.
+        if self.lock_count() != locks {
+            return Err(Error::Locked);
+        }
+        let mut pool = self.pool.lock().unwrap();
+        // Si en el medio se edito algo, sirve para este pedido pero no se guarda.
+        if self.pool_turn.load(Ordering::SeqCst) == valid {
+            pool.insert(h.name.clone(), conn.clone());
+        }
         Ok(conn)
     }
 
@@ -1716,7 +1758,7 @@ impl Broker {
                 Ok(o) => break o,
                 // La conexion guardada se cayo: una vez mas con una nueva.
                 Err(_) if attempt == 0 => {
-                    self.pool.lock().await.remove(&h.name);
+                    self.discard(&h.name, &conn);
                     attempt += 1;
                 }
                 Err(e) => {
@@ -1849,10 +1891,10 @@ impl Broker {
         let mut attempt = 0;
         loop {
             let conn = self.connection(h).await.map_err(|e| self.agent_conn_err(h, e))?;
-            match files::Sftp::open(conn).await {
+            match files::Sftp::open(conn.clone()).await {
                 Ok(s) => return Ok(s),
                 Err(_) if attempt == 0 => {
-                    self.pool.lock().await.remove(&h.name);
+                    self.discard(&h.name, &conn);
                     attempt += 1;
                 }
                 Err(e) => {
@@ -2144,7 +2186,7 @@ impl Broker {
                 }
             }
             let idle = Duration::from_secs(s.keep_alive_minutes.max(1) * 60);
-            self.pool.lock().await.retain(|_, c| !c.is_closed() && c.last_used.lock().unwrap().elapsed() < idle);
+            self.pool.lock().unwrap().retain(|_, c| !c.is_closed() && c.last_used.lock().unwrap().elapsed() < idle);
             // Un puerto serie con una terminal abierta no esta sin uso.
             self.close_serial(|c| c.is_closed() || (!c.in_use() && c.last_used.lock().unwrap().elapsed() >= idle));
         }
@@ -2370,6 +2412,51 @@ mod tests {
         }
         let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
         assert_eq!(log.matches("restore the vault from the copy of").count(), 2);
+    }
+
+    fn cred(id: &str, secret: &str) -> Credential {
+        Credential {
+            id: id.into(),
+            kind: CredentialKind::Password,
+            username: String::new(),
+            secret: secret.into(),
+            passphrase: String::new(),
+            certificate: String::new(),
+            note: String::new(),
+        }
+    }
+
+    fn ssh_host(name: &str, port: u16) -> Host {
+        Host { name: name.into(), hostname: "127.0.0.1".into(), port, user: "x".into(), credential: "pw".into(), ..Default::default() }
+    }
+
+    /// Un host que acepta y no contesta no frena a los demas ni al bloqueo, y si se bloqueo
+    /// mientras conectaba, esa conexion no se usa.
+    #[tokio::test]
+    async fn a_silent_host_holds_nobody_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Broker::new(dir.path().to_path_buf(), Arc::new(Quiet));
+        b.create("tester-pass-123").unwrap();
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow = ssh_host("slow", silent.local_addr().unwrap().port());
+        // Un puerto que se cierra enseguida: ese host falla rapido.
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast = ssh_host("fast", gone.local_addr().unwrap().port());
+        drop(gone);
+        b.write(|d| {
+            d.credentials.push(cred("pw", "clave-de-prueba"));
+            d.hosts.extend([slow.clone(), fast.clone()]);
+            Ok(())
+        })
+        .unwrap();
+        let (b2, s2) = (b.clone(), slow.clone());
+        let waiting = tokio::spawn(async move { b2.connection(&s2).await.map(|_| ()) });
+        let _held = tokio::time::timeout(Duration::from_secs(5), silent.accept()).await.expect("no se conecto").unwrap();
+        let quick = Duration::from_secs(5);
+        assert!(tokio::time::timeout(quick, b.connection(&fast)).await.expect("espero al otro host").is_err());
+        tokio::time::timeout(quick, b.lock()).await.expect("el bloqueo espero al host");
+        assert!(!b.is_unlocked() && !waiting.is_finished());
+        waiting.abort();
     }
 
     /// Un switch por consola serial, con login y `enable`: el agente corre un comando de solo
