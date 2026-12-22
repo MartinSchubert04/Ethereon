@@ -2069,7 +2069,7 @@ impl Broker {
                 sftp
             }
         };
-        timed(tokio::time::Instant::now() + timeout, transfer::write_replace(sftp.session(), &plan, &data)).await?;
+        timed(tokio::time::Instant::now() + timeout, transfer::write_replace(&sftp, &plan, &data)).await?;
         if plan.exists {
             entry.detail = [entry.detail.as_str(), "replaced the existing file"].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("; ");
         }

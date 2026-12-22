@@ -443,6 +443,8 @@ pub struct UploadPlan {
     pub exists: bool,
     /// Permisos del que se reemplaza, para dejarle los mismos al nuevo.
     pub permissions: Option<u32>,
+    /// Usuario y grupo del que habia.
+    pub owner: Option<(u32, u32)>,
 }
 
 pub async fn plan_upload(s: &SftpSession, abs: &str) -> Result<UploadPlan> {
@@ -452,17 +454,17 @@ pub async fn plan_upload(s: &SftpSession, abs: &str) -> Result<UploadPlan> {
         other => other,
     })?;
     let real = crate::files::rjoin(&dir, name);
-    let (exists, permissions) = match s.symlink_metadata(&real).await {
+    let (exists, permissions, owner) = match s.symlink_metadata(&real).await {
         Ok(m) if m.file_type().is_symlink() => {
             return Err(Error::Invalid("the target is a symbolic link: write to the real file instead".into()));
         }
         Ok(m) if m.is_dir() => return Err(Error::Invalid("the target is a folder: give the full path of the file".into())),
         Ok(m) if !m.file_type().is_file() => return Err(Error::Invalid("the target is not a regular file".into())),
-        Ok(m) => (true, m.permissions),
-        Err(SftpError::Status(st)) if st.status_code == StatusCode::NoSuchFile => (false, None),
+        Ok(m) => (true, m.permissions, m.uid.zip(m.gid)),
+        Err(SftpError::Status(st)) if st.status_code == StatusCode::NoSuchFile => (false, None, None),
         Err(e) => return Err(sftp_error(e)),
     };
-    Ok(UploadPlan { real, dir, name: name.to_string(), exists, permissions })
+    Ok(UploadPlan { real, dir, name: name.to_string(), exists, permissions, owner })
 }
 
 /// Para subir: el home, la ruta pedida ya normalizada y donde quedaria. El error de
@@ -476,25 +478,39 @@ pub async fn locate_upload(s: &SftpSession, path: &str) -> Result<(String, Strin
 }
 
 /// Escribe en un temporal de la misma carpeta y lo pone en el lugar del destino. Nunca
-/// se escribe a traves del archivo existente (ni de un enlace duro a otro lado).
-pub async fn write_replace(s: &SftpSession, plan: &UploadPlan, data: &[u8]) -> Result<()> {
+/// se escribe a traves del archivo existente (ni de un enlace duro a otro lado), y el de antes
+/// no se pierde aunque se corte en el medio (`Sftp::replace`).
+pub async fn write_replace(sftp: &crate::files::Sftp, plan: &UploadPlan, data: &[u8]) -> Result<()> {
+    let s = sftp.session();
     let tmp = crate::files::rjoin(&plan.dir, &format!(".{}.ethereon-{}", plan.name, hex::encode(crate::vault::random::<4>())));
     let res: Result<()> = async {
-        let mut f = s
-            .open_with_flags(&tmp, OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE)
-            .await
-            .map_err(sftp_error)?;
+        let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+        // Al reemplazar, solo para el dueño hasta tener los permisos del de antes.
+        let attrs = FileAttributes { permissions: plan.permissions.map(|_| 0o600), ..FileAttributes::empty() };
+        let mut f = s.open_with_flags_and_attributes(&tmp, flags, attrs).await.map_err(sftp_error)?;
         f.write_all(data).await.map_err(|_| Error::Invalid("could not write the file on the host".into()))?;
         f.shutdown().await.map_err(|_| Error::Invalid("could not write the file on the host".into()))?;
         drop(f);
+        if let Some((uid, gid)) = plan.owner {
+            // Solo puede quien entra como root; los demas quedan como dueños del nuevo.
+            let _ = s.set_metadata(&tmp, FileAttributes { uid: Some(uid), gid: Some(gid), ..FileAttributes::empty() }).await;
+        }
         if let Some(p) = plan.permissions {
-            let attrs = FileAttributes { permissions: Some(p & 0o7777), ..FileAttributes::empty() };
-            let _ = s.set_metadata(&tmp, attrs).await;
+            let want = p & 0o7777;
+            let attrs = FileAttributes { permissions: Some(want), ..FileAttributes::empty() };
+            if let Err(e) = s.set_metadata(&tmp, attrs).await {
+                // Un archivo que no leia cualquiera no puede quedar abierto (ni al reves) sin decirlo.
+                let now = s.metadata(&tmp).await.ok().and_then(|m| m.permissions).map(|p| p & 0o7777);
+                if now.is_some_and(|n| n != want) {
+                    return Err(sftp_error(e));
+                }
+            }
         }
         if plan.exists {
-            s.remove_file(&plan.real).await.map_err(sftp_error)?;
+            sftp.replace(&tmp, &plan.real).await.map_err(sftp_error)
+        } else {
+            s.rename(&tmp, &plan.real).await.map_err(sftp_error)
         }
-        s.rename(&tmp, &plan.real).await.map_err(sftp_error)
     }
     .await;
     if res.is_err() {

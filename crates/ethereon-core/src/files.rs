@@ -7,8 +7,9 @@
 //! progreso por un callback y se pueden cancelar con un flag. Van en las cuatro
 //! direcciones: subir, bajar, de un servidor a otro y dentro de esta PC.
 
-use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::client::{RawSftpSession, SftpSession};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,6 +103,22 @@ pub fn local_name(name: &str) -> Result<String> {
 pub struct Sftp {
     conn: Arc<Conn>,
     s: SftpSession,
+    /// Para reemplazar de una vez (ver `posix`): se abre la primera vez que hace falta.
+    posix: tokio::sync::OnceCell<Option<RawSftpSession>>,
+}
+
+/// Renombrar pisando el destino en un solo paso, como `rename(2)`: el `rename` comun de SFTP
+/// falla si el destino existe.
+const POSIX_RENAME: &str = "posix-rename@openssh.com";
+
+/// Los datos del pedido `posix-rename`: las dos rutas, cada una con su largo adelante.
+fn rename_request(from: &str, to: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + from.len() + to.len());
+    for p in [from, to] {
+        out.extend_from_slice(&(p.len() as u32).to_be_bytes());
+        out.extend_from_slice(p.as_bytes());
+    }
+    out
 }
 
 impl Sftp {
@@ -112,7 +129,7 @@ impl Sftp {
         let s = SftpSession::new(ch.into_stream()).await.map_err(|e| {
             sftp_err(format!("{e}. Is the SFTP subsystem enabled on the server?"))
         })?;
-        Ok(Self { conn, s })
+        Ok(Self { conn, s, posix: Default::default() })
     }
 
     pub fn is_closed(&self) -> bool {
@@ -123,6 +140,40 @@ impl Sftp {
     pub fn session(&self) -> &SftpSession {
         self.conn.touch();
         &self.s
+    }
+
+    /// Un canal aparte para `posix-rename`, si el servidor lo ofrece (OpenSSH si): `SftpSession`
+    /// no deja mandar extensiones. Sin canal o sin la extension, `None`.
+    async fn posix(&self) -> Option<&RawSftpSession> {
+        let open = async {
+            let ch = self.conn.target().channel_open_session().await.ok()?;
+            ch.request_subsystem(true, "sftp").await.ok()?;
+            let raw = RawSftpSession::new(ch.into_stream());
+            let v = raw.init().await.ok()?;
+            (v.extensions.get(POSIX_RENAME).map(String::as_str) == Some("1")).then_some(raw)
+        };
+        self.posix.get_or_init(|| open).await.as_ref()
+    }
+
+    /// Pone `tmp` en el lugar de `real`, que ya existe. En ningun momento se pierde el de antes:
+    /// de una vez si el servidor puede; si no, el de antes se corre a un lado, y vuelve si el
+    /// nuevo no se pudo poner. Con un corte justo en el medio queda como `<tmp>.old`.
+    pub async fn replace(&self, tmp: &str, real: &str) -> std::result::Result<(), SftpError> {
+        if let Some(raw) = self.posix().await {
+            match raw.extended(POSIX_RENAME, rename_request(tmp, real)).await? {
+                Packet::Status(st) if st.status_code == StatusCode::Ok => return Ok(()),
+                Packet::Status(st) if st.status_code != StatusCode::OpUnsupported => return Err(SftpError::Status(st)),
+                _ => {}
+            }
+        }
+        let old = format!("{tmp}.old");
+        self.s.rename(real, &old).await?;
+        if let Err(e) = self.s.rename(tmp, real).await {
+            let _ = self.s.rename(&old, real).await;
+            return Err(e);
+        }
+        let _ = self.s.remove_file(&old).await;
+        Ok(())
     }
 
     pub async fn home(&self) -> Result<String> {
@@ -547,6 +598,11 @@ mod tests {
         assert_eq!(rjoin("/", "etc"), "/etc");
         assert_eq!(rname("/var/log/"), "log");
         assert_eq!(rname("file.txt"), "file.txt");
+    }
+
+    #[test]
+    fn rename_request_has_both_paths() {
+        assert_eq!(rename_request("/a", "/ñ"), b"\0\0\0\x02/a\0\0\0\x03/\xc3\xb1");
     }
 
     #[test]

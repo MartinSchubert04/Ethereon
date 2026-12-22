@@ -489,6 +489,67 @@ async fn paste_image() {
     assert!(sftp.paste_file(dir.path()).await.is_err(), "una carpeta no se sube");
 }
 
+/// Un host del fixture en esta PC: el bastion (2222) o el viejo (2223).
+async fn local_host(b: &Broker, port: u16) -> Host {
+    let key = std::fs::read_to_string(std::env::var("ETHEREON_TEST_KEY").expect("ETHEREON_TEST_KEY")).unwrap();
+    let host = Host {
+        name: format!("h{port}"),
+        hostname: "127.0.0.1".into(),
+        port,
+        user: "tester".into(),
+        credential: "k".into(),
+        ..Default::default()
+    };
+    b.write(|d| {
+        d.credentials.retain(|c| c.id != "k");
+        d.credentials.push(cred("k", CredentialKind::PrivateKey, &key));
+        d.hosts.push(host.clone());
+        Ok(())
+    })
+    .unwrap();
+    trust_all(b, &host.name).await;
+    host
+}
+
+/// Reemplazar un archivo del servidor, con el paso atomico de OpenSSH y sin el (el servidor viejo
+/// no lo ofrece): queda el nuevo con los permisos del de antes y nada mas en la carpeta; y si el
+/// nuevo no se puede poner, el de antes sigue.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita los contenedores de tests/ssh-fixture"]
+async fn replace_never_loses_the_old_file() {
+    use ethereon_core::transfer;
+    let dir = tempfile::tempdir().unwrap();
+    let b = Broker::new(dir.path().to_path_buf(), Arc::new(Quiet));
+    b.create("master-password-1").unwrap();
+    for port in [2222, 2223] {
+        let host = local_host(&b, port).await;
+        let conn = b.connection(&host).await.unwrap();
+        let sh = |cmd: &'static str| {
+            let conn = conn.clone();
+            async move {
+                let r = ethereon_core::ssh::exec(&conn, cmd, None, std::time::Duration::from_secs(20), 1 << 20).await.unwrap();
+                String::from_utf8_lossy(&r.stdout).to_string()
+            }
+        };
+        sh("rm -rf rep; mkdir rep; echo old > rep/a.conf; chmod 640 rep/a.conf").await;
+        let sftp = ethereon_core::files::Sftp::open(conn.clone()).await.unwrap();
+        // El fixture es lo que dice ser: el comun falla si el destino existe.
+        sh("echo x > rep/x; echo y > rep/y").await;
+        assert!(sftp.session().rename("rep/x", "rep/y").await.is_err());
+        sh("rm rep/x rep/y").await;
+
+        let (_, _, plan) = transfer::locate_upload(sftp.session(), "rep/a.conf").await.unwrap();
+        let plan = plan.unwrap();
+        transfer::write_replace(&sftp, &plan, b"new\n").await.unwrap();
+        assert_eq!(sh("cat rep/a.conf; stat -c %a rep/a.conf; ls -A rep").await, "new\n640\na.conf\n", "{port}");
+
+        // El temporal desaparece antes de ponerlo: falla, y el de antes esta como estaba.
+        assert!(sftp.replace("rep/gone", "rep/a.conf").await.is_err());
+        assert_eq!(sh("cat rep/a.conf; ls -A rep").await, "new\na.conf\n", "{port}");
+        sh("rm -rf rep").await;
+    }
+}
+
 /// Un servidor que solo acepta los intercambios de claves de un F5 (ECDH NIST y los de
 /// SHA-1, en el puerto 2223 del fixture): se conecta con ecdh-sha2-nistp256.
 #[tokio::test(flavor = "multi_thread")]
