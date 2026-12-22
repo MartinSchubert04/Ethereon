@@ -9,6 +9,9 @@
 //! - **FTP / FTPS** (explicito, `AUTH TLS`) con `suppaftp`. El certificado de FTPS se
 //!   verifica contra los de Windows. Cada transferencia abre su propia conexion: FTP no deja
 //!   listar mientras otra transferencia usa la sesion.
+//!
+//! Reemplazar un archivo grande no pierde el de antes (como en `files.rs`): por SCP se guarda una
+//! copia al lado, que vuelve si algo falla; por FTP se sube con otro nombre y se renombra.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +21,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use zeroize::Zeroizing;
 
-use crate::files::{local_name, rjoin, rname, save_local, Feed, FileEntry, Sftp};
+use crate::files::{first_chunk, local_name, rjoin, rname, save_local, temp_name, Feed, FileEntry, Sftp};
 use crate::ssh::{self, Conn};
 use crate::{Error, Result};
 
@@ -227,7 +230,40 @@ impl Scp {
         let stream = self.channel(&format!("scp -r -t -- {}", q(into))).await?;
         let (r, mut w) = tokio::io::split(stream);
         let mut r = BufReader::new(r);
+        // El archivo que se esta mandando y, si reemplaza a otro, donde quedo la copia de ese.
+        let mut at: Option<(String, Option<String>)> = None;
+        let sent = self.send(steps, into, &mut r, &mut w, &mut at, progress, cancel).await;
+        if sent.is_ok() {
+            return w.shutdown().await.map_err(io_err);
+        }
+        drop((r, w));
+        if let Some((path, old)) = at {
+            // Un segundo: el `scp` del otro lado tiene que soltar el archivo primero.
+            let undo = match &old {
+                Some(old) => format!("sleep 1; cat {0} > {1} && rm -f {0}", q(old), q(&path)),
+                None => format!("sleep 1; rm -f -- {}", q(&path)), // no dejar un archivo a medias
+            };
+            let undone = self.sh(&undo).await;
+            if let (Some(old), Err(_), Err(e)) = (old, undone, &sent) {
+                return Err(Error::Invalid(format!("{e}. The file that was there is next to it: {}", rname(&old))));
+            }
+        }
+        sent
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        &self,
+        steps: Vec<Step>,
+        into: &str,
+        mut r: &mut BufReader<R>,
+        w: &mut W,
+        at: &mut Option<(String, Option<String>)>,
+        progress: Progress<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
         ack(&mut r).await?;
+        let mut dir = vec![into.to_string()];
         for step in steps {
             if cancel.load(Ordering::Relaxed) {
                 return Err(cancelled());
@@ -237,14 +273,28 @@ impl Scp {
                 Step::Enter(name) => {
                     w.write_all(format!("D0755 0 {name}\n").as_bytes()).await.map_err(io_err)?;
                     ack(&mut r).await?;
+                    dir.push(rjoin(dir.last().unwrap(), &name));
                 }
                 Step::Leave => {
                     w.write_all(b"E\n").await.map_err(io_err)?;
                     ack(&mut r).await?;
+                    dir.pop();
                 }
                 Step::File(path, name, size) => {
+                    let to = rjoin(dir.last().unwrap(), &name);
+                    let big = size >= CHUNK as u64;
+                    let old = if big { self.keep_old(&to).await } else { None };
                     w.write_all(format!("C0644 {size} {name}\n").as_bytes()).await.map_err(io_err)?;
-                    ack(&mut r).await?;
+                    if let Err(e) = ack(&mut r).await {
+                        // No lo quiso abrir: el de antes esta como estaba y la copia sobra.
+                        if let Some(old) = old {
+                            let _ = self.sh(&format!("rm -f -- {}", q(&old))).await;
+                        }
+                        return Err(e);
+                    }
+                    if big {
+                        *at = Some((to, old.clone()));
+                    }
                     let mut f = tokio::fs::File::open(&path).await.map_err(io_err)?;
                     let mut buf = vec![0u8; CHUNK];
                     let mut left = size;
@@ -262,11 +312,24 @@ impl Scp {
                     }
                     w.write_all(&[0]).await.map_err(io_err)?;
                     ack(&mut r).await?;
+                    *at = None;
+                    if let Some(old) = old {
+                        let _ = self.sh(&format!("rm -f -- {}", q(&old))).await;
+                    }
                 }
             }
         }
-        w.shutdown().await.map_err(io_err)?;
         Ok(())
+    }
+
+    /// Una copia al lado del archivo que se va a reemplazar, si hay uno y el servidor puede: donde
+    /// esta. Sin copia (sin lugar, o un equipo sin `cp`) se reemplaza igual, como hace `scp`.
+    async fn keep_old(&self, path: &str) -> Option<String> {
+        let dir = path.rfind('/').map_or("", |i| &path[..=i]);
+        let old = format!("{dir}{}.old", temp_name(rname(path)));
+        let (p, o) = (q(path), q(&old));
+        // Un `cp` a medias (sin lugar) no se deja.
+        self.sh(&format!("[ -f {p} ] && {{ cp -p -- {p} {o} || {{ rm -f -- {o}; false; }}; }}")).await.ok().map(|_| old)
     }
 
     async fn download(&self, remote: &str, into: &Path, progress: Progress<'_>, cancel: &AtomicBool) -> Result<()> {
@@ -581,16 +644,73 @@ impl Ftp {
                 }
             } else {
                 let mut src = tokio::fs::File::open(&l).await.map_err(io_err)?;
-                let mut dst = s.put_with_stream(&r).await.map_err(ftp_err)?;
-                if let Err(e) = pump(&mut src, &mut dst, rname(&r), progress, cancel).await {
-                    let _ = dst.finish().await;
-                    let _ = s.rm(&r).await; // no dejar un archivo a medias
-                    return Err(e);
-                }
-                dst.finish().await.map_err(ftp_err)?;
+                Self::save(&mut s, &mut src, &r, &Feed { name: rname(&r), progress, cancel }).await?;
             }
         }
         let _ = s.quit().await;
+        Ok(())
+    }
+
+    /// Pasa `src` al archivo `to`. Si reemplaza a uno y es grande, sube con otro nombre y lo
+    /// renombra encima; un servidor que no acepta ese nombre lo recibe directo.
+    async fn save(s: &mut FtpStream, src: &mut tokio::fs::File, to: &str, feed: &Feed<'_>) -> Result<()> {
+        feed.check()?;
+        let mut buf = vec![0u8; CHUNK];
+        let mut n = first_chunk(src, &mut buf).await.map_err(io_err)?;
+        let dir = to.rfind('/').map_or("", |i| &to[..=i]);
+        let tmp = format!("{dir}{}", temp_name(rname(to)));
+        // El modo del que habia, para el nuevo (`SITE CHMOD`, si el servidor lo tiene).
+        let mut mode = None;
+        let mut open = None;
+        if n == CHUNK && s.size(to).await.is_ok() {
+            mode = s.list(Some(to)).await.ok().and_then(|l| l.iter().find_map(|x| ls_mode(x)));
+            open = s.put_with_stream(&tmp).await.ok();
+        }
+        let beside = open.is_some();
+        let writing = if beside { tmp.as_str() } else { to };
+        let mut dst = match open {
+            Some(d) => d,
+            None => s.put_with_stream(to).await.map_err(ftp_err)?,
+        };
+        let written: Result<()> = async {
+            while n > 0 {
+                dst.write_all(&buf[..n]).await.map_err(io_err)?;
+                feed.add(n);
+                feed.check()?;
+                n = src.read(&mut buf).await.map_err(io_err)?;
+            }
+            Ok(())
+        }
+        .await;
+        let end = dst.finish().await.map(drop).map_err(ftp_err);
+        let done = match written.and(end) {
+            Ok(()) if beside => {
+                if let Some(m) = mode {
+                    let _ = s.site(format!("CHMOD {m:o} {writing}")).await;
+                }
+                Self::replace(s, &tmp, to).await
+            }
+            r => r,
+        };
+        if done.is_err() {
+            let _ = s.rm(writing).await; // no dejar un archivo a medias
+        }
+        done
+    }
+
+    /// `tmp` en el lugar de `to`. Hay servidores que no renombran encima de otro archivo: ahi el
+    /// de antes se corre a un lado, y vuelve si no se pudo.
+    async fn replace(s: &mut FtpStream, tmp: &str, to: &str) -> Result<()> {
+        if s.rename(tmp, to).await.is_ok() {
+            return Ok(());
+        }
+        let old = format!("{tmp}.old");
+        s.rename(to, old.as_str()).await.map_err(ftp_err)?;
+        if let Err(e) = s.rename(tmp, to).await {
+            let _ = s.rename(old.as_str(), to).await;
+            return Err(ftp_err(e));
+        }
+        let _ = s.rm(&old).await;
         Ok(())
     }
 
@@ -620,25 +740,232 @@ impl Ftp {
     }
 }
 
-/// Copia de un lado al otro de a pedazos, con progreso y cancelacion.
-async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(src: &mut R, dst: &mut W, name: &str, progress: Progress<'_>, cancel: &AtomicBool) -> Result<()> {
-    let mut buf = vec![0u8; CHUNK];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(cancelled());
-        }
-        let n = src.read(&mut buf).await.map_err(io_err)?;
-        if n == 0 {
-            return Ok(());
-        }
-        dst.write_all(&buf[..n]).await.map_err(io_err)?;
-        progress(n as u64, name);
-    }
+/// El modo de una linea de `ls -l` (`-rwxr-x---` -> 0750).
+fn ls_mode(line: &str) -> Option<u32> {
+    let p = line.split_whitespace().next()?;
+    (p.len() >= 10 && p[..10].chars().all(|c| "rwx-".contains(c))).then(|| mode_of(p))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// Un servidor FTP en memoria, con lo justo para las transferencias: rutas planas (`/a/b`),
+    /// enlaces, y las mañas de los servidores de verdad.
+    #[derive(Default)]
+    struct FakeFtp {
+        files: Mutex<BTreeMap<String, Node>>,
+        /// Los pedidos que recibio.
+        log: Mutex<Vec<String>>,
+        /// `RNTO` encima de un archivo falla.
+        no_overwrite: bool,
+        /// No acepta nombres que empiecen con punto.
+        no_dots: bool,
+        /// Corta la bajada a la mitad.
+        cut: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Node {
+        Dir,
+        File(Vec<u8>, u32),
+        /// A una carpeta.
+        Link(&'static str),
+    }
+
+    impl FakeFtp {
+        fn with(files: &[(&str, Node)]) -> FakeFtp {
+            FakeFtp { files: Mutex::new(files.iter().map(|(p, n)| (p.to_string(), n.clone())).collect()), ..Default::default() }
+        }
+
+        fn paths(&self) -> Vec<String> {
+            self.files.lock().unwrap().keys().cloned().collect()
+        }
+
+        /// La ruta con el primer tramo resuelto si es un enlace.
+        fn real(&self, p: &str) -> String {
+            let f = self.files.lock().unwrap();
+            for (k, n) in f.iter() {
+                if let Node::Link(to) = n {
+                    if let Some(rest) = p.strip_prefix(k.as_str()).filter(|r| r.is_empty() || r.starts_with('/')) {
+                        return format!("{to}{rest}");
+                    }
+                }
+            }
+            p.to_string()
+        }
+
+        async fn start(self) -> (Arc<FakeFtp>, Remote) {
+            let me = Arc::new(self);
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let s = me.clone();
+            tokio::spawn(async move {
+                while let Ok((c, _)) = l.accept().await {
+                    let s = s.clone();
+                    tokio::spawn(async move { s.serve(c).await });
+                }
+            });
+            let p = FtpParams { host: "127.0.0.1".into(), port, user: "u".into(), password: Zeroizing::new("p".into()), tls: false };
+            (me, Remote::Ftp(Ftp::open(p).await.unwrap()))
+        }
+
+        async fn serve(&self, c: tokio::net::TcpStream) -> Option<()> {
+            let (r, mut w) = tokio::io::split(c);
+            let mut lines = BufReader::new(r).lines();
+            let mut data: Option<tokio::net::TcpListener> = None;
+            let mut from = String::new();
+            w.write_all(b"220 hi\r\n").await.ok()?;
+            while let Some(line) = lines.next_line().await.ok()? {
+                self.log.lock().unwrap().push(line.clone());
+                let (cmd, arg) = line.split_once(' ').unwrap_or((&line, ""));
+                let arg = arg.trim();
+                let node = |p: &str| self.files.lock().unwrap().get(p).cloned();
+                let dotted = self.no_dots && rname(arg).starts_with('.');
+                let answer: String = match cmd {
+                    "USER" => "331 pass".into(),
+                    "PASS" => "230 in".into(),
+                    "TYPE" | "NOOP" => "200 ok".into(),
+                    "QUIT" => "221 bye".into(),
+                    "PWD" => "257 \"/\"".into(),
+                    "CWD" => if matches!(node(&self.real(arg)), Some(Node::Dir)) { "250 ok" } else { "550 no" }.into(),
+                    "SIZE" => match node(&self.real(arg)) {
+                        Some(Node::File(d, _)) => format!("213 {}", d.len()),
+                        _ => "550 no".into(),
+                    },
+                    "PASV" => {
+                        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+                        let p = l.local_addr().ok()?.port();
+                        data = Some(l);
+                        format!("227 ok (127,0,0,1,{},{})", p >> 8, p & 255)
+                    }
+                    "STOR" if dotted => "553 name not allowed".into(),
+                    "STOR" | "RETR" | "LIST" => {
+                        w.write_all(b"150 go\r\n").await.ok()?;
+                        let (mut d, _) = data.take()?.accept().await.ok()?;
+                        let real = self.real(arg);
+                        match cmd {
+                            "STOR" => {
+                                // Como los de verdad: el archivo se vacia apenas empieza.
+                                let mode = |s: &FakeFtp| match s.files.lock().unwrap().get(&real) {
+                                    Some(Node::File(_, m)) => *m,
+                                    _ => 0o644,
+                                };
+                                let m = mode(self);
+                                self.files.lock().unwrap().insert(real.clone(), Node::File(Vec::new(), m));
+                                let mut buf = Vec::new();
+                                let _ = d.read_to_end(&mut buf).await;
+                                self.files.lock().unwrap().insert(real.clone(), Node::File(buf, m));
+                            }
+                            "RETR" => {
+                                if let Some(Node::File(b, _)) = node(&real) {
+                                    d.write_all(&b[..if self.cut { b.len() / 2 } else { b.len() }]).await.ok()?;
+                                }
+                            }
+                            _ => {
+                                let mut out = String::new();
+                                for (k, n) in self.files.lock().unwrap().iter() {
+                                    let (dir, name) = k.rsplit_once('/').unwrap();
+                                    if *k != real && dir != real.trim_end_matches('/') {
+                                        continue;
+                                    }
+                                    let (perms, size, name) = match n {
+                                        Node::Dir if *k == real => continue,
+                                        Node::Dir => ("drwxr-xr-x", 0, name.to_string()),
+                                        Node::File(b, m) => (if *m == 0o750 { "-rwxr-x---" } else { "-rw-r--r--" }, b.len(), name.to_string()),
+                                        Node::Link(to) => ("lrwxrwxrwx", 4, format!("{name} -> {to}")),
+                                    };
+                                    out.push_str(&format!("{perms} 1 u g {size} Jan 01 2020 {name}\r\n"));
+                                }
+                                d.write_all(out.as_bytes()).await.ok()?;
+                            }
+                        }
+                        let _ = d.shutdown().await;
+                        "226 done".into()
+                    }
+                    "RNFR" => {
+                        from = arg.to_string();
+                        if node(arg).is_some() { "350 to?" } else { "550 no" }.into()
+                    }
+                    "RNTO" if dotted => "553 name not allowed".into(),
+                    "RNTO" if self.no_overwrite && node(arg).is_some() => "550 exists".into(),
+                    "RNTO" => {
+                        let mut f = self.files.lock().unwrap();
+                        let n = f.remove(&from)?;
+                        f.insert(arg.into(), n);
+                        "250 ok".into()
+                    }
+                    "DELE" if !matches!(node(arg), Some(Node::File(..) | Node::Link(_))) && node(&self.real(arg)).is_none() => "550 no".into(),
+                    "DELE" => {
+                        let p = if node(arg).is_some() { arg.to_string() } else { self.real(arg) };
+                        self.files.lock().unwrap().remove(&p);
+                        "250 ok".into()
+                    }
+                    "RMD" => {
+                        self.files.lock().unwrap().remove(arg);
+                        "250 ok".into()
+                    }
+                    "SITE" => {
+                        let mut it = arg.splitn(3, ' ').skip(1);
+                        let m = u32::from_str_radix(it.next()?, 8).ok()?;
+                        if let Some(Node::File(_, old)) = self.files.lock().unwrap().get_mut(it.next()?) {
+                            *old = m;
+                        }
+                        "200 ok".into()
+                    }
+                    _ => "502 not here".into(),
+                };
+                w.write_all(format!("{answer}\r\n").as_bytes()).await.ok()?;
+            }
+            Some(())
+        }
+    }
+
+    /// Reemplazar por FTP un archivo grande: cancelar deja el de antes, y al terminar queda el
+    /// nuevo con su modo y nada mas, tambien con servidores que no renombran encima o no aceptan el
+    /// nombre del temporal.
+    #[tokio::test]
+    async fn ftp_replace_keeps_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("run.sh");
+        let new = vec![b'n'; CHUNK * 3];
+        std::fs::write(&local, &new).unwrap();
+        let old = Node::File(b"old".to_vec(), 0o750);
+        let no = AtomicBool::new(false);
+        for (no_overwrite, no_dots) in [(false, false), (true, false), (false, true)] {
+            let s = FakeFtp { no_overwrite, no_dots, ..FakeFtp::with(&[("/w", Node::Dir), ("/w/run.sh", old.clone())]) };
+            let (s, r) = s.start().await;
+            if !no_dots {
+                let cancel = AtomicBool::new(false);
+                let stop = |_: u64, _: &str| cancel.store(true, Ordering::Relaxed);
+                assert!(r.upload(&local, "/w", &stop, &cancel).await.unwrap_err().to_string().contains("cancelled"));
+                assert_eq!(s.paths(), ["/w", "/w/run.sh"]);
+                assert_eq!(s.files.lock().unwrap()["/w/run.sh"], old);
+            }
+            r.upload(&local, "/w", &|_, _| {}, &no).await.unwrap();
+            assert_eq!(s.paths(), ["/w", "/w/run.sh"], "{:?}", s.log.lock().unwrap());
+            assert!(s.files.lock().unwrap()["/w/run.sh"] == Node::File(new.clone(), 0o750), "{no_overwrite} {no_dots}");
+        }
+    }
+
+    /// Una bajada que se corta no pasa por completa ni pisa lo que habia.
+    #[tokio::test]
+    async fn ftp_download_cut_short_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let no = AtomicBool::new(false);
+        for (size, cut) in [(CHUNK * 3, true), (100, true), (CHUNK * 3, false)] {
+            let s = FakeFtp { cut, ..FakeFtp::with(&[("/a.bin", Node::File(vec![b'n'; size], 0o644))]) };
+            let (_s, r) = s.start().await;
+            std::fs::write(dir.path().join("a.bin"), b"mine").unwrap();
+            let got = r.download("/a.bin", dir.path(), &|_, _| {}, &no).await;
+            assert_eq!(got.is_err(), cut);
+            let now = std::fs::read(dir.path().join("a.bin")).unwrap();
+            assert_eq!(now.len(), if cut { 4 } else { size });
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
 
     #[test]
     fn ls_lines() {

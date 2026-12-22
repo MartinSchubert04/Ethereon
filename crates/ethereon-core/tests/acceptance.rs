@@ -608,6 +608,39 @@ async fn person_replaces_files() {
         assert_eq!(std::fs::read_dir(into.join("sent")).unwrap().count(), 2);
         both.push((r, conn));
     }
+    // Por SCP, lo mismo: el de antes vuelve si se cancela.
+    {
+        let conn = both[0].1.clone();
+        let sh = |cmd: &'static str| {
+            let conn = conn.clone();
+            async move { String::from_utf8_lossy(&ethereon_core::ssh::exec(&conn, cmd, None, std::time::Duration::from_secs(20), 1 << 20).await.unwrap().stdout).trim().to_string() }
+        };
+        let r = Remote::Scp(ethereon_core::remote::Scp::new(conn.clone()));
+        sh("mkdir -p per/scp/sent/sub; echo old > per/real/s; chmod 750 per/real/s; ln -s ../../real/s per/scp/sent/big.bin; mkdir per/ro; echo keep > per/ro/big.bin; chmod 444 per/ro/big.bin").await;
+        let cancel = AtomicBool::new(false);
+        let stop = |_: u64, f: &str| cancel.store(f == "big.bin", Ordering::Relaxed);
+        assert!(r.upload(&local, "per/scp", &stop, &cancel).await.is_err());
+        let state = "cd per; cat real/s | head -c 3; echo; wc -c < real/s; stat -c %a real/s; test -L scp/sent/big.bin && echo link; ls -A scp/sent";
+        assert_eq!(sh(state).await, "old\n4\n750\nlink\nbig.bin\nsub");
+        r.upload(&local, "per/scp", &quiet, &no).await.unwrap();
+        assert_eq!(sh(state).await, "nnn\n716800\n750\nlink\nbig.bin\nsub");
+        // Uno que no se puede escribir queda como estaba, sin copias al lado.
+        assert!(r.upload(&local.join("big.bin"), "per/ro", &quiet, &no).await.is_err());
+        assert_eq!(sh("cat per/ro/big.bin; ls -A per/ro").await, "keep\nbig.bin");
+        // Uno nuevo cancelado no queda a medias.
+        cancel.store(false, Ordering::Relaxed);
+        assert!(r.upload(&local.join("big.bin"), "per/real", &stop, &cancel).await.is_err());
+        assert_eq!(sh("test -e per/real/big.bin && echo si || echo no").await, "no");
+        // Bajar.
+        let into = dir.path().join("scp");
+        std::fs::create_dir_all(into.join("sent")).unwrap();
+        std::fs::write(into.join("sent/big.bin"), b"mine").unwrap();
+        cancel.store(false, Ordering::Relaxed);
+        assert!(r.download("per/scp/sent", &into, &stop, &cancel).await.is_err());
+        assert_eq!(std::fs::read(into.join("sent/big.bin")).unwrap(), b"mine");
+        r.download("per/scp/sent", &into, &quiet, &no).await.unwrap();
+        assert!(std::fs::read(into.join("sent/big.bin")).unwrap() == big);
+    }
     // De un servidor al otro.
     let sh = |i: usize, cmd: &'static str| {
         let conn = both[i].1.clone();
