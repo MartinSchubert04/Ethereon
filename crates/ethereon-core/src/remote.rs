@@ -13,6 +13,7 @@
 //! Reemplazar un archivo grande no pierde el de antes (como en `files.rs`): por SCP se guarda una
 //! copia al lado, que vuelve si algo falla; por FTP se sube con otro nombre y se renombra.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -584,16 +585,38 @@ impl Ftp {
         Ok(self.ctl().await?.0.cwd(path).await.is_ok())
     }
 
+    /// Los nombres de una carpeta que son enlaces. Con `LIST`: en `MLSD` varios servidores
+    /// (ProFTPD, Pure-FTPd) muestran un enlace a una carpeta como si fuera la carpeta.
+    async fn links(&self, dir: &str) -> Result<HashSet<String>> {
+        let lines = self.ctl().await?.0.list(Some(dir)).await.map_err(ftp_err)?;
+        Ok(lines
+            .iter()
+            .filter(|l| l.starts_with('l'))
+            .filter_map(|l| l.parse::<suppaftp::list::File>().ok())
+            .filter(|f| f.is_symlink())
+            .map(|f| f.name().to_string())
+            .collect())
+    }
+
+    /// Borra un archivo o una carpeta con todo lo que tiene. De un enlace, solo el enlace: entrar
+    /// borraria lo que hay del otro lado.
     async fn remove(&self, path: &str) -> Result<()> {
-        if !self.is_dir(path).await? {
+        let path = path.trim_end_matches('/');
+        let parent = match path.rfind('/') {
+            Some(0) => "/",
+            Some(i) => &path[..i],
+            None => ".",
+        };
+        if !self.is_dir(path).await? || self.links(parent).await?.contains(rname(path)) {
             return self.ctl().await?.0.rm(path).await.map_err(ftp_err);
         }
         let mut dirs = vec![path.to_string()];
         let mut stack = vec![path.to_string()];
         while let Some(d) = stack.pop() {
+            let links = self.links(&d).await?;
             for e in self.list(&d).await? {
                 let p = rjoin(&d, &e.name);
-                if e.dir {
+                if e.dir && !links.contains(&e.name) {
                     dirs.push(p.clone());
                     stack.push(p);
                 } else {
@@ -765,6 +788,8 @@ mod tests {
         no_dots: bool,
         /// Corta la bajada a la mitad.
         cut: bool,
+        /// `MLSD` que muestra los enlaces como carpetas (ProFTPD); si no, no hay `MLSD`.
+        mlsd: bool,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -842,7 +867,8 @@ mod tests {
                         format!("227 ok (127,0,0,1,{},{})", p >> 8, p & 255)
                     }
                     "STOR" if dotted => "553 name not allowed".into(),
-                    "STOR" | "RETR" | "LIST" => {
+                    "MLSD" if !self.mlsd => "502 not here".into(),
+                    "STOR" | "RETR" | "LIST" | "MLSD" => {
                         w.write_all(b"150 go\r\n").await.ok()?;
                         let (mut d, _) = data.take()?.accept().await.ok()?;
                         let real = self.real(arg);
@@ -877,6 +903,12 @@ mod tests {
                                         Node::File(b, m) => (if *m == 0o750 { "-rwxr-x---" } else { "-rw-r--r--" }, b.len(), name.to_string()),
                                         Node::Link(to) => ("lrwxrwxrwx", 4, format!("{name} -> {to}")),
                                     };
+                                    if cmd == "MLSD" {
+                                        let kind = if perms.starts_with('-') { "file" } else { "dir" };
+                                        let name = name.split(" -> ").next().unwrap();
+                                        out.push_str(&format!("type={kind};size={size};modify=20200101000000; {name}\r\n"));
+                                        continue;
+                                    }
                                     out.push_str(&format!("{perms} 1 u g {size} Jan 01 2020 {name}\r\n"));
                                 }
                                 d.write_all(out.as_bytes()).await.ok()?;
@@ -947,6 +979,37 @@ mod tests {
             r.upload(&local, "/w", &|_, _| {}, &no).await.unwrap();
             assert_eq!(s.paths(), ["/w", "/w/run.sh"], "{:?}", s.log.lock().unwrap());
             assert!(s.files.lock().unwrap()["/w/run.sh"] == Node::File(new.clone(), 0o750), "{no_overwrite} {no_dots}");
+        }
+    }
+
+    /// Borrar un enlace a una carpeta borra el enlace, no lo que hay adentro de la carpeta; tampoco
+    /// cuando el enlace esta adentro de lo que se borra.
+    #[tokio::test]
+    async fn ftp_removing_a_link_leaves_its_folder() {
+        for mlsd in [true, false] {
+            let file = || Node::File(b"x".to_vec(), 0o644);
+            let s = FakeFtp {
+                mlsd,
+                ..FakeFtp::with(&[
+                    ("/", Node::Dir),
+                    ("/data", Node::Dir),
+                    ("/data/photo.jpg", file()),
+                    ("/link", Node::Link("/data")),
+                    ("/old", Node::Dir),
+                    ("/old/a.txt", file()),
+                    ("/old/inner", Node::Link("/data")),
+                    ("/old/sub", Node::Dir),
+                    ("/old/sub/b.txt", file()),
+                ])
+            };
+            let (s, r) = s.start().await;
+            r.remove("/link").await.unwrap();
+            assert!(s.paths().contains(&"/data/photo.jpg".to_string()), "{:?}", s.log.lock().unwrap());
+            assert!(!s.paths().contains(&"/link".to_string()));
+            r.remove("/old").await.unwrap();
+            assert_eq!(s.paths(), ["/", "/data", "/data/photo.jpg"], "mlsd: {mlsd}");
+            r.remove("/data/photo.jpg").await.unwrap();
+            assert_eq!(s.paths(), ["/", "/data"]);
         }
     }
 
