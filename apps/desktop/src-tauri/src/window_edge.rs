@@ -69,8 +69,8 @@ mod win {
     unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
         let zoomed = IsZoomed(hwnd).as_bool();
         let r = match msg {
-            // Maximizada no hay marco que dibujar: que Windows no pase por el blanco antes.
-            WM_NCPAINT if zoomed => LRESULT(0),
+            // WM_NCPAINT siempre le llega a Windows: si no, DWM deja de dibujar el marco de esta
+            // ventana para siempre y al restaurarla aparece el celeste clasico alrededor.
             // -1: que cambie de activa a inactiva sin repintar el marco.
             WM_NCACTIVATE if zoomed => DefSubclassProc(hwnd, msg, wp, LPARAM(-1)),
             _ => DefSubclassProc(hwnd, msg, wp, lp),

@@ -6,7 +6,8 @@
 //!
 //! Donde esta: al lado de ethereon.exe (el instalador de Ethereon la trae; en desarrollo,
 //! `cargo build -p etherm` la deja en el mismo target/) o la que se instala sola, en
-//! %LOCALAPPDATA%\Programs\Etherm. En desarrollo, `ETHEREON_ETHERM` apunta a otra (por
+//! %LOCALAPPDATA%\Programs\Etherm (en desarrollo esa no se usa: puede ser una version vieja
+//! que no conoce `--embed` y abre un cartel de error). En desarrollo, `ETHEREON_ETHERM` apunta a otra (por
 //! ejemplo el host falso, `cargo build --example fake_etherm`).
 //!
 //! Un solo proceso `etherm --embed <hwnd>` por proceso de Ethereon dibuja todos los paneles:
@@ -38,7 +39,7 @@ pub fn path() -> Option<PathBuf> {
         return Some(p);
     }
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("etherm.exe")));
-    let installed = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(r"Programs\Etherm\etherm.exe"));
+    let installed = std::env::var_os("LOCALAPPDATA").filter(|_| !cfg!(debug_assertions)).map(|d| PathBuf::from(d).join(r"Programs\Etherm\etherm.exe"));
     [beside, installed].into_iter().flatten().find(|p| p.is_file())
 }
 
