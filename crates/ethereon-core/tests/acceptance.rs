@@ -550,6 +550,55 @@ async fn replace_never_loses_the_old_file() {
     }
 }
 
+/// Copiar una carpeta con un enlace que vuelve a ella y otro que no lleva a nada: termina, trae lo
+/// demas (tambien lo que hay del otro lado de un enlace) y dice cuales faltaron. Y un comando que
+/// escribe sin parar se corta mucho antes del tiempo limite.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita los contenedores de tests/ssh-fixture"]
+async fn links_and_floods_end() {
+    use ethereon_core::remote::{Remote, Scp};
+    use ethereon_core::{files::Sftp, ssh::exec, Error};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let b = Broker::new(dir.path().join("data"), Arc::new(Quiet));
+    b.create("master-password-1").unwrap();
+    let no = std::sync::atomic::AtomicBool::new(false);
+    let quiet = |_: u64, _: &str| {};
+    let mut both = Vec::new();
+    for port in [2222, 2223] {
+        let conn = b.connection(&local_host(&b, port).await).await.unwrap();
+        let make = "rm -rf lnk; mkdir -p lnk/a/sub lnk/other; echo 1 > lnk/a/f; echo 2 > lnk/other/g; ln -s .. lnk/a/sub/up; ln -s ../other lnk/a/out; ln -s nowhere lnk/a/lost";
+        exec(&conn, make, None, Duration::from_secs(20), 1 << 20).await.unwrap();
+        let r = Remote::Sftp(Sftp::open(conn.clone()).await.unwrap());
+        let into = dir.path().join(format!("got{port}"));
+        std::fs::create_dir_all(&into).unwrap();
+        let e = r.download("lnk/a", &into, &quiet, &no).await.unwrap_err();
+        assert!(matches!(&e, Error::Partial(m) if m.contains("sub/up") && m.contains("a/lost") && !m.contains("a/out")), "{port}: {e}");
+        assert_eq!(std::fs::read(into.join("a/out/g")).unwrap(), b"2\n");
+        assert_eq!(std::fs::read(into.join("a/f")).unwrap(), b"1\n");
+        assert!(!into.join("a/sub/up").exists() && !into.join("a/lost").exists());
+        both.push((r, conn));
+    }
+    let to = |conn| async move { String::from_utf8(exec(conn, "cd lnk/to && find . | sort | tr '\\n' ' '; rm -rf ../to; mkdir ../to", None, Duration::from_secs(20), 1 << 20).await.unwrap().stdout).unwrap() };
+    let conn = &both[1].1;
+    to(conn).await;
+    exec(conn, "mkdir -p lnk/to", None, Duration::from_secs(20), 1 << 20).await.unwrap();
+    assert!(matches!(both[0].0.copy_to(&both[1].0, "lnk/a", "lnk/to", &quiet, &no).await, Err(Error::Partial(_))));
+    let tree = "./a ./a/f ./a/out ./a/out/g ./a/sub ";
+    assert_eq!(to(conn).await.trim_start_matches(". "), tree);
+    // Por SCP se baja y se sube: lo que falto al bajar se dice al final.
+    assert!(matches!(both[0].0.copy_to(&Remote::Scp(Scp::new(conn.clone())), "lnk/a", "lnk/to", &quiet, &no).await, Err(Error::Partial(_))));
+    assert_eq!(to(conn).await.trim_start_matches(". "), tree);
+
+    let start = std::time::Instant::now();
+    let r = exec(conn, "yes", None, Duration::from_secs(120), 64 * 1024).await.unwrap();
+    assert!(r.truncated && !r.timed_out && r.stdout.len() == 64 * 1024);
+    assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
+    // Uno que escribe mucho pero termina, termina.
+    let r = exec(conn, "yes | head -c 3000000; exit 7", None, Duration::from_secs(60), 64 * 1024).await.unwrap();
+    assert!(r.truncated && r.exit_code == Some(7));
+}
+
 /// Las transferencias de la persona (subir, bajar, de un servidor a otro) al reemplazar un archivo
 /// grande: cancelar deja el de antes entero, y al terminar queda el nuevo con los permisos y el
 /// enlace de antes. En los dos servidores.

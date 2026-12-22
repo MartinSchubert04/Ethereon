@@ -24,6 +24,7 @@ pub mod export;
 pub mod files;
 pub mod import;
 pub mod intent;
+mod links;
 pub mod mask;
 pub mod mcp;
 pub mod model;
@@ -50,6 +51,9 @@ pub enum Error {
     Corrupt,
     #[error("{0}")]
     Invalid(String),
+    /// Se copio todo menos unos enlaces (ver links.rs).
+    #[error("{0}")]
+    Partial(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("{0}")]

@@ -22,7 +22,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use zeroize::Zeroizing;
 
-use crate::files::{first_chunk, local_name, rjoin, rname, save_local, temp_name, Feed, FileEntry, Sftp};
+use crate::files::{first_chunk, local_name, rjoin, rname, save_local, temp_name, Feed, FileEntry, Item, Sftp};
+use crate::links::{Left, Trail};
 use crate::ssh::{self, Conn};
 use crate::{Error, Result};
 
@@ -122,6 +123,10 @@ impl Remote {
 
     /// Sube un archivo o carpeta local adentro de la carpeta remota `into`.
     pub async fn upload(&self, local: &Path, into: &str, progress: Progress<'_>, cancel: &AtomicBool) -> Result<()> {
+        self.send(local, into, progress, cancel).await?.report()
+    }
+
+    async fn send(&self, local: &Path, into: &str, progress: Progress<'_>, cancel: &AtomicBool) -> Result<Left> {
         match self {
             Remote::Sftp(s) => s.upload(local, into, progress, cancel).await,
             Remote::Scp(s) => s.upload(local, into, progress, cancel).await,
@@ -131,9 +136,13 @@ impl Remote {
 
     /// Baja un archivo o carpeta remota adentro de la carpeta local `into`.
     pub async fn download(&self, remote: &str, into: &Path, progress: Progress<'_>, cancel: &AtomicBool) -> Result<()> {
+        self.fetch(remote, into, progress, cancel).await?.report()
+    }
+
+    async fn fetch(&self, remote: &str, into: &Path, progress: Progress<'_>, cancel: &AtomicBool) -> Result<Left> {
         match self {
             Remote::Sftp(s) => s.download(remote, into, progress, cancel).await,
-            Remote::Scp(s) => s.download(remote, into, progress, cancel).await,
+            Remote::Scp(s) => s.download(remote, into, progress, cancel).await.map(|()| Left::default()),
             Remote::Ftp(f) => f.download(remote, into, progress, cancel).await,
         }
     }
@@ -142,14 +151,16 @@ impl Remote {
     /// temporal de esta PC (el progreso cuenta la bajada y la subida a la mitad cada una).
     pub async fn copy_to(&self, other: &Remote, remote: &str, into: &str, progress: Progress<'_>, cancel: &AtomicBool) -> Result<()> {
         if let (Remote::Sftp(a), Remote::Sftp(b)) = (self, other) {
-            return a.copy_to(b, remote, into, progress, cancel).await;
+            return a.copy_to(b, remote, into, progress, cancel).await?.report();
         }
         let tmp = std::env::temp_dir().join(format!("ethereon-copy-{}-{}", std::process::id(), millis()));
         std::fs::create_dir_all(&tmp).map_err(io_err)?;
         let half = |n: u64, f: &str| progress(n / 2, f);
         let r = async {
-            self.download(remote, &tmp, &half, cancel).await?;
-            other.upload(&tmp.join(local_name(rname(remote))?), into, &half, cancel).await
+            // Lo que ya quedo afuera al bajar no esta para subir: alcanza con contar eso.
+            let left = self.fetch(remote, &tmp, &half, cancel).await?;
+            other.upload(&tmp.join(local_name(rname(remote))?), into, &half, cancel).await?;
+            left.report()
         }
         .await;
         let _ = std::fs::remove_dir_all(&tmp);
@@ -226,8 +237,8 @@ impl Scp {
         Ok(ch.into_stream())
     }
 
-    async fn upload(&self, local: &Path, into: &str, progress: Progress<'_>, cancel: &AtomicBool) -> Result<()> {
-        let steps = plan(local)?;
+    async fn upload(&self, local: &Path, into: &str, progress: Progress<'_>, cancel: &AtomicBool) -> Result<Left> {
+        let (steps, left) = plan(local)?;
         let stream = self.channel(&format!("scp -r -t -- {}", q(into))).await?;
         let (r, mut w) = tokio::io::split(stream);
         let mut r = BufReader::new(r);
@@ -235,7 +246,7 @@ impl Scp {
         let mut at: Option<(String, Option<String>)> = None;
         let sent = self.send(steps, into, &mut r, &mut w, &mut at, progress, cancel).await;
         if sent.is_ok() {
-            return w.shutdown().await.map_err(io_err);
+            return w.shutdown().await.map(|()| left).map_err(io_err);
         }
         drop((r, w));
         if let Some((path, old)) = at {
@@ -249,7 +260,7 @@ impl Scp {
                 return Err(Error::Invalid(format!("{e}. The file that was there is next to it: {}", rname(&old))));
             }
         }
-        sent
+        sent.map(|()| left)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -383,27 +394,34 @@ impl Scp {
 }
 
 /// Lo que hay que mandar para subir `local` (archivo o carpeta), en orden.
-fn plan(local: &Path) -> Result<Vec<Step>> {
-    fn walk(p: &Path, out: &mut Vec<Step>) -> Result<()> {
+fn plan(local: &Path) -> Result<(Vec<Step>, Left)> {
+    fn walk(item: &Item, out: &mut Vec<Step>, left: &mut Left) -> Result<()> {
+        let p = item.path.as_path();
         let name = p.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::Invalid("bad file name".into()))?.to_string();
         if name.contains('\n') {
             return Err(Error::Invalid(format!("SCP can't send a name with a line break: {name:?}")));
         }
         if p.is_dir() {
+            let Some(trail) = item.enter() else {
+                left.add(p.to_string_lossy());
+                return Ok(());
+            };
             out.push(Step::Enter(name));
             for e in std::fs::read_dir(p).map_err(io_err)? {
-                walk(&e.map_err(io_err)?.path(), out)?;
+                walk(&Item::inside(&e.map_err(io_err)?, &trail), out, left)?;
             }
             out.push(Step::Leave);
+        } else if item.broken() {
+            left.add(p.to_string_lossy());
         } else {
             let size = std::fs::metadata(p).map_err(io_err)?.len();
             out.push(Step::File(p.to_path_buf(), name, size));
         }
         Ok(())
     }
-    let mut out = Vec::new();
-    walk(local, &mut out)?;
-    Ok(out)
+    let (mut out, mut left) = (Vec::new(), Left::default());
+    walk(&Item::first(local), &mut out, &mut left)?;
+    Ok((out, left))
 }
 
 /// La respuesta de `scp` a cada paso: 0 = bien, 1 o 2 = error con un mensaje.
@@ -637,7 +655,11 @@ impl Ftp {
         let mut total = 0;
         let mut stack = vec![path.to_string()];
         while let Some(d) = stack.pop() {
+            let links = self.links(&d).await.unwrap_or_default();
             for e in self.list(&d).await? {
+                if links.contains(&e.name) {
+                    continue; // puede volver a una carpeta de arriba
+                }
                 if e.dir {
                     stack.push(rjoin(&d, &e.name));
                 } else {
@@ -648,30 +670,38 @@ impl Ftp {
         Ok(total)
     }
 
-    async fn upload(&self, local: &Path, into: &str, progress: Progress<'_>, cancel: &AtomicBool) -> Result<()> {
+    async fn upload(&self, local: &Path, into: &str, progress: Progress<'_>, cancel: &AtomicBool) -> Result<Left> {
         // Una conexion propia: la de control queda libre para listar.
         let mut s = Self::connect(&self.p).await?;
         let name = local.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::Invalid("bad file name".into()))?;
-        let mut stack = vec![(local.to_path_buf(), rjoin(into, name))];
-        while let Some((l, r)) = stack.pop() {
+        let mut left = Left::default();
+        let mut stack = vec![(Item::first(local), rjoin(into, name))];
+        while let Some((item, r)) = stack.pop() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(cancelled());
             }
+            let l = item.path.clone();
             if l.is_dir() {
+                let Some(trail) = item.enter() else {
+                    left.add(l.to_string_lossy());
+                    continue;
+                };
                 if s.cwd(&r).await.is_err() {
                     s.mkdir(&r).await.map_err(ftp_err)?;
                 }
                 for e in std::fs::read_dir(&l).map_err(io_err)? {
                     let e = e.map_err(io_err)?;
-                    stack.push((e.path(), rjoin(&r, &e.file_name().to_string_lossy())));
+                    stack.push((Item::inside(&e, &trail), rjoin(&r, &e.file_name().to_string_lossy())));
                 }
+            } else if item.broken() {
+                left.add(l.to_string_lossy());
             } else {
                 let mut src = tokio::fs::File::open(&l).await.map_err(io_err)?;
                 Self::save(&mut s, &mut src, &r, &Feed { name: rname(&r), progress, cancel }).await?;
             }
         }
         let _ = s.quit().await;
-        Ok(())
+        Ok(left)
     }
 
     /// Pasa `src` al archivo `to`. Si reemplaza a uno y es grande, sube con otro nombre y lo
@@ -737,29 +767,45 @@ impl Ftp {
         Ok(())
     }
 
-    async fn download(&self, remote: &str, into: &Path, progress: Progress<'_>, cancel: &AtomicBool) -> Result<()> {
+    async fn download(&self, remote: &str, into: &Path, progress: Progress<'_>, cancel: &AtomicBool) -> Result<Left> {
         let mut s = Self::connect(&self.p).await?;
-        let mut stack = vec![(remote.to_string(), into.join(local_name(rname(remote))?))];
-        while let Some((r, l)) = stack.pop() {
+        let mut left = Left::default();
+        // Por FTP no se puede preguntar a donde lleva un enlace: es una vuelta si se pasa dos veces
+        // por uno del mismo nombre. `trail` son los nombres de los enlaces del camino.
+        let mut stack = vec![(remote.to_string(), into.join(local_name(rname(remote))?), None, Trail::default())];
+        while let Some((r, l, link, trail)) = stack.pop() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(cancelled());
             }
             if s.cwd(&r).await.is_ok() {
+                let Some(trail) = link.map_or(Some(trail.clone()), |n| trail.enter(n)) else {
+                    left.add(r);
+                    continue;
+                };
+                let links = self.links(&r).await.unwrap_or_default();
                 std::fs::create_dir_all(&l).map_err(io_err)?;
                 for e in self.list(&r).await? {
-                    stack.push((rjoin(&r, &e.name), l.join(local_name(&e.name)?)));
+                    let link = links.contains(&e.name).then(|| e.name.clone());
+                    stack.push((rjoin(&r, &e.name), l.join(local_name(&e.name)?), link, trail.clone()));
                 }
             } else {
                 // Si se corta la conexion de datos parece el final del archivo: el tamaño lo dice.
                 let size = s.size(&r).await.ok().map(|n| n as u64);
-                let mut src = s.retr_as_stream(&r).await.map_err(ftp_err)?;
+                let mut src = match s.retr_as_stream(&r).await {
+                    Ok(x) => x,
+                    Err(_) if link.is_some() => {
+                        left.add(r); // un enlace a algo que no esta
+                        continue;
+                    }
+                    Err(e) => return Err(ftp_err(e)),
+                };
                 let res = save_local(&mut src, io_err, size, &l, &Feed { name: rname(&r), progress, cancel }).await;
                 let _ = src.finish().await;
                 res?;
             }
         }
         let _ = s.quit().await;
-        Ok(())
+        Ok(left)
     }
 }
 
@@ -866,6 +912,7 @@ mod tests {
                         data = Some(l);
                         format!("227 ok (127,0,0,1,{},{})", p >> 8, p & 255)
                     }
+                    "RETR" if !matches!(node(&self.real(arg)), Some(Node::File(..))) => "550 no".into(),
                     "STOR" if dotted => "553 name not allowed".into(),
                     "MLSD" if !self.mlsd => "502 not here".into(),
                     "STOR" | "RETR" | "LIST" | "MLSD" => {
@@ -1010,6 +1057,31 @@ mod tests {
             assert_eq!(s.paths(), ["/", "/data", "/data/photo.jpg"], "mlsd: {mlsd}");
             r.remove("/data/photo.jpg").await.unwrap();
             assert_eq!(s.paths(), ["/", "/data"]);
+        }
+    }
+
+    /// Bajar una carpeta con un enlace que vuelve a ella termina, trae lo demas y lo dice.
+    #[tokio::test]
+    async fn ftp_links_do_not_loop() {
+        let file = || Node::File(b"x".to_vec(), 0o644);
+        for mlsd in [true, false] {
+            let s = FakeFtp {
+                mlsd,
+                ..FakeFtp::with(&[
+                    ("/", Node::Dir),
+                    ("/data", Node::Dir),
+                    ("/data/photo.jpg", file()),
+                    ("/data/again", Node::Link("/data")),
+                    ("/data/lost", Node::Link("/gone")),
+                ])
+            };
+            let (_s, r) = s.start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let no = AtomicBool::new(false);
+            let e = r.download("/data", dir.path(), &|_, _| {}, &no).await.unwrap_err().to_string();
+            assert!(e.contains("everything was copied except") && e.contains("/data/lost"), "{mlsd}: {e}");
+            assert_eq!(std::fs::read(dir.path().join("data/photo.jpg")).unwrap(), b"x");
+            assert_eq!(r.size_of("/data").await.unwrap(), 1, "{mlsd}");
         }
     }
 

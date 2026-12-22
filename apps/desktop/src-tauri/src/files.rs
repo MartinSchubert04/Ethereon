@@ -207,14 +207,20 @@ pub async fn files_transfer(
         let progress = |n: u64, f: &str| meter.add(n, f);
         let mut result = Ok(());
         for p in &paths {
-            result = match (&src, &dst) {
+            let one = match (&src, &dst) {
                 (None, Some((_, b))) => b.upload(&PathBuf::from(p), &into, &progress, &cancel).await,
                 (Some((_, a)), None) => a.download(p, &PathBuf::from(&into), &progress, &cancel).await,
                 (Some((_, a)), Some((_, b))) => a.copy_to(b, p, &into, &progress, &cancel).await,
                 (None, None) => files::copy_local(&PathBuf::from(p), &PathBuf::from(&into), &progress, &cancel).await,
             };
-            if result.is_err() {
-                break;
+            match one {
+                Ok(()) => {}
+                // Falto algun enlace de esta carpeta: lo demas se copia igual.
+                Err(e @ Error::Partial(_)) => result = Err(e),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
             }
         }
         for host in hosts {

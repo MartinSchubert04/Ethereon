@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+use crate::links::{Left, Trail};
 use crate::ssh::Conn;
 use crate::{Error, Result};
 
@@ -515,15 +516,21 @@ impl Sftp {
     }
 
     /// Sube un archivo o carpeta local adentro de la carpeta remota `into`.
-    pub async fn upload(&self, local: &Path, into: &str, progress: &(dyn Fn(u64, &str) + Sync), cancel: &AtomicBool) -> Result<()> {
+    pub async fn upload(&self, local: &Path, into: &str, progress: &(dyn Fn(u64, &str) + Sync), cancel: &AtomicBool) -> Result<Left> {
         let name = local.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::Invalid("bad file name".into()))?;
-        let mut stack = vec![(local.to_path_buf(), rjoin(into, name), false)];
-        while let Some((l, r, fresh)) = stack.pop() {
+        let mut left = Left::default();
+        let mut stack = vec![(Item::first(local), rjoin(into, name), false)];
+        while let Some((item, r, fresh)) = stack.pop() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Invalid("cancelled".into()));
             }
             self.conn.touch();
+            let l = item.path.clone();
             if l.is_dir() {
+                let Some(trail) = item.enter() else {
+                    left.add(l.to_string_lossy());
+                    continue;
+                };
                 let fresh = !self.s.try_exists(&r).await.unwrap_or(false);
                 if fresh {
                     self.s.create_dir(&r).await.map_err(sftp_err)?;
@@ -531,54 +538,64 @@ impl Sftp {
                 for e in std::fs::read_dir(&l).map_err(io_err)? {
                     let e = e.map_err(io_err)?;
                     let n = e.file_name().to_string_lossy().to_string();
-                    stack.push((e.path(), rjoin(&r, &n), fresh));
+                    stack.push((Item::inside(&e, &trail), rjoin(&r, &n), fresh));
                 }
+            } else if item.broken() {
+                left.add(l.to_string_lossy());
             } else {
                 let mut src = tokio::fs::File::open(&l).await.map_err(io_err)?;
                 self.save(&mut src, io_err, &r, fresh, &Feed { name: rname(&r), progress, cancel }).await?;
             }
         }
-        Ok(())
+        Ok(left)
     }
 
     /// Baja un archivo o carpeta remota adentro de la carpeta local `into`.
-    pub async fn download(&self, remote: &str, into: &Path, progress: &(dyn Fn(u64, &str) + Sync), cancel: &AtomicBool) -> Result<()> {
-        let mut stack = vec![(remote.to_string(), into.join(local_name(rname(remote))?))];
-        while let Some((r, l)) = stack.pop() {
+    pub async fn download(&self, remote: &str, into: &Path, progress: &(dyn Fn(u64, &str) + Sync), cancel: &AtomicBool) -> Result<Left> {
+        let mut left = Left::default();
+        let mut stack = vec![(remote.to_string(), into.join(local_name(rname(remote))?), true, Trail::default())];
+        while let Some((r, l, link, trail)) = stack.pop() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Invalid("cancelled".into()));
             }
             self.conn.touch();
-            let meta = self.s.metadata(&r).await.map_err(sftp_err)?;
-            if meta.is_dir() {
+            let Some((dir, trail)) = self.step(&r, link, &trail).await? else {
+                left.add(r);
+                continue;
+            };
+            if dir {
                 std::fs::create_dir_all(&l).map_err(io_err)?;
                 for e in self.s.read_dir(&r).await.map_err(sftp_err)? {
                     let n = e.file_name();
                     if n == "." || n == ".." {
                         continue;
                     }
-                    stack.push((rjoin(&r, &n), l.join(local_name(&n)?)));
+                    stack.push((rjoin(&r, &n), l.join(local_name(&n)?), e.file_type().is_symlink(), trail.clone()));
                 }
             } else {
                 let mut src = self.s.open(&r).await.map_err(sftp_err)?;
                 save_local(&mut src, |e| sftp_err(e), None, &l, &Feed { name: rname(&r), progress, cancel }).await?;
             }
         }
-        Ok(())
+        Ok(left)
     }
 
     /// Copia un archivo o carpeta de este servidor a la carpeta `into` de otro, sin pasar
     /// por el disco de esta PC (lee de uno y escribe en el otro de a pedazos).
-    pub async fn copy_to(&self, other: &Sftp, remote: &str, into: &str, progress: &(dyn Fn(u64, &str) + Sync), cancel: &AtomicBool) -> Result<()> {
-        let mut stack = vec![(remote.to_string(), rjoin(into, rname(remote)), false)];
-        while let Some((src, dst, fresh)) = stack.pop() {
+    pub async fn copy_to(&self, other: &Sftp, remote: &str, into: &str, progress: &(dyn Fn(u64, &str) + Sync), cancel: &AtomicBool) -> Result<Left> {
+        let mut left = Left::default();
+        let mut stack = vec![(remote.to_string(), rjoin(into, rname(remote)), false, true, Trail::default())];
+        while let Some((src, dst, fresh, link, trail)) = stack.pop() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Invalid("cancelled".into()));
             }
             self.conn.touch();
             other.conn.touch();
-            let meta = self.s.metadata(&src).await.map_err(sftp_err)?;
-            if meta.is_dir() {
+            let Some((dir, trail)) = self.step(&src, link, &trail).await? else {
+                left.add(src);
+                continue;
+            };
+            if dir {
                 let fresh = !other.s.try_exists(&dst).await.unwrap_or(false);
                 if fresh {
                     other.s.create_dir(&dst).await.map_err(sftp_err)?;
@@ -588,14 +605,63 @@ impl Sftp {
                     if n == "." || n == ".." {
                         continue;
                     }
-                    stack.push((rjoin(&src, &n), rjoin(&dst, &n), fresh));
+                    stack.push((rjoin(&src, &n), rjoin(&dst, &n), fresh, e.file_type().is_symlink(), trail.clone()));
                 }
             } else {
                 let mut from = self.s.open(&src).await.map_err(sftp_err)?;
                 other.save(&mut from, |e| sftp_err(e), &dst, fresh, &Feed { name: rname(&src), progress, cancel }).await?;
             }
         }
-        Ok(())
+        Ok(left)
+    }
+
+    /// Lo que hay en `path` al recorrer una carpeta: si es una carpeta y el camino hasta ahi. `link`:
+    /// hay que preguntar a donde lleva (un enlace, o lo primero que se copia). `None`: un enlace que
+    /// no se puede seguir (ver links.rs).
+    async fn step(&self, path: &str, link: bool, trail: &Trail) -> Result<Option<(bool, Trail)>> {
+        let first = trail.here().is_empty();
+        let dir = match self.s.metadata(path).await {
+            Ok(m) => m.is_dir(),
+            Err(_) if link && !first => return Ok(None),
+            Err(e) => return Err(sftp_err(e)),
+        };
+        if !dir {
+            return Ok(Some((false, trail.clone())));
+        }
+        let real = if link { self.s.canonicalize(path).await.map_err(sftp_err)? } else { rjoin(trail.here(), rname(path)) };
+        Ok(trail.enter(real).map(|t| (true, t)))
+    }
+}
+
+/// Algo de esta PC que hay que copiar, y el camino hasta ahi (ver links.rs).
+pub(crate) struct Item {
+    pub path: PathBuf,
+    link: bool,
+    trail: Trail,
+}
+
+impl Item {
+    pub fn first(path: &Path) -> Item {
+        Item { path: path.to_path_buf(), link: true, trail: Trail::default() }
+    }
+
+    pub fn inside(e: &std::fs::DirEntry, trail: &Trail) -> Item {
+        Item { path: e.path(), link: e.file_type().is_ok_and(|t| t.is_symlink()), trail: trail.clone() }
+    }
+
+    /// Entra a la carpeta; `None` si es un enlace que vuelve a una que ya lo contiene.
+    pub fn enter(&self) -> Option<Trail> {
+        let real = if self.link {
+            self.path.canonicalize().unwrap_or_else(|_| self.path.clone())
+        } else {
+            Path::new(self.trail.here()).join(self.path.file_name().unwrap_or_default())
+        };
+        self.trail.enter(real.to_string_lossy().into_owned())
+    }
+
+    /// Un enlace que no lleva a nada.
+    pub fn broken(&self) -> bool {
+        self.link && !self.trail.here().is_empty() && std::fs::metadata(&self.path).is_err()
     }
 }
 
@@ -612,24 +678,32 @@ pub async fn copy_local(src: &Path, into: &Path, progress: &(dyn Fn(u64, &str) +
             return Err(Error::Invalid("it is already in that folder".into()));
         }
     }
-    let mut stack = vec![(src.to_path_buf(), target)];
-    while let Some((from, to)) = stack.pop() {
+    let mut left = Left::default();
+    let mut stack = vec![(Item::first(src), target)];
+    while let Some((item, to)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Invalid("cancelled".into()));
         }
+        let from = item.path.clone();
         if from.is_dir() {
+            let Some(trail) = item.enter() else {
+                left.add(from.to_string_lossy());
+                continue;
+            };
             std::fs::create_dir_all(&to).map_err(io_err)?;
             for e in std::fs::read_dir(&from).map_err(io_err)? {
                 let e = e.map_err(io_err)?;
-                stack.push((e.path(), to.join(e.file_name())));
+                stack.push((Item::inside(&e, &trail), to.join(e.file_name())));
             }
+        } else if item.broken() {
+            left.add(from.to_string_lossy());
         } else {
             let mut a = tokio::fs::File::open(&from).await.map_err(io_err)?;
             let label = from.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             save_local(&mut a, io_err, None, &to, &Feed { name: &label, progress, cancel }).await?;
         }
     }
-    Ok(())
+    left.report()
 }
 
 // ---- disco local
@@ -646,8 +720,12 @@ pub fn list_local(path: &str) -> Result<Vec<FileEntry>> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(path).map_err(io_err)? {
         let Ok(e) = e else { continue };
-        let Ok(m) = e.metadata() else { continue }; // sigue los enlaces
+        let Ok(mut m) = e.metadata() else { continue };
         let link = e.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+        if link {
+            // Un enlace a una carpeta se abre como carpeta.
+            m = std::fs::metadata(e.path()).unwrap_or(m);
+        }
         out.push(FileEntry {
             name: e.file_name().to_string_lossy().to_string(),
             dir: m.is_dir(),
@@ -699,6 +777,9 @@ pub fn remove_local(path: &Path) -> Result<()> {
     let m = std::fs::symlink_metadata(path).map_err(io_err)?;
     if m.is_dir() {
         std::fs::remove_dir_all(path).map_err(io_err)
+    } else if m.is_symlink() {
+        // Solo el enlace. En Windows uno a una carpeta se saca como carpeta.
+        std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path)).map_err(io_err)
     } else {
         std::fs::remove_file(path).map_err(io_err)
     }
@@ -793,6 +874,38 @@ mod tests {
         assert_eq!(done.load(Ordering::Relaxed), 3);
         assert!(copy_local(&src, &src.join("in"), &prog, &no).await.is_err(), "into itself");
         remove_local(&base).unwrap();
+    }
+
+    /// Un enlace que vuelve a su propia carpeta no hace copiar sin fin; se copia lo demas y se dice
+    /// cual falto. Borrar un enlace no toca lo que hay del otro lado.
+    #[tokio::test]
+    async fn a_link_back_to_its_folder_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, other, dst) = (dir.path().join("src"), dir.path().join("other"), dir.path().join("dst"));
+        for d in [&src, &other, &dst] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(src.join("a.txt"), b"a").unwrap();
+        std::fs::write(other.join("b.txt"), b"b").unwrap();
+        // Enlaces de carpeta de Windows (junctions): no piden permisos especiales.
+        #[cfg(windows)]
+        let link = |at: &Path, to: &Path| {
+            assert!(std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(at).arg(to).output().unwrap().status.success());
+        };
+        #[cfg(not(windows))]
+        let link = |at: &Path, to: &Path| std::os::unix::fs::symlink(to, at).unwrap();
+        link(&src.join("back"), &src);
+        link(&src.join("out"), &other);
+        assert!(list_local(&src.to_string_lossy()).unwrap().iter().filter(|e| e.link && e.dir).count() == 2);
+        let no = AtomicBool::new(false);
+        let e = copy_local(&src, &dst, &|_, _| {}, &no).await.unwrap_err().to_string();
+        assert!(e.contains("back") && !e.contains("out,"), "{e}");
+        let got = dst.join("src");
+        assert_eq!(std::fs::read(got.join("a.txt")).unwrap(), b"a");
+        assert_eq!(std::fs::read(got.join("out/b.txt")).unwrap(), b"b");
+        assert!(!got.join("back").exists());
+        remove_local(&src.join("out")).unwrap();
+        assert!(!src.join("out").exists() && other.join("b.txt").exists());
     }
 
     /// Reemplazar uno grande: cancelar o que la fuente se corte deja el de antes, entero, y nada
