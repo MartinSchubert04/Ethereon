@@ -4,7 +4,8 @@
 //!    mira `latest.json` del ultimo Release de GitHub.
 //! 2. Si hay una version nueva, la baja de fondo y verifica la firma.
 //! 3. Se instala sola solo si no se pierde nada: sin ventana abierta, con el vault
-//!    bloqueado y sin comandos del agente en curso.
+//!    bloqueado, sin comandos del agente en curso, sin archivos copiandose y con el servidor TFTP
+//!    apagado (un switch puede estar bajando su firmware).
 //! 4. Si no, la barra de arriba muestra "Update" y la persona decide cuando.
 //! 5. Antes de instalar a pedido, cada ventana cuenta que tiene abierto (pestañas, mosaicos,
 //!    lo que se veia en cada terminal, donde estaba la ventana) y eso se guarda en el vault.
@@ -220,8 +221,11 @@ mod tests {
 
 /// Ninguna ventana abierta: tampoco una de terminales, que se cortarian al reiniciar.
 fn is_idle(app: &AppHandle) -> bool {
-    let b = &app.state::<AppState>().broker;
-    app.webview_windows().is_empty() && !b.is_unlocked() && !b.busy()
+    let st = app.state::<AppState>();
+    // Si el TFTP esta tomado, se esta prendiendo o apagando ahora.
+    let tftp = st.tftp.try_lock().map_or(true, |t| t.is_some());
+    let b = &st.broker;
+    app.webview_windows().is_empty() && !b.is_unlocked() && !b.busy() && !st.sftps.copying() && !tftp
 }
 
 /// Cuanto se espera a que las ventanas cuenten que tienen abierto.

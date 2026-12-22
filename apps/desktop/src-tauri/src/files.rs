@@ -25,6 +25,13 @@ pub struct Sftps {
     next: AtomicU32,
 }
 
+impl Sftps {
+    /// Hay una transferencia en curso (siguen con la ventana cerrada).
+    pub fn copying(&self) -> bool {
+        !self.transfers.lock().unwrap().is_empty()
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum XferEvent {
@@ -317,4 +324,20 @@ pub async fn tftp_stop(s: State<'_, AppState>) -> Result<TftpStatus, Error> {
 #[tauri::command]
 pub async fn tftp_status(s: State<'_, AppState>) -> Result<TftpStatus, Error> {
     Ok(tftp_now(&s).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La actualizacion automatica espera a que terminen las transferencias (ver `is_idle`).
+    #[test]
+    fn copying_while_a_transfer_is_registered() {
+        let s = Sftps::default();
+        assert!(!s.copying());
+        s.transfers.lock().unwrap().insert(1, Default::default());
+        assert!(s.copying());
+        s.transfers.lock().unwrap().remove(&1);
+        assert!(!s.copying());
+    }
 }
