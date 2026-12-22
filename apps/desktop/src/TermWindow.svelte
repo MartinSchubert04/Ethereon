@@ -2,6 +2,8 @@
   import { overlay } from "./lib/overlay";
   // Ventana de terminales sacada de la principal: la barra con sus pestañas y las
   // terminales, sin vault. Las pestañas se pueden pasar a otra ventana o volver a la principal.
+  // Con el vault bloqueado se tapa igual que la principal (App.svelte): las terminales siguen
+  // andando atras, pero no se ven ni se les puede escribir.
   import { app, start } from "./lib/state.svelte";
   import { installShortcuts } from "./lib/shortcuts";
   import { initWindows } from "./lib/windows";
@@ -14,6 +16,7 @@
   import WorkspacePane from "./components/WorkspacePane.svelte";
   import HostKeyPrompt from "./components/HostKeyPrompt.svelte";
   import Confirm from "./components/Confirm.svelte";
+  import Unlock from "./views/Unlock.svelte";
   import { toastIn } from "./lib/motion";
   import { fade } from "svelte/transition";
 
@@ -22,22 +25,29 @@
   installShortcuts();
   initWindows();
   initEtherm();
+
+  const locked = $derived(!!app.status && !app.status.unlocked);
+  const on = (k: number) => !locked && app.activeTerm === k;
 </script>
 
 <div class="frame">
-  <Titlebar />
-  <div class="view">
+  <Titlebar {locked} />
+  <div class="body">
+  <!-- Invisible e inerte, no desmontado: lo que corre en las terminales no se corta (ver App.svelte). -->
+  <div class="view" class:hidden={locked} inert={locked}>
     {#each app.terms as t (t.key)}
       <div class="term-wrap" class:shown={app.activeTerm === t.key}>
         {#if t.members && !t.layout}
-          <WorkspacePane tab={t} active={app.activeTerm === t.key} />
+          <WorkspacePane tab={t} active={on(t.key)} />
         {:else if t.sftp}
-          <SftpPane tab={t} active={app.activeTerm === t.key} />
+          <SftpPane tab={t} active={on(t.key)} />
         {:else}
-          <TilePane tab={t} active={app.activeTerm === t.key} />
+          <TilePane tab={t} active={on(t.key)} />
         {/if}
       </div>
     {/each}
+  </div>
+  {#if locked}<div class="cover"><Unlock /></div>{/if}
   </div>
 </div>
 
@@ -58,10 +68,24 @@
     display: flex;
     flex-direction: column;
   }
-  .view {
+  .body {
     position: relative;
     flex: 1;
     min-height: 0;
+  }
+  .view {
+    position: absolute;
+    inset: 0;
+  }
+  /* Opacidad y no visibility: las terminales se muestran con visibility:visible y le ganarian. */
+  .view.hidden {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .cover {
+    position: absolute;
+    inset: 0;
+    z-index: 40;
   }
   .term-wrap {
     position: absolute;
