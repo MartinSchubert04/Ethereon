@@ -2635,10 +2635,16 @@ fn run() -> Result<(), String> {
             let at = if e.line > 0 { format!(":{}:{}", e.line, e.col) } else { String::new() };
             return Err(format!("{path}{at}: {}", e.message));
         }
-        let current = loaded(&mut loading).cfg;
+        let l = loaded(&mut loading);
+        // Con errores no se sabe que tiene, y quedarian opciones de antes sin reemplazar.
+        if let Some(e) = l.issues.iter().find(|i| i.error && i.file == config::file::FILE) {
+            return Err(format!("Nothing imported, fix this first: {e}"));
+        }
         let dir = config::config_dir().ok_or("No configuration folder (USERPROFILE is not set).")?;
-        config::file::save_changes(&dir.join(config::file::FILE), &current, &cfg)?;
-        config::json::refresh(&dir, &cfg);
+        config::file::save_changes(&dir.join(config::file::FILE), &l.cfg, &cfg)?;
+        if dir.join(config::json::FILE).is_file() {
+            config::json::write(&dir, &cfg)?;
+        }
         return Ok(());
     }
     // --check-design <nombre|carpeta>: prueba un diseño de cover y overlay (cover/check.rs). El
