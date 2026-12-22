@@ -1,5 +1,6 @@
 // Tipos y llamadas al backend. Los nombres siguen a los structs de Rust (snake_case).
 import { invoke, Channel } from "@tauri-apps/api/core";
+import { Writes } from "./writes";
 
 export type Env = "none" | "prod" | "test" | "dev";
 export type Mode = "inspect" | "approval" | "guarded" | "unrestricted" | "off";
@@ -361,6 +362,9 @@ export type XferEvent =
 /** La salida llega como ArrayBuffer; como lista de numeros si la ventana uso el IPC de respaldo. */
 export type TermEvent = ArrayBuffer | number[] | { kind: "exit"; code: number | null } | { kind: "replayed" };
 
+/** Lo que se escribe en las terminales, en orden. */
+const writes = new Writes((id, data) => invoke<void>("term_write", { id, data }));
+
 export const api = {
   status: () => invoke<Status>("status"),
   create: (password: string) => invoke<void>("vault_create", { password }),
@@ -431,7 +435,7 @@ export const api = {
   updateEverySet: (minutes: number) => invoke<void>("update_every_set", { minutes }),
   termOpen: (host: string, cols: number, rows: number, onEvent: Channel<TermEvent>) =>
     invoke<number>("term_open", { host, cols, rows, onEvent }),
-  termWrite: (id: number, data: string) => invoke<void>("term_write", { id, data }),
+  termWrite: (id: number, data: string) => writes.write(id, data),
   /** La tecla Break de PuTTY, en una consola serial. */
   termBreak: (id: number) => invoke<void>("term_break", { id }),
   /** Guarda la imagen del portapapeles como PNG temporal y devuelve su ruta (shells locales). */
