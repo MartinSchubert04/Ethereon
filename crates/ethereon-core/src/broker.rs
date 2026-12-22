@@ -1322,22 +1322,32 @@ impl Broker {
         let mut attempt = 0;
         let out = loop {
             let conn = self.serial_connection(h).map_err(|_| generic("could not open the port"))?;
+            let mut sent = false;
             let res: std::io::Result<serial::ExecOut> = async {
                 self.serial_ready(h, conn.clone(), None).await?;
+                sent = true;
                 let (c, cmd, p) = (conn.clone(), command.to_string(), prompt.clone());
                 tokio::task::spawn_blocking(move || serial::exec(&c, &cmd, &p, timeout, max)).await.map_err(|e| std::io::Error::other(e.to_string()))?
             }
             .await;
             match res {
                 Ok(o) => break o,
-                // El puerto se cerro debajo (se desenchufo el cable): una vez mas con uno nuevo.
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe && attempt == 0 => {
+                // El puerto se cerro debajo (se desenchufo el cable): una vez mas con uno nuevo,
+                // salvo que el comando ya haya salido (correria dos veces).
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe && attempt == 0 && !sent => {
                     self.drop_serial(&h.name);
                     attempt += 1;
                 }
                 Err(e) => {
                     self.conn_log(&h.name)(format!("Command failed: {e}"));
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        self.drop_serial(&h.name);
+                    }
+                    if let Some(told) = e.get_ref().and_then(|x| x.downcast_ref::<serial::Told>()) {
+                        return Err(Error::Invalid(format!("serial console of `{}`: {told}", h.name)));
+                    }
                     return Err(match e.kind() {
+                        _ if sent => generic("the port closed while the command was running, so it may have run"),
                         std::io::ErrorKind::PermissionDenied => generic("the console asked for a login that the host does not have"),
                         std::io::ErrorKind::TimedOut => generic("the device did not show a prompt"),
                         _ => generic("the port failed"),

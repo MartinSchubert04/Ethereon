@@ -401,11 +401,13 @@ pub async fn exec(
     conn.touch();
     let mut ch = conn.target().channel_open_session().await?;
     ch.exec(true, command).await?;
+    // Desde aca el comando pudo haber arrancado: si la conexion se cae no es un error que
+    // quien llama reintente (correria dos veces), sino un comando sin codigo de salida.
     if let Some(s) = stdin {
         let line = Zeroizing::new(format!("{}\n", s.as_str()).into_bytes());
-        ch.data(&line[..]).await?;
+        let _ = ch.data(&line[..]).await;
     }
-    ch.eof().await?;
+    let _ = ch.eof().await;
 
     let mut r = ExecResult::default();
     let deadline = tokio::time::Instant::now() + timeout;
