@@ -746,8 +746,7 @@ impl Broker {
     /// base del modo Inspect cuando el host no tiene la suya: en un equipo de red los
     /// comandos que no cambian nada son `show`, `display`, `get`...
     pub fn evaluate(h: &Host, command: &str, pol: &Policy, deny: &[String]) -> Verdict {
-        let base = if h.is_serial() { policy::default_allowlist_serial() } else { policy::default_allowlist() };
-        policy::evaluate_with(command, pol, deny, &base)
+        policy::evaluate_with(command, pol, deny, h.is_serial())
     }
 
     /// El comando solo mira: pasaria el modo Inspect del host (su lista o lo que decide

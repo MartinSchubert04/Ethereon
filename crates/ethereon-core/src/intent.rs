@@ -163,6 +163,39 @@ pub fn special(c: &Simple) -> Option<Result<(), String>> {
     })
 }
 
+/// Como `special`, en una consola serie. Del otro lado puede haber un Linux, pero tambien un
+/// equipo de red, donde `set`, `export`, `ip` o `hostname` configuran: esos los decide la lista.
+pub fn special_serial(c: &Simple) -> Option<Result<(), String>> {
+    match c.program() {
+        "set" | "declare" | "typeset" | "local" | "export" | "readonly" | "hostname" | "ip" | "date" | "uniq" | "mount" | "read" | "wait" => None,
+        "diagnose" => Some(diagnose(c)),
+        _ => special(c),
+    }
+}
+
+/// `diagnose` (FortiOS): pasa si llega a una palabra que muestra (`list`, `status`, `top`...)
+/// sin pasar antes por una que cambia (`kill`, `clear`, `test`...), tambien abreviada.
+fn diagnose(c: &Simple) -> Result<(), String> {
+    const LOOKS: &[&str] = &[
+        "list", "status", "stat", "stats", "show", "info", "get", "top", "top-summary", "top-mem", "top-fd", "dump", "summary",
+        "checksum", "sysinfo", "deviceinfo", "versions", "read", "filter", "sniffer",
+    ];
+    const CHANGES: &[&str] = &[
+        "kill", "clear", "delete", "flush", "reset", "restart", "reboot", "shutdown", "set", "add", "remove", "enable", "disable", "start",
+        "stop", "test", "down", "up", "write", "format", "upload", "execute", "force", "sync", "update", "failover", "purge", "crash",
+    ];
+    for w in c.args() {
+        let t = w.text.to_ascii_lowercase();
+        if LOOKS.contains(&t.as_str()) {
+            return Ok(());
+        }
+        if CHANGES.iter().any(|x| t.len() > 1 && (x.starts_with(&t) || t.starts_with(x))) {
+            break;
+        }
+    }
+    Err("this `diagnose` can change something".into())
+}
+
 /// `bash -n script` (revisa la sintaxis) o `--version`: la `n` tiene que estar entre las
 /// opciones del principio y sin `-c` (`bash -c 'cmd' -n` corre `cmd`).
 fn shell_noexec(args: &[Word]) -> bool {
@@ -1392,11 +1425,11 @@ fn unzip(c: &Simple) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use crate::model::{Mode, Policy};
-    use crate::policy::{default_allowlist, default_denylist, evaluate_with, Verdict};
+    use crate::policy::{default_denylist, evaluate, Verdict};
 
     fn inspects(cmd: &str) -> Verdict {
         let p = Policy { mode: Mode::Inspect, ..Default::default() };
-        evaluate_with(cmd, &p, &default_denylist(), &default_allowlist())
+        evaluate(cmd, &p, &default_denylist())
     }
 
     /// Lo que se usa todos los dias para mirar un cluster y sus servidores: pasa.

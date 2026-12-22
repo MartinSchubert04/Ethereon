@@ -107,15 +107,19 @@ pub fn default_allowlist() -> Vec<String> {
 /// Lista base del modo Inspect para una consola serial (equipos de red: IOS, NX-OS,
 /// Junos, Comware, FortiOS, EdgeOS, MikroTik...): lo que muestra sin cambiar nada, y los
 /// filtros que van despues del `|` (`show run | include ip`). Como la de shell, se
-/// reemplaza por la lista propia del host o del grupo si la tiene.
+/// reemplaza por la lista propia del host o del grupo si la tiene. `diagnose` (FortiOS) lo
+/// decide `intent.rs`.
 pub fn default_allowlist_serial() -> Vec<String> {
     [
         "show", "display", "get", "dir", "more", "ping", "traceroute", "tracert", "where", "who", "whoami", "uptime",
-        "version", "ls", "cat", "pwd", "diagnose", "execute ping|traceroute",
+        "version", "ls", "cat", "pwd", "execute ping|traceroute",
         "terminal length|width|monitor|no", "screen-length", "set cli screen-length|complete-on-space",
-        "/system resource print", "/interface print", "/ip address print", "/export",
+        // MikroTik: `file=` escribe un archivo y `[...]` corre otro comando.
+        "/system resource print !f*=* !*[[]*", "/interface print !f*=* !*[[]*", "/ip address print !f*=* !*[[]*", "/export !f*=* !*[[]*",
         // Filtros de salida (lo que va despues de `|`).
-        "include", "exclude", "begin", "section", "count", "grep", "last", "match", "except", "find", "trim", "no-more",
+        "include", "exclude", "begin", "section", "count", "grep", "last", "match", "except", "trim", "no-more",
+        // En una consola de Linux es el programa.
+        "find !-exec !-execdir !-ok !-okdir !-delete !-fprint !-fprint0 !-fprintf !-fls",
         "json", "xml", "display set|xml|json|inheritance",
     ]
     .iter()
@@ -125,12 +129,12 @@ pub fn default_allowlist_serial() -> Vec<String> {
 
 /// Con la lista base de shell en modo Inspect (ver `evaluate_with`).
 pub fn evaluate(cmd: &str, policy: &Policy, global_deny: &[String]) -> Verdict {
-    evaluate_with(cmd, policy, global_deny, &default_allowlist())
+    evaluate_with(cmd, policy, global_deny, false)
 }
 
-/// `default_allow` es la lista que vale en modo Inspect cuando `policy.allow` esta vacia: la
-/// de shell para un host SSH, la de equipos de red para uno serial.
-pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], default_allow: &[String]) -> Verdict {
+/// Con `serial`, el modo Inspect sin lista propia usa la de equipos de red, y una palabra como
+/// `set` o `export` no se lee como el builtin de bash.
+pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], serial: bool) -> Verdict {
     if policy.mode == Mode::Off {
         return Verdict::Deny("the agent has no access to this host".into());
     }
@@ -174,7 +178,12 @@ pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], default
             }
             // La lista propia del host reemplaza a la base y a lo que sabe `intent.rs`.
             let own = !policy.allow.is_empty();
-            let allow: Vec<Rule> = if own { &policy.allow[..] } else { default_allow }.iter().map(|s| Rule::parse(s)).collect();
+            let base = match serial {
+                _ if own => policy.allow.clone(),
+                true => default_allowlist_serial(),
+                false => default_allowlist(),
+            };
+            let allow: Vec<Rule> = base.iter().map(|s| Rule::parse(s)).collect();
             for c in &cmds {
                 if let Err(why) = intent::redirects_ok(c) {
                     return Verdict::Deny(format!("inspect host: {why}"));
@@ -187,7 +196,7 @@ pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], default
                     continue;
                 }
                 if !own {
-                    match intent::special(c) {
+                    match if serial { intent::special_serial(c) } else { intent::special(c) } {
                         Some(Ok(())) => continue,
                         Some(Err(why)) => return Verdict::Deny(format!("inspect host: {why}")),
                         None => {}
@@ -312,7 +321,9 @@ impl Rule {
 
     fn fits(&self, c: &Simple, forbid: bool) -> bool {
         let Rule::Cmd { prog, toks } = self else { return false };
-        if c.argv.is_empty() || !prog.split('|').any(|p| glob(p, c.program())) {
+        // Una regla con `/` nombra el programa entero: `/interface print` en un MikroTik.
+        let named = |p: &str| glob(p, c.program()) || (p.contains('/') && glob(p, &c.argv[0].text));
+        if c.argv.is_empty() || !prog.split('|').any(named) {
             return false;
         }
         let args = c.args();
@@ -903,8 +914,7 @@ mod tests {
     /// pasan, los que configuran o reinician no.
     #[test]
     fn serial_inspect_list() {
-        let base = default_allowlist_serial();
-        let ok = |cmd: &str| evaluate_with(cmd, &pol(Mode::Inspect), &default_denylist(), &base);
+        let ok = |cmd: &str| evaluate_with(cmd, &pol(Mode::Inspect), &default_denylist(), true);
         for cmd in [
             "show running-config",
             "show ip interface brief | include up",
@@ -914,17 +924,33 @@ mod tests {
             "show configuration | display set | match ge-0/0/0",
             "terminal length 0",
             "ping 10.0.0.1",
+            "set cli screen-length 0",
+            "/interface print",
+            "/ip address print detail",
+            "/export",
+            "diagnose sys top 2 5",
+            "diagnose sys ha status",
+            "diagnose vpn tunnel list name x",
+            "diagnose hardware deviceinfo nic port1",
+            "show version | find Uptime",
+            "find /var/log -name '*.log'",
+            "oc get pods",
+            "awk '{print $1}' f",
         ] {
             assert_eq!(ok(cmd), Verdict::Allow, "{cmd}");
         }
-        for cmd in ["configure terminal", "reload", "write memory", "copy running-config startup-config", "erase startup-config", "show run > x"] {
+        for cmd in ["configure terminal", "reload", "write memory", "copy running-config startup-config", "erase startup-config", "show run > x",
+            "set vlan 10", "set system host-name x", "export configuration to x", "hostname x", "ip address 1.1.1.1 255.255.255.0", "ip route",
+            "diagnose sys kill 9 100", "diagnose sys kil 9 list", "diagnose sys session clear", "diagnose test application wad 99",
+            "diagnose vpn tunnel flush", "diagnose", "/interface print file=x", "/export file=x", "/export fil=x", "/interface disable ether1",
+            "/system reboot", "/interface print where [/system reboot]", "find / -delete", "show run | redirect flash:x"] {
             assert!(denied(&ok(cmd)), "{cmd}");
         }
         // La lista propia del host manda, como en SSH.
         let mut p = pol(Mode::Inspect);
         p.allow = vec!["show version".into()];
-        assert_eq!(evaluate_with("show version", &p, &default_denylist(), &base), Verdict::Allow);
-        assert!(denied(&evaluate_with("show running-config", &p, &default_denylist(), &base)));
+        assert_eq!(evaluate_with("show version", &p, &default_denylist(), true), Verdict::Allow);
+        assert!(denied(&evaluate_with("show running-config", &p, &default_denylist(), true)));
     }
 
     #[test]
