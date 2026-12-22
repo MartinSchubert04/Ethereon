@@ -282,6 +282,7 @@ pub async fn apply(app: &AppHandle) {
         crate::etherm::reattach_all(app);
         set_info(app, None);
         log::error!("no se pudo actualizar: {e}");
+        let _ = app.emit("update-error", format!("The update could not be installed: {e}"));
     }
 }
 

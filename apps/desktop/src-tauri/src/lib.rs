@@ -8,6 +8,7 @@ mod files;
 pub mod handoff;
 mod fonts;
 mod hotkey;
+mod logfile;
 mod owner;
 mod remember;
 mod sound;
@@ -232,7 +233,6 @@ fn refresh_tray(app: &AppHandle) {
     }
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// Las variables `WEBVIEW2_*` abren el navegador de la interfaz a otros programas (el puerto de
 /// depuracion, por ejemplo): en la app instalada y con el vault de verdad no se aceptan. `data` es
 /// `ETHEREON_DATA_DIR`: una copia de prueba, con otro vault, las sigue usando.
@@ -254,9 +254,10 @@ fn drop_webview_vars() {
     }
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let mut builder = tauri::Builder::default();
     drop_webview_vars();
+    let mut builder = tauri::Builder::default();
     // Una copia de prueba (con su propio vault, ver data_dir) corre al lado de la de verdad:
     // si no, se la pasa a la que ya esta abierta y se cierra.
     if std::env::var_os("ETHEREON_DATA_DIR").is_none() {
@@ -287,6 +288,7 @@ pub fn run() {
             let handle = app.handle().clone();
             let dir = data_dir(&handle);
             let _ = std::fs::create_dir_all(&dir);
+            logfile::start(&dir);
             let cfg_path = dir.join("config.json");
             let mut config: LocalConfig =
                 std::fs::read(&cfg_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -325,11 +327,18 @@ pub fn run() {
             let h = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let addr = SocketAddr::from(([127, 0, 0, 1], config.port));
-                if let Err(e) = ethereon_core::mcp::serve(broker, addr).await {
-                    let msg = format!("could not listen on {addr}: {e}");
-                    log::error!("{msg}");
-                    *h.state::<AppState>().mcp_error.lock().unwrap() = Some(msg);
-                }
+                ethereon_core::mcp::keep_serving(broker, addr, std::time::Duration::from_secs(2), |state| {
+                    let was = std::mem::replace(&mut *h.state::<AppState>().mcp_error.lock().unwrap(), state.clone());
+                    if was == state {
+                        return; // sigue igual que en el intento anterior
+                    }
+                    match state {
+                        Some(msg) => log::error!("{msg}"),
+                        None => log::info!("MCP escuchando otra vez en {addr}"),
+                    }
+                    let _ = h.emit("data", ());
+                })
+                .await;
             });
 
             build_tray(&handle)?;
@@ -523,15 +532,6 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    /// Guardar la ventana no pierde el puerto; y si el archivo esta pero no se puede leer, no se
-    /// guarda encima.
-    #[test]
-    fn an_unreadable_config_is_not_overwritten() {
-        let dir = std::env::temp_dir().join(format!("ethereon-config-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("folder.json")).unwrap();
-        assert_eq!(config_to_update(&dir.join("none.json")).unwrap().port, DEFAULT_PORT);
-        std::fs::write(dir.join("config.json"), br#"{"port": 9123}"#).unwrap();
-        assert_eq!(config_to_update(&dir.join("config.json")).unwrap().port, 9123);
     #[test]
     fn webview_vars_only_in_a_test_copy() {
         let (tmp, home) = (std::env::temp_dir(), PathBuf::from("C:/no/existe"));
@@ -542,6 +542,15 @@ mod tests {
         assert!(webview_vars_allowed(true, None, Some(&home)));
     }
 
+    /// Guardar la ventana no pierde el puerto; y si el archivo esta pero no se puede leer, no se
+    /// guarda encima.
+    #[test]
+    fn an_unreadable_config_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("ethereon-config-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder.json")).unwrap();
+        assert_eq!(config_to_update(&dir.join("none.json")).unwrap().port, DEFAULT_PORT);
+        std::fs::write(dir.join("config.json"), br#"{"port": 9123}"#).unwrap();
+        assert_eq!(config_to_update(&dir.join("config.json")).unwrap().port, 9123);
         // Una carpeta con ese nombre: esta, pero leerla falla.
         assert!(config_to_update(&dir.join("folder.json")).is_none());
         let _ = std::fs::remove_dir_all(&dir);

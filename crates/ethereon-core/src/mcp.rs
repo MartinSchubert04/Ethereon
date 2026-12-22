@@ -70,8 +70,30 @@ pub fn router(b: Arc<Broker>) -> Router {
 }
 
 pub async fn serve(b: Arc<Broker>, addr: SocketAddr) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve_on(b, tokio::net::TcpListener::bind(addr).await?).await
+}
+
+async fn serve_on(b: Arc<Broker>, listener: tokio::net::TcpListener) -> std::io::Result<()> {
     axum::serve(listener, router(b).into_make_service_with_connect_info::<SocketAddr>()).await
+}
+
+/// Atiende en `addr` y, si otro programa tiene el puerto (o se cae), sigue probando cada vez mas
+/// espaciado, hasta un minuto. `state` recibe el error de cada intento, o `None` cuando anda.
+pub async fn keep_serving(b: Arc<Broker>, addr: SocketAddr, first: std::time::Duration, state: impl Fn(Option<String>)) {
+    let mut wait = first;
+    loop {
+        let e = match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => {
+                state(None);
+                wait = first;
+                serve_on(b.clone(), l).await.err().map_or("the server stopped".into(), |e| e.to_string())
+            }
+            Err(e) => e.to_string(),
+        };
+        state(Some(format!("could not listen on {addr}: {e}")));
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(std::time::Duration::from_secs(60));
+    }
 }
 
 fn tools() -> Value {
@@ -433,7 +455,32 @@ fn console_input(args: &Value) -> crate::broker::ConsoleInput {
 
 #[cfg(test)]
 mod tests {
-    use super::local_origin;
+    use super::*;
+
+    struct Quiet;
+    impl crate::Notifier for Quiet {
+        fn event(&self, _: &str, _: Value) {}
+        fn notify(&self, _: &str, _: &str, _: &str) {}
+    }
+
+    /// Con el puerto tomado avisa, y cuando se libera empieza a atender sin reiniciar la app.
+    #[tokio::test]
+    async fn it_starts_once_the_port_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Broker::new(dir.path().to_path_buf(), Arc::new(Quiet));
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = other.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let run = tokio::spawn(keep_serving(b, addr, std::time::Duration::from_millis(20), move |s| {
+            let _ = tx.send(s);
+        }));
+        assert!(rx.recv().await.unwrap().unwrap().contains("could not listen"));
+        drop(other);
+        let up = tokio::time::timeout(std::time::Duration::from_secs(10), async { while rx.recv().await.unwrap().is_some() {} });
+        up.await.expect("no volvio a probar");
+        tokio::net::TcpStream::connect(addr).await.unwrap();
+        run.abort();
+    }
 
     #[test]
     fn only_local_pages_may_call() {

@@ -49,6 +49,15 @@ copying and pasting. Playwright tests against the same vite also write there.
   `vite.config.ts` (`imageCanvasSynchronized`). What revealed it: the `focus` switch, and that the
   draw counter didn't go up on losing focus only when there was an image.
 
+# Ethereon: the error log
+
+Errors (a failed update, the MCP port taken, a panic) go to `ethereon.log` in the data folder
+(`%APPDATA%\app.ethereon.ssh`), which rolls over to `ethereon.old.log` at 256 KB. It is plain text and an
+agent could read it, so never log commands, addresses or credentials. See `src-tauri/src/logfile.rs`.
+
+In a release build with the real vault the `WEBVIEW2_*` variables (remote debugging, user data folder)
+are ignored. A test copy with its own `ETHEREON_DATA_DIR` still takes them.
+
 # Etherm: the events log
 
 Something that goes wrong hours into a long-running Etherm host (a design's overlay that stops

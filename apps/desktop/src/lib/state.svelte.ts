@@ -265,6 +265,7 @@ export function start() {
   listen<UpdateInfo | null>("update", (e) => {
     app.update = e.payload;
   });
+  listen<string>("update-error", (e) => toast(e.payload, true));
   api.updateStatus().then((u) => (app.update = u));
   // Usar la interfaz posterga el autobloqueo (como mucho un aviso cada 30 s).
   let last = 0;
