@@ -233,8 +233,30 @@ fn refresh_tray(app: &AppHandle) {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Las variables `WEBVIEW2_*` abren el navegador de la interfaz a otros programas (el puerto de
+/// depuracion, por ejemplo): en la app instalada y con el vault de verdad no se aceptan. `data` es
+/// `ETHEREON_DATA_DIR`: una copia de prueba, con otro vault, las sigue usando.
+fn webview_vars_allowed(debug: bool, data: Option<&std::path::Path>, real: Option<&std::path::Path>) -> bool {
+    let full = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    debug || data.is_some_and(|d| real.map_or(true, |r| full(d) != full(r)))
+}
+
+fn drop_webview_vars() {
+    let data = std::env::var_os("ETHEREON_DATA_DIR").map(PathBuf::from);
+    let real = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("app.ethereon.ssh"));
+    if webview_vars_allowed(cfg!(debug_assertions), data.as_deref(), real.as_deref()) {
+        return;
+    }
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_") {
+            std::env::remove_var(k);
+        }
+    }
+}
+
 pub fn run() {
     let mut builder = tauri::Builder::default();
+    drop_webview_vars();
     // Una copia de prueba (con su propio vault, ver data_dir) corre al lado de la de verdad:
     // si no, se la pasa a la que ya esta abierta y se cierra.
     if std::env::var_os("ETHEREON_DATA_DIR").is_none() {
@@ -510,6 +532,16 @@ mod tests {
         assert_eq!(config_to_update(&dir.join("none.json")).unwrap().port, DEFAULT_PORT);
         std::fs::write(dir.join("config.json"), br#"{"port": 9123}"#).unwrap();
         assert_eq!(config_to_update(&dir.join("config.json")).unwrap().port, 9123);
+    #[test]
+    fn webview_vars_only_in_a_test_copy() {
+        let (tmp, home) = (std::env::temp_dir(), PathBuf::from("C:/no/existe"));
+        assert!(!webview_vars_allowed(false, None, Some(&home)));
+        assert!(webview_vars_allowed(false, Some(&tmp), Some(&home)));
+        // La carpeta de verdad, escrita de otra forma.
+        assert!(!webview_vars_allowed(false, Some(&tmp.join(".")), Some(&tmp)));
+        assert!(webview_vars_allowed(true, None, Some(&home)));
+    }
+
         // Una carpeta con ese nombre: esta, pero leerla falla.
         assert!(config_to_update(&dir.join("folder.json")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
