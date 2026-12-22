@@ -82,8 +82,11 @@ impl Profile {
 
     /// Donde esta el bloque: (inicio, fin) en bytes, el fin incluye el salto de linea de la marca.
     fn find(&self) -> Option<(usize, usize)> {
-        let start = self.text.find(BEGIN)?;
-        let end_mark = start + self.text[start..].find(END)?;
+        // El principio que va con el primer final: si a otro bloque le borraron el suyo, lo que hay en
+        // el medio es del usuario.
+        let first = self.text.find(BEGIN)?;
+        let end_mark = first + self.text[first..].find(END)?;
+        let start = self.text[..end_mark].rfind(BEGIN)?;
         let mut end = end_mark + END.len();
         if self.text[end..].starts_with("\r\n") {
             end += 2;
@@ -295,6 +298,23 @@ mod tests {
             assert_eq!(back.trim_end(), text.trim_end(), "{name}");
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    /// Un bloque al que le borraron la marca del final: conectar y desconectar no se llevan lo que el
+    /// usuario tiene despues.
+    #[test]
+    fn a_block_without_its_end_keeps_the_rest() {
+        let path = tmp("no-end");
+        let mine = format!("{BEGIN}\nold line\nSet-Alias g git\n");
+        std::fs::write(&path, &mine).unwrap();
+        let p = Profile::read(&path).unwrap();
+        assert_eq!(p.status(), Status::Disconnected);
+        std::fs::write(&path, p.connected()).unwrap();
+        let p = Profile::read(&path).unwrap();
+        assert_eq!(p.status(), Status::Connected);
+        assert!(p.connected().contains("Set-Alias g git"));
+        assert_eq!(p.disconnected().trim_end(), mine.trim_end());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
