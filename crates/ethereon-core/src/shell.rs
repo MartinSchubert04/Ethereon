@@ -49,6 +49,8 @@ pub struct Word {
     pub(crate) split: bool,
     /// Salio de una variable: no es una palabra clave aunque diga `if` o `case`.
     pub(crate) expanded: bool,
+    /// Donde hay `{`, `}`, `,` y `.` sin comillas: lo que bash expande (`/etc/{a,b}`).
+    pub(crate) bare: Vec<usize>,
 }
 
 impl Word {
@@ -300,6 +302,8 @@ fn is_num_text(t: &str) -> bool {
 }
 
 struct Out {
+    /// Lo que le entra por el pipe al comando que se esta revisando, si se sabe.
+    feed: Option<String>,
     cmds: Vec<Simple>,
     known: Known,
     facts: Facts,
@@ -319,6 +323,7 @@ struct Out {
 impl Out {
     fn new(known: Known) -> Out {
         Out {
+            feed: None,
             cmds: Vec::new(),
             known,
             facts: Facts::default(),
@@ -838,6 +843,16 @@ fn reads_as_command(body: &[char]) -> bool {
 /// Agrega una palabra al comando; si trae el valor de una variable sin comillas, la parte
 /// como lo hace la shell.
 fn push_word(cur: &mut Simple, mut w: Word) {
+    let bare = std::mem::take(&mut w.bare);
+    // `X={a,b}` no se expande (salvo en `export X={a,b}`, que es un argumento).
+    let assigns = is_assignment(&w) && cur.argv.iter().all(|a| is_keyword(a) || is_assignment(a));
+    if !assigns {
+        match braces(&w, &bare) {
+            Some(Ok(words)) if !w.split => return cur.argv.extend(words),
+            Some(_) => w.hide = Some("this `{...}` cannot be expanded here".into()),
+            None => {}
+        }
+    }
     if !w.split {
         cur.argv.push(w);
         return;
@@ -876,6 +891,99 @@ fn push_word(cur: &mut Simple, mut w: Word) {
     if first && (w.hide.is_some() || w.note.is_some()) {
         cur.argv.push(w);
     }
+}
+
+/// Un numero que no se sabe cual es, dentro de una expansion de llaves (`{1..5000}`).
+const SOME_NUMBER: char = '\0';
+
+/// Las palabras que arma bash con las llaves sin comillas de `w` (`/etc/{a,b}`, `{a..f}`), o
+/// None si no hay que expandir. `Err` si son demasiadas.
+fn braces(w: &Word, bare: &[usize]) -> Option<Result<Vec<Word>, ()>> {
+    let t: Vec<(char, bool)> = w.text.char_indices().map(|(i, c)| (c, bare.binary_search(&i).is_ok())).collect();
+    if !t.contains(&('{', true)) {
+        return None;
+    }
+    let all = match brace_list(&t, 0) {
+        Ok(all) if all.len() == 1 && all[0].len() == t.len() => return None,
+        Ok(all) => all,
+        Err(()) => return Some(Err(())),
+    };
+    let word = |t: Vec<(char, bool)>| {
+        let some = t.iter().any(|(c, _)| *c == SOME_NUMBER);
+        let text: String = t.iter().map(|(c, _)| *c).collect();
+        Word {
+            numtext: if w.dynamic { "x".into() } else { text.replace(SOME_NUMBER, "0") },
+            text: text.replace(SOME_NUMBER, "$n"),
+            dynamic: w.dynamic || some,
+            ..w.clone()
+        }
+    };
+    Some(Ok(all.into_iter().filter(|t| !t.is_empty() || w.quoted).map(word).collect()))
+}
+
+fn brace_list(t: &[(char, bool)], depth: usize) -> Result<Vec<Vec<(char, bool)>>, ()> {
+    if depth > 64 {
+        return Err(());
+    }
+    for i in (0..t.len()).filter(|&i| t[i] == ('{', true)) {
+        // El cierre, y las comas de este nivel.
+        let (mut level, mut cuts, mut end) = (0, vec![i], None);
+        for (j, c) in t.iter().enumerate().skip(i) {
+            match c {
+                ('{', true) => level += 1,
+                ('}', true) => level -= 1,
+                (',', true) if level == 1 => cuts.push(j),
+                _ => {}
+            }
+            if level == 0 {
+                end = Some(j);
+                break;
+            }
+        }
+        let Some(end) = end else { continue };
+        let mut parts: Vec<Vec<(char, bool)>> = Vec::new();
+        if cuts.len() > 1 {
+            cuts.push(end);
+            for c in cuts.windows(2) {
+                parts.extend(brace_list(&t[c[0] + 1..c[1]], depth + 1)?);
+            }
+        } else {
+            match brace_range(&t[i + 1..end]) {
+                Some(p) => parts = p.into_iter().map(|p| p.chars().map(|c| (c, false)).collect()).collect(),
+                None => continue,
+            }
+        }
+        let tails = brace_list(&t[end + 1..], depth + 1)?;
+        if parts.len() * tails.len() > 2000 {
+            return Err(());
+        }
+        return Ok(parts.iter().flat_map(|p| tails.iter().map(move |q| [&t[..i], p, q].concat())).collect());
+    }
+    Ok(vec![t.to_vec()])
+}
+
+/// `a..e`, `1..9`, `1..9..2`. De una lista larga de numeros, los primeros y uno cualquiera.
+fn brace_range(t: &[(char, bool)]) -> Option<Vec<String>> {
+    let text: String = t.iter().map(|(c, _)| *c).collect();
+    let p: Vec<&str> = text.split("..").collect();
+    if !(2..=3).contains(&p.len()) || t.iter().any(|(c, bare)| *c == '.' && !bare) {
+        return None;
+    }
+    let step: i64 = p.get(2).map_or(Some(1), |s| s.parse().ok())?;
+    if let (Ok(a), Ok(b)) = (p[0].parse::<i64>(), p[1].parse::<i64>()) {
+        let count = a.abs_diff(b) / step.unsigned_abs().max(1) + 1;
+        let dir = if a <= b { 1 } else { -1 };
+        let step = i64::try_from(step.unsigned_abs().max(1)).ok()?;
+        let mut out: Vec<String> = (0..count.min(10) as i64).filter_map(|k| a.checked_add(dir * k.checked_mul(step)?)).map(|n| n.to_string()).collect();
+        if count > 10 || p[0].starts_with('0') || p[1].starts_with('0') {
+            out.push(SOME_NUMBER.to_string());
+        }
+        return Some(out);
+    }
+    let one = |s: &str| (s.len() == 1).then(|| s.as_bytes()[0]).filter(|c| c.is_ascii_alphabetic());
+    let (a, b) = (one(p[0])?, one(p[1])?);
+    let all: Vec<String> = (a.min(b)..=a.max(b)).map(|c| char::from(c).to_string()).collect();
+    Some(if a <= b { all } else { all.into_iter().rev().collect() })
 }
 
 /// `{` y `}` solo separan cuando van sueltos (grupos `{ cmd; }`), no en `a{b,c}`.
@@ -922,7 +1030,13 @@ fn redirect_target(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Res
     if i >= s.len() || is_op(s[i]) {
         return Err("redirection without a target".into());
     }
-    read_word(s, i, out, depth)
+    let (mut w, i) = read_word(s, i, out, depth)?;
+    let bare = std::mem::take(&mut w.bare);
+    match braces(&w, &bare) {
+        None => Ok((w, i)),
+        Some(Ok(mut all)) if all.len() == 1 => Ok((all.remove(0), i)),
+        Some(_) => Err("a redirection to several files is not supported".into()),
+    }
 }
 
 /// `\r` de un fin de linea de Windows.
@@ -1188,6 +1302,33 @@ fn subst(w: &mut Word, v: &str, quoted: bool) {
     }
 }
 
+/// Lo que escribe un `$(echo TEXTO)`: es ese texto (`rm $(echo -rf) x` es `rm -rf x`). `before`
+/// es cuantos comandos habia antes de leer lo de adentro.
+fn printed(inner: &str, out: &Out, before: usize) -> Option<String> {
+    let first = inner.trim_start();
+    if out.len() != before + 1 || !(first.starts_with("echo") || first.starts_with("printf")) {
+        return None;
+    }
+    output_of(&out.cmds[before])
+}
+
+/// La salida de un `echo` o `printf` con todo fijo, sin el salto de linea del final.
+fn output_of(c: &Simple) -> Option<String> {
+    let args = c.args();
+    let plain = args.iter().all(|a| !a.dynamic && !a.glob && !a.text.contains('\\'));
+    if !plain || c.func || c.maybe || !c.redirs.is_empty() || c.hidden.is_some() || c.note.is_some() {
+        return None;
+    }
+    let texts: Vec<&str> = args.iter().map(|a| a.text.as_str()).collect();
+    match (c.program(), texts.first()) {
+        ("echo", Some(a)) if a.len() > 1 && a.starts_with('-') && a[1..].chars().all(|c| "neE".contains(c)) => None,
+        ("echo", _) => Some(texts.join(" ").trim_end_matches('\n').to_string()),
+        ("printf", Some(&"%s")) if texts.len() == 2 => Some(texts[1].trim_end_matches('\n').to_string()),
+        ("printf", Some(a)) if texts.len() == 1 && !a.contains('%') && !a.starts_with('-') => Some(a.trim_end_matches('\n').to_string()),
+        _ => None,
+    }
+}
+
 /// `$...` a partir de `i` (que apunta al `$`). Devuelve el indice siguiente.
 fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, quoted: bool) -> Result<usize, String> {
     let n = s.len();
@@ -1209,8 +1350,13 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, 
                 }
             }
             let end = matching_paren(s, i + 2)?;
+            let before = out.len();
             sub_parse(&s[i + 2..end], out, depth + 1)?;
             let inner: String = s[i + 2..end].iter().collect();
+            if let Some(v) = printed(&inner, out, before) {
+                subst(w, &v, quoted);
+                return Ok(end + 1);
+            }
             w.text.push_str("$(...)");
             w.numtext.push(if num_cmd(&inner) { '0' } else { 'x' });
             w.dynamic = true;
@@ -1612,11 +1758,16 @@ fn read_word(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(W
                         '`' => {
                             let (inner, ni) = read_backtick(s, i + 1, true)?;
                             let chars: Vec<char> = inner.chars().collect();
+                            let before = out.len();
                             sub_parse(&chars, out, depth + 1)?;
-                            w.text.push_str("`...`");
-                            w.numtext.push('x');
-                            w.dynamic = true;
                             i = ni;
+                            if let Some(v) = printed(&inner, out, before) {
+                                subst(&mut w, &v, true);
+                            } else {
+                                w.text.push_str("`...`");
+                                w.numtext.push('x');
+                                w.dynamic = true;
+                            }
                         }
                         ch => {
                             w.text.push(ch);
@@ -1630,11 +1781,16 @@ fn read_word(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(W
             '`' => {
                 let (inner, ni) = read_backtick(s, i + 1, false)?;
                 let chars: Vec<char> = inner.chars().collect();
+                let before = out.len();
                 sub_parse(&chars, out, depth + 1)?;
-                w.text.push_str("`...`");
-                w.numtext.push('x');
-                w.dynamic = true;
                 i = ni;
+                if let Some(v) = printed(&inner, out, before) {
+                    subst(&mut w, &v, false);
+                } else {
+                    w.text.push_str("`...`");
+                    w.numtext.push('x');
+                    w.dynamic = true;
+                }
             }
             '*' | '?' => {
                 w.glob = true;
@@ -1651,12 +1807,8 @@ fn read_word(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(W
                 w.numtext.push(c);
                 i += 1;
             }
-            '{' => {
-                // Expansion de llaves: {rm,-rf,/} arma un comando entero.
-                let rest: String = s[i..].iter().take_while(|c| !c.is_whitespace()).collect();
-                if rest.contains(',') || rest.contains("..") {
-                    w.glob = true;
-                }
+            '{' | '}' | ',' | '.' => {
+                w.bare.push(w.text.len());
                 w.text.push(c);
                 w.numtext.push(c);
                 i += 1;
@@ -1768,9 +1920,64 @@ fn finish(cur: &mut Simple, piped: &mut bool, next_piped: bool, out: &mut Out, d
     simple.stdin_piped = *piped;
     *piped = next_piped;
     if simple.argv.is_empty() && simple.redirs.is_empty() {
+        out.feed = None;
         return Ok(());
     }
-    expand(simple, out, depth)
+    // `echo x | cmd`: lo que le entra a `cmd`.
+    if !simple.stdin_piped || simple.redirs.iter().any(|r| r.op.starts_with('<')) {
+        out.feed = None;
+    }
+    let before = out.len();
+    expand(simple, out, depth)?;
+    out.feed = (next_piped && out.len() == before + 1).then(|| output_of(&out.cmds[before])).flatten();
+    Ok(())
+}
+
+/// La palabra que un `xargs` arma con lo que lee.
+const FROM_STDIN: &str = "$(stdin)";
+
+/// Los argumentos que `xargs` le agrega al comando (o pone en lugar de `{}` con `-I`): los que
+/// se saben (`echo -rf x | xargs rm`), o una palabra que recien se sabe al correr.
+fn xargs_words(opts: &[Word], inner: &mut Simple, feed: Option<String>) {
+    let feed = feed.filter(|f| !f.contains(['\'', '"', '\\', '\n']));
+    let mut place: Option<String> = None;
+    let mut from_file = false;
+    for (i, o) in opts.iter().enumerate() {
+        let t = o.text.as_str();
+        from_file |= t.starts_with("-a") || t.starts_with("--arg-file");
+        if t == "-I" || t == "-J" {
+            place = opts.get(i + 1).map(|w| w.text.clone());
+        } else if let Some(v) = t.strip_prefix("-I").or_else(|| t.strip_prefix("-i")).or_else(|| t.strip_prefix("--replace")) {
+            let v = v.trim_start_matches('=');
+            place = Some(if v.is_empty() { "{}".into() } else { v.into() });
+        }
+    }
+    let feed = feed.filter(|_| !from_file);
+    let unknown = || Word { text: FROM_STDIN.into(), numtext: "x".into(), dynamic: true, ..Default::default() };
+    let Some(place) = place.filter(|p| !p.is_empty()) else {
+        match feed {
+            Some(f) => inner.argv.extend(f.split_whitespace().map(|p| Word { text: p.into(), numtext: p.into(), quoted: true, ..Default::default() })),
+            None => inner.argv.push(unknown()),
+        }
+        return;
+    };
+    let shell = SHELLS.contains(&inner.program());
+    for w in inner.argv.iter_mut().filter(|w| w.text.contains(&place)) {
+        match &feed {
+            Some(f) => {
+                w.text = w.text.replace(&place, f);
+                w.numtext = w.numtext.replace(&place, f);
+            }
+            // El texto queda adentro de un script: lo que se ve es lo que se revisa, pero lo
+            // que entra puede traer otro comando.
+            None if shell => w.note = Some("what `xargs` reads ends up inside a shell script".into()),
+            None => {
+                w.text = w.text.replace(&place, FROM_STDIN);
+                w.numtext = "x".into();
+                w.dynamic = true;
+            }
+        }
+    }
 }
 
 /// `simple` corre `inner` en otro lado (un pod, un contenedor): queda como envoltorio y el
@@ -1979,8 +2186,12 @@ fn expand(mut simple: Simple, out: &mut Out, depth: usize) -> Result<(), String>
                 }
             }
         }
-        if prog == "xargs" && inner.argv.is_empty() {
-            inner.argv.push(Word { text: "echo".into(), ..Default::default() });
+        if prog == "xargs" {
+            if inner.argv.is_empty() {
+                inner.argv.push(Word { text: "echo".into(), ..Default::default() });
+            }
+            let feed = out.feed.take();
+            xargs_words(&args[..start], &mut inner, feed);
         }
         // `watch` junta las palabras y se las da a una shell (salvo con -x); `flock F -c '...'`, igual.
         let script = match prog.as_str() {
@@ -2022,11 +2233,19 @@ fn expand(mut simple: Simple, out: &mut Out, depth: usize) -> Result<(), String>
         let mut it = args.iter();
         let mut script: Option<&Word> = None;
         while let Some(a) = it.next() {
-            if a.text == "-c" || a.text == "--command" {
+            // `-c cmd`, `-lc cmd`, `-qccmd`, `--command=cmd` (o abreviado, `--com cmd`).
+            let short = a.text.strip_prefix('-').filter(|t| !t.starts_with('-'));
+            let packed = short.and_then(|t| t.split_once('c')).filter(|(before, _)| before.chars().all(|c| "aeflmpqPhVd".contains(c)));
+            let (name, value) = a.text.split_once('=').map_or((a.text.as_str(), None), |(n, v)| (n, Some(v)));
+            let long = name.len() > 3 && ("--command".starts_with(name) || "--session-command".starts_with(name));
+            if packed.is_some_and(|(_, v)| v.is_empty()) || (long && value.is_none()) {
                 script = it.next();
                 break;
             }
-            if let Some(v) = a.text.strip_prefix("--command=").or_else(|| a.text.strip_prefix("-c")).filter(|_| a.text.starts_with("-c") && a.text.len() > 2) {
+            if let Some(v) = packed.map(|(_, v)| v).or(value.filter(|_| long)) {
+                if a.dynamic {
+                    break;
+                }
                 script_parse(v, out, depth + 1)?;
                 out.push(simple);
                 return Ok(());
@@ -2191,9 +2410,33 @@ fn expand(mut simple: Simple, out: &mut Out, depth: usize) -> Result<(), String>
         let mut positional = false;
         let mut it = args.iter().peekable();
         while let Some(a) = it.next() {
-            if a.text.starts_with('-') && !a.text.starts_with("--") && a.text[1..].contains('c') {
-                script = it.next();
+            if a.text == FROM_STDIN {
+                simple.hidden = Some("`xargs` gives the shell a command that is only known at run time".into());
                 break;
+            }
+            let short = a.text.len() > 1 && a.text.starts_with(['-', '+']) && !a.text.starts_with("--");
+            if short && a.text.starts_with('-') && a.text.contains('c') {
+                // `-co pipefail SCRIPT`: el nombre de la opcion va antes.
+                if a.text.contains(['o', 'O']) {
+                    it.next();
+                }
+                script = it.next();
+                // `-c -x SCRIPT`, `-c -- SCRIPT`: siguen siendo opciones.
+                while script.is_some_and(|w| !w.dynamic && w.text.starts_with(['-', '+']) && w.text.len() > 1) {
+                    if script.is_some_and(|w| !w.text.starts_with("--") && w.text.ends_with(['o', 'O'])) {
+                        it.next();
+                    }
+                    script = it.next();
+                }
+                break;
+            }
+            // `-o pipefail`, `-O extglob`, `--rcfile F`: llevan un valor.
+            if (short && a.text.ends_with(['o', 'O'])) || matches!(a.text.as_str(), "--rcfile" | "--init-file") {
+                it.next();
+                continue;
+            }
+            if short {
+                continue;
             }
             if !a.text.starts_with('-') && !SHELLS.contains(&a.text.as_str()) {
                 positional = true;
@@ -2328,7 +2571,8 @@ mod tests {
     #[test]
     fn marks_hidden() {
         assert!(parse("$CMD -rf /").unwrap()[0].hidden.is_some());
-        assert!(parse("{rm,-rf,/}").unwrap()[0].hidden.is_some());
+        // Las llaves se expanden: las reglas ven el `rm -rf /`.
+        assert_eq!(argvs("{rm,-rf,/}")[0], ["rm", "-rf", "/"]);
         assert!(parse("echo cm0= | base64 -d | bash").unwrap()[2].hidden.is_some());
         assert!(parse("sh < script.sh").unwrap()[0].hidden.is_some());
         assert!(parse("bash script.sh").unwrap()[0].hidden.is_none());
@@ -2561,6 +2805,40 @@ mod tests {
             assert!(parse(cmd).unwrap().iter().all(|s| s.hidden.is_none()), "{cmd}");
         }
         assert_eq!(progs("watch -n 2 oc get pods"), ["watch", "oc"]);
+    }
+
+    /// Las palabras que recibe el programa de verdad: llaves, `$(echo x)` y lo que agrega xargs.
+    #[test]
+    fn words_the_program_gets() {
+        let last = |c: &str| argvs(c).last().unwrap().join(" ");
+        assert_eq!(last("cat /etc/{shadow,x}"), "cat /etc/shadow /etc/x");
+        assert_eq!(last("{rm,-rf,/x}"), "rm -rf /x");
+        assert_eq!(last("rm -{r,f}{a..c} x"), "rm -ra -rb -rc -fa -fb -fc x");
+        assert_eq!(last("ls a{b,c{d,e}}f {x} {1..3} {a,b"), "ls abf acdf acef {x} 1 2 3 {a,b");
+        assert_eq!(last("ls '{a,b}' \"{a,b}\" a\\{b,c} {a..}"), "ls {a,b} {a,b} a{b,c} {a..}");
+        assert_eq!(argvs("touch f{1..5000}")[0].len(), 12);
+        assert_eq!(last("rm $(echo -rf) x"), "rm -rf x");
+        assert_eq!(last("rm `echo -r -f` x"), "rm -r -f x");
+        assert_eq!(last("ls $(printf %s '-la x')"), "ls -la x");
+        assert_eq!(last("ls \"$(echo a  b)\""), "ls a b");
+        // Lo que no se sabe, o no siempre corre, queda sin resolver.
+        for c in ["ls $(echo -n a)", "ls $(echo $z)", "ls $(false || echo a)", "ls $(if x; then echo a; fi)", "ls $(echo a | rev)", "ls $(echo *)"] {
+            assert_eq!(last(c), "ls $(...)", "{c}");
+        }
+        assert_eq!(last("echo -rf /srv | xargs rm"), "rm -rf /srv");
+        assert_eq!(last("echo x | xargs -I{} cat /etc/{}"), "cat /etc/x");
+        assert_eq!(last("ls | xargs -n1 cat"), "cat $(stdin)");
+        assert_eq!(last("ls | xargs -I % cat a/%"), "cat a/$(stdin)");
+        assert_eq!(argvs("X={a,b}; ls")[0], ["ls"]);
+        assert!(parse("{a..z}{a..z}{a..z} x").unwrap().iter().any(|c| c.hidden.is_some()));
+        assert!(parse("ls > {a,b}").is_err());
+        assert!(parse("ls | xargs sh").unwrap().iter().any(|c| c.hidden.is_some()));
+        for c in [
+            "bash -o pipefail -c reboot", "bash +x -c reboot", "bash -eo pipefail -c reboot", "bash -c -x reboot", "bash -co pipefail reboot",
+            "bash --rcfile /x -c reboot", "su -lc reboot", "script -qc reboot /dev/null", "script --com=reboot /dev/null",
+        ] {
+            assert!(progs(c).contains(&"reboot".to_string()), "{c} -> {:?}", argvs(c));
+        }
     }
 
     #[test]
