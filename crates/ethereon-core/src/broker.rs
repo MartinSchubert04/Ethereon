@@ -1485,6 +1485,9 @@ impl Broker {
             if let Some(i) = &input {
                 {
                     let mut unsent = c.unsent.lock().unwrap();
+                    if !i.lines_after(&unsent).iter().all(|l| serial::logs_out(l)) {
+                        c.unsure.store(true, Ordering::SeqCst);
+                    }
                     *unsent = i.unsent(&unsent);
                 }
                 for p in &i.parts {

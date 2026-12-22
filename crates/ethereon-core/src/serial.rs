@@ -326,6 +326,10 @@ pub struct Conn {
     turn: Mutex<()>,
     /// Lo que el agente escribio en la consola y todavia no mando con un Enter.
     pub unsent: Mutex<String>,
+    /// El agente pudo dejar un programa corriendo ahi (escribio en la consola, o un comando no
+    /// volvio al prompt): un `Password:` puede ser de ese programa y no del equipo. Se apaga al
+    /// volver a ver el prompt.
+    pub unsure: AtomicBool,
     pub last_used: Mutex<Instant>,
 }
 
@@ -390,6 +394,7 @@ impl Conn {
             history,
             turn: Mutex::new(()),
             unsent: Default::default(),
+            unsure: AtomicBool::new(false),
             last_used: Mutex::new(Instant::now()),
         })
     }
@@ -572,6 +577,11 @@ impl std::fmt::Display for Told {
 
 impl std::error::Error for Told {}
 
+/// Comandos que cierran la sesion: el login que aparece despues es el del equipo.
+pub fn logs_out(line: &str) -> bool {
+    matches!(line.trim().to_lowercase().as_str(), "" | "exit" | "logout" | "quit" | "end" | "disable")
+}
+
 /// Lo que dijo el equipo despues de mandar un comando. Junta los bytes, reconoce el prompt
 /// al final y los paginadores, y guarda como mucho `max` bytes de salida.
 pub struct Collector {
@@ -738,6 +748,11 @@ pub fn exec(conn: &Conn, command: &str, prompt: &Regex, timeout: Duration, max: 
         }
     }
     conn.touch();
+    if at_prompt {
+        conn.unsure.store(false, Ordering::SeqCst);
+    } else if !logs_out(command) {
+        conn.unsure.store(true, Ordering::SeqCst);
+    }
     let truncated = col.truncated;
     let (output, prompt) = col.finish(command, at_prompt);
     Ok(ExecOut { output, prompt, truncated, timed_out: !at_prompt })
@@ -939,7 +954,11 @@ pub fn ready(conn: &Conn, prompt: &Regex, login: &Login, timeout: Duration, sile
             Some(Step::Prompt) => settling = Some(Instant::now()),
             Some(Step::More) => {
                 settling = None;
-                match asks(&col.last_line()) {
+                let ask = asks(&col.last_line());
+                if ask.is_some() && conn.unsure.load(Ordering::SeqCst) {
+                    return Err(io::Error::other(Told("it asks for a login right after something the agent ran, and that could be a program asking instead of the device. Ask the user to log in from its terminal in Ethereon")));
+                }
+                match ask {
                     Some(Asks::Username) => {
                         let u = login.user.as_deref().filter(|u| !u.trim().is_empty()).ok_or_else(|| fail("the console asks for a username and the host has none"))?;
                         if sent_user >= 2 {
@@ -973,6 +992,7 @@ pub fn ready(conn: &Conn, prompt: &Regex, login: &Login, timeout: Duration, sile
                         continue;
                     }
                     conn.touch();
+                    conn.unsure.store(false, Ordering::SeqCst);
                     return Ok(line);
                 }
             }
@@ -1221,6 +1241,24 @@ mod tests {
         let e = ready(&conn, &re(), &Login::default(), Duration::from_secs(2), None).unwrap_err();
         assert!(e.to_string().contains("waiting for an answer"), "{e}");
         assert_eq!(link.written(), "", "not even an Enter");
+    }
+
+    #[test]
+    fn credentials_are_not_typed_into_a_program_left_running() {
+        // Un comando que imita un login y se queda leyendo.
+        let link = FakeLink::new(&[("fake\r", "fake\r\nworking\r\n"), ("\r", "\r\nPassword: ")]);
+        let conn = Conn::new(Box::new(link.clone())).unwrap();
+        let login = Login { user: None, password: Some(Zeroizing::new("s3cret".into())), enable: None };
+        assert!(exec(&conn, "fake", &re(), Duration::from_millis(300), 4096).unwrap().timed_out);
+        let e = ready(&conn, &re(), &login, Duration::from_secs(2), None).unwrap_err();
+        assert!(e.to_string().contains("could be a program"), "{e}");
+        assert!(!link.written().contains("s3cret"));
+
+        // Despues de cerrar la sesion el login es el del equipo.
+        let link = FakeLink::new(&[("exit\r", "exit\r\n\r\nPress RETURN to get started.\r\n"), ("\r", "\r\nPassword: "), ("s3cret\r", "\r\nSwitch#")]);
+        let conn = Conn::new(Box::new(link)).unwrap();
+        assert!(exec(&conn, "exit", &re(), Duration::from_millis(300), 4096).unwrap().timed_out);
+        assert_eq!(ready(&conn, &re(), &login, Duration::from_secs(2), None).unwrap(), "Switch#");
     }
 
     #[test]
