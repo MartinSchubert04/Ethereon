@@ -67,34 +67,33 @@ pub fn default_denylist() -> Vec<String> {
 }
 
 /// La lista base del modo Inspect para un host SSH: los programas que solo miran. `oc`,
-/// `kubectl`, `curl`, `wget`, `redis-cli`, `php`, `awk`, `sed`, `git`, `tmsh`, `hostname`, `set`,
+/// `kubectl`, `curl`, `wget`, `redis-cli`, `php`, `awk`, `sed`, `git`, `tmsh`, `ip`, `date`, `uniq`, `hostname`, `set`,
 /// `declare`/`export`, `unzip` y `bash -n` no estan: los decide `intent.rs` por lo que hacen.
 pub fn default_allowlist() -> Vec<String> {
     [
-        "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "zgrep", "rg", "wc", "uniq", "cut", "column",
-        "tr", "jq", "yq !-i !--inplace !-s !--split-exp", "stat", "file", "du", "df", "free", "uptime", "ps", "pgrep", "top -b", "uname", "whoami", "id",
-        "w", "who", "last", "ss", "netstat", "lsblk", "lscpu", "lsof", "nproc", "vmstat",
-        "date !-s !--set", "dmesg !-C !-c !--clear !--read-clear",
-        "ip !-b !-batch !-force !add !del !delete !set !change !chg !replace !append !prepend !flush !save !restore !-f !-force",
+        "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "zgrep", "rg !--pre !--hostname-bin", "wc", "cut", "column",
+        "tr", "jq", "yq !-i !--inplace !-s !--split-exp", "stat", "file !-C !--compile", "du", "df", "free", "uptime", "ps", "pgrep", "top -b", "uname", "whoami", "id",
+        "w", "who", "last", "ss !-K !--kill !-D !--diag", "netstat", "lsblk", "lscpu", "lsof", "nproc", "vmstat",
+        "dmesg !-C !-c !-n !-D !-E !--clear !--read-clear !--console-level !--console-off !--console-on",
         "iostat", "echo", "printf", "pwd", "true", "test", "which", "readlink", "realpath", "basename",
         "dirname", "md5sum", "sha256sum", "cd",
-        "sort !-o !--output",
-        "journalctl !--vacuum-size !--vacuum-time !--vacuum-files !--rotate !--flush !--sync !--update-catalog",
-        "find !-exec !-execdir !-ok !-okdir !-delete !-fprint !-fprintf !-fls",
+        "sort !-o !--output !--compress-program",
+        "journalctl !--vacuum-size !--vacuum-time !--vacuum-files !--rotate !--flush !--sync !--update-catalog !--setup-keys !--cursor-file !--relinquish-var !--smart-relinquish-var",
+        "find !-exec !-execdir !-ok !-okdir !-delete !-fprint !-fprint0 !-fprintf !-fls",
         "systemctl status|list-units|list-timers|is-active|is-enabled|is-failed|show|cat",
         "docker ps|logs|images|inspect|stats|version|info|top",
-        "docker compose ps|logs|config|ls",
-        "docker-compose ps|logs|config",
-        "nginx -t",
+        "docker compose ps|logs|ls", "docker compose config !-o !--output",
+        "docker-compose ps|logs", "docker-compose config !-o !--output",
+        "nginx -t !-g",
         // Red: resolver nombres y probar si algo responde.
-        "getent", "dig", "nslookup", "host", "ping", "traceroute", "tracepath", "nc -z !-e !-c",
-        "openssl s_client|x509|version|ciphers !-out",
+        "getent", "dig", "nslookup", "host", "ping", "traceroute", "tracepath", "nc -z !-e !-c !-o !--output !--exec !--sh-exec !--lua-exec",
+        "openssl s_client|x509|version|ciphers !-out !-keylogfile !-sess_out !-msgfile !-writerand !-engine !-provider !-provider-path !-CAcreateserial",
         // Plugins de monitoreo (Nagios / NRPE): consultan y devuelven un estado.
         "check_*",
         "crictl ps|logs|inspect|inspecti|inspectp|images|pods|stats|info|version",
         "helm list|ls|status|history|version|show",
         "diff", "cmp", "tac", "nl", "zcat", "comm", "paste", "printenv", "sleep", "seq", ":", "[",
-        "sysctl !-w !--write !-p !--load !--system", "lsmod", "lspci", "lsusb", "getfacl", "namei", "tree",
+        "sysctl !-w !--write !-p !-f !--load !--system !*=*", "lsmod", "lspci", "lsusb", "getfacl", "namei", "tree !-o",
         "hostnamectl status", "timedatectl status|show",
         // Sintaxis y builtins de la shell que no tocan nada afuera.
         "[[", "((", "read", "exit", "return", "break", "continue", "shift", "false", "wait", "type", "command -v|-V",
@@ -194,8 +193,14 @@ pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], default
                         None => {}
                     }
                 }
-                if !allow.iter().any(|r| r.allows(c)) {
+                let Some(rule) = allow.iter().find(|r| r.allows(c)) else {
                     return Verdict::Deny(format!("inspect host: `{}` is not a command that only looks", show(c)));
+                };
+                // Con opciones que no pueden estar, un `$x` podria ser una de esas.
+                if rule.has_negated() {
+                    if let Err(why) = intent::open_words(c.program(), c.args()) {
+                        return Verdict::Deny(format!("inspect host: {why}"));
+                    }
                 }
             }
             Verdict::Allow
@@ -301,6 +306,10 @@ impl Rule {
         matches!(self, Rule::Cmd { .. }) && self.fits(c, false)
     }
 
+    fn has_negated(&self) -> bool {
+        matches!(self, Rule::Cmd { toks, .. } if toks.iter().any(|t| t.negate))
+    }
+
     fn fits(&self, c: &Simple, forbid: bool) -> bool {
         let Rule::Cmd { prog, toks } = self else { return false };
         if c.argv.is_empty() || !prog.split('|').any(|p| glob(p, c.program())) {
@@ -392,7 +401,8 @@ fn near_match(alt: &str, arg: &str) -> bool {
     }
     let name = arg.split('=').next().unwrap_or(arg);
     if alt.starts_with("--") {
-        return name.len() > 2 && name.starts_with("--") && alt.starts_with(name);
+        // `--cursor` es otra opcion de journalctl, no una abreviatura de `--cursor-file`.
+        return name != "--cursor" && name.len() > 2 && name.starts_with("--") && alt.starts_with(name);
     }
     alt.len() > 2 && alt.starts_with('-') && name.trim_start_matches('-') == &alt[1..] && name.starts_with('-')
 }

@@ -19,15 +19,19 @@
 //! - `git`: los subcomandos que leen (`log`, `status`, `ls-remote`, `branch` sin crear...).
 //! - `tmsh` (F5): `list` y `show`, tambien en `-c "cd /; list ..."`.
 //! - `sed`: sin `-i`, y con un script que se puede leer y no corre ni escribe nada.
+//! - `ip`, `date`, `uniq`: sin la forma que cambia algo (`ip link set`, `date 0101...`, `uniq a b`).
 //! - `hostname`, `set`, `declare`/`export`, `unzip -l|-p`, `bash -n`: lo que no cambia nada.
 //! - La prueba de puerto `echo > /dev/tcp/HOST/PUERTO`: abre la conexion sin mandar nada.
+//!
+//! En los programas donde una opcion puede escribir o correr algo, un valor que recien se sabe
+//! al correr no puede estar en un lugar donde se lea como opcion (`open_word`).
 //!
 //! El resto va por la lista base de `policy::default_allowlist`. Es una heuristica: un GET a
 //! una API mal hecha puede cambiar algo. Por eso lo prohibido y las reglas `path:` se aplican
 //! antes, y `sudo` nunca cuenta como inspeccion.
 
-use crate::sed;
-use crate::shell::{Simple, Word, SHELLS};
+use crate::shell::{Simple, Word, SHELLS, VAGUE};
+use crate::{opts, sed};
 
 /// Envoltorios que no cambian lo que hace el comando de adentro.
 pub const SAFE_WRAPPERS: &[&str] = &["timeout", "nice", "ionice", "nohup", "time", "stdbuf", "xargs", "command", "watch", "unbuffer"];
@@ -68,6 +72,27 @@ fn port_probe(c: &Simple) -> bool {
     }
 }
 
+/// Un valor que recien se sabe al correr y puede ser una opcion: `find $x` con `x=-delete`.
+/// Con algo fijo adelante (`./$x`) o como valor de una opcion larga (`--url=$x`), no.
+pub fn open_word(w: &Word) -> bool {
+    let start = w.text.split('=').next().unwrap_or("");
+    // El valor empieza con algo fijo: `for d in /srv/*; do find "$d"` (`numtext` empieza con `/`).
+    let fixed = w.text.starts_with('$') && w.numtext.starts_with('/');
+    w.dynamic && !fixed && w.numtext.contains(VAGUE) && w.text.starts_with(['$', '`', '-']) && start.contains(['$', '`'])
+}
+
+/// El motivo si `args` tiene, antes de un `--`, una palabra que puede ser una opcion.
+pub fn open_words(p: &str, args: &[Word]) -> Result<(), String> {
+    match args.iter().take_while(|w| w.text != "--").find(|w| open_word(w)) {
+        Some(w) => Err(open_why(p, w)),
+        None => Ok(()),
+    }
+}
+
+fn open_why(p: &str, w: &Word) -> String {
+    format!("`{}` is only known at run time and `{p}` could read it as an option that changes something; write the value, or start it with a fixed part (`\"./$x\"`)", w.text)
+}
+
 /// Lo que sabe este modulo de `c`: `Some(Ok)` mira, `Some(Err(motivo))` cambia o muestra un
 /// secreto, `None` no es uno de estos programas (decide la lista).
 pub fn special(c: &Simple) -> Option<Result<(), String>> {
@@ -85,13 +110,16 @@ pub fn special(c: &Simple) -> Option<Result<(), String>> {
         "set" => set_builtin(c),
         "declare" | "typeset" | "local" | "export" | "readonly" => declare(c),
         "unzip" => unzip(c),
+        "ip" => ip(c),
+        "date" => date(c),
+        "uniq" => uniq(c),
         // `e` ya queda oculto y `w` cuenta como una redireccion (`shell.rs`).
         "sed" => {
             let does = sed::read(c.args());
             match does.unknown {
                 _ if does.in_place => Err("`sed -i` changes the file".into()),
                 Some(why) => Err(why),
-                None => Ok(()),
+                None => open_words(p, c.args()),
             }
         }
         "mount" => mount(c),
@@ -260,7 +288,9 @@ const KUBE_VALUE: &[&str] = &[
     "--tls-server-name", "-o", "--output", "-l", "--selector", "-c", "--container", "--field-selector", "--sort-by",
     "--since", "--since-time", "--tail", "--template", "-L", "--label-columns", "--chunk-size", "--limit-bytes",
     "--max-log-requests", "--revision", "-f", "--filename", "-k", "--kustomize", "--timeout", "--for", "-v", "--v",
-    "--loglevel", "--subresource", "--api-group", "--resource", "--containers",
+    "--loglevel", "--subresource", "--api-group", "--resource", "--containers", "--cache-dir", "--username", "--password",
+    "--profile", "--profile-output", "--log-dir", "--log-file", "--log-flush-frequency", "--kuberc", "--raw", "--api-version",
+    "--path", "--role", "--unit", "--boot", "--grep", "--until", "--concurrent", "--node-selector", "--pod-running-timeout",
 ];
 
 /// Opciones de `get`/`describe` sin valor: con cualquier otra que no se conozca, no se sabe
@@ -297,18 +327,27 @@ fn positional_words<'a>(args: &'a [Word], with_value: &[&str]) -> Vec<&'a Word> 
 fn kube(c: &Simple) -> Result<(), String> {
     let p = c.program();
     let args = texts(c.args());
-    // `--raw /api/v1/namespaces/x/secrets/y`
-    if opt_value(c.args(), &["--raw"]).is_some_and(|(v, dynamic)| dynamic || v.to_ascii_lowercase().contains("secret")) {
-        return Err(format!("`{p}` would show secrets"));
+    // `--raw /api/v1/namespaces/x/secrets/y` (o con una letra escrita `%73`)
+    if let Some((v, dynamic)) = opt_value(c.args(), &["--raw"]) {
+        let v = v.to_ascii_lowercase();
+        if dynamic || v.contains(['%', '\\']) || v.contains("secret") || v.contains("oauthclient") {
+            return Err(format!("`{p}` would show secrets"));
+        }
+        if ["exec", "attach", "portforward", "run"].iter().any(|x| v.split(['/', '?']).any(|part| part == *x)) {
+            return Err(format!("`{p} get --raw` with that path can run a command"));
+        }
     }
     let has = |names: &[&str]| args.iter().any(|a| names.iter().any(|n| a == n || a.starts_with(&format!("{n}="))));
-    let posw = positional_words(c.args(), KUBE_VALUE);
+    // El verbo se busca como lo hace kubectl: una opcion que no conoce se lleva lo que sigue.
+    let at = opts::kube_verb(c.args(), 0);
+    let verb = args.get(at).copied().unwrap_or("");
+    let rest = &c.args()[(at + 1).min(args.len())..];
+    let sub = rest.get(opts::kube_verb(rest, 0)).map_or("", |w| w.text.as_str());
+    let posw = positional_words(rest, KUBE_VALUE);
     let pos: Vec<&str> = posw.iter().map(|w| w.text.as_str()).collect();
-    let verb = pos.first().copied().unwrap_or("");
-    let sub = pos.get(1).copied().unwrap_or("");
     let ok = match verb {
         "get" | "describe" => {
-            secrets(c, verb, &posw[1..])?;
+            secrets(c, verb, &posw)?;
             true
         }
         "logs" | "top" | "explain" | "api-resources" | "api-versions" | "version" | "events" | "status" | "projects" | "wait" => true,
@@ -323,11 +362,11 @@ fn kube(c: &Simple) -> Result<(), String> {
             sub == "env"
                 && has(&["--list"])
                 && !has(&["--resolve", "-e", "--env", "--from", "--overwrite", "--keys", "--prefix"])
-                && pos[2..].iter().all(|a| !a.contains('=') && !a.ends_with('-'))
+                && pos.iter().skip(1).all(|a| !a.contains('=') && !a.ends_with('-'))
         }
         "config" => matches!(sub, "view" | "current-context" | "get-contexts" | "get-clusters" | "get-users") && !has(&["--raw"]),
         // Sin nombre muestra el proyecto actual; con nombre lo cambia.
-        "project" => pos.len() == 1,
+        "project" => pos.is_empty(),
         "image" => sub == "info",
         _ => false,
     };
@@ -497,9 +536,10 @@ fn keys_range(t: &str) -> Option<(usize, usize, String)> {
 
 // ----------------------------------------------------------------------------- curl
 
-/// Opciones cortas de curl que llevan un valor.
+/// Opciones cortas de curl que llevan un valor, y las que no.
 const CURL_SHORT_VALUE: &str = "AbcCdDeEFHKmorTuUwxXyYztQP";
-/// Opciones largas de curl que llevan un valor (las que no estan, se toman sin valor).
+const CURL_SHORT_FLAG: &str = "0123456fgGiIjkLlMnNpqRsSvVZ#hOJ:aB";
+/// Opciones largas de curl que llevan un valor.
 const CURL_LONG_VALUE: &[&str] = &[
     "header", "user-agent", "user", "data", "data-raw", "data-binary", "data-ascii", "data-urlencode", "json", "form",
     "form-string", "output", "request", "write-out", "max-time", "connect-timeout", "cookie", "cookie-jar", "cacert",
@@ -507,9 +547,30 @@ const CURL_LONG_VALUE: &[&str] = &[
     "retry-delay", "retry-max-time", "referer", "url", "unix-socket", "abstract-unix-socket", "interface",
     "dns-servers", "limit-rate", "max-filesize", "range", "time-cond", "trace", "trace-ascii", "config",
     "dump-header", "output-dir", "upload-file", "quote", "oauth2-bearer", "aws-sigv4", "ciphers", "proto",
-    "proto-redir", "noproxy", "hsts", "alt-svc", "etag-save", "etag-compare", "stderr", "libcurl", "url-query",
+    "proto-redir", "proto-default", "noproxy", "hsts", "alt-svc", "etag-save", "etag-compare", "stderr", "libcurl", "url-query",
     "variable", "max-redirs", "expect100-timeout", "happy-eyeballs-timeout-ms", "keepalive-time", "local-port",
-    "tls-max", "ssl-sessions", "preproxy", "socks5", "socks5-hostname", "service-name", "netrc-file", "create-file-mode",
+    "tls-max", "ssl-sessions", "preproxy", "socks4", "socks4a", "socks5", "socks5-hostname", "proxy1.0", "service-name",
+    "netrc-file", "create-file-mode", "crlfile", "pinnedpubkey", "pubkey", "doh-url", "tls13-ciphers", "curves", "sigalgs",
+    "speed-limit", "speed-time", "parallel-max", "rate", "proxy-header", "proxy-cacert", "proxy-capath", "proxy-cert",
+    "proxy-key", "proxy-ciphers", "proxy-service-name", "dns-interface", "dns-ipv4-addr", "dns-ipv6-addr", "delegation",
+    "login-options", "continue-at", "request-target", "haproxy-clientip", "ip-tos", "keepalive-cnt", "trace-config",
+];
+/// Las que no llevan valor. Con una que no esta en ninguna lista no se sabe si lo que sigue es
+/// su valor: no pasa.
+const CURL_LONG_FLAG: &[&str] = &[
+    "get", "head", "silent", "show-error", "fail", "fail-with-body", "fail-early", "location", "location-trusted", "insecure",
+    "verbose", "include", "show-headers", "compressed", "compressed-ssh", "globoff", "http0.9", "http1.0", "http1.1", "http2",
+    "http2-prior-knowledge", "http3", "http3-only", "ipv4", "ipv6", "tlsv1", "tlsv1.0", "tlsv1.1", "tlsv1.2", "tlsv1.3",
+    "sslv2", "sslv3", "ssl", "ssl-reqd", "ssl-no-revoke", "ssl-revoke-best-effort", "ssl-allow-beast", "ca-native",
+    "no-progress-meter", "progress-bar", "progress-meter", "no-buffer", "buffer", "no-keepalive", "keepalive", "no-sessionid",
+    "sessionid", "no-alpn", "alpn", "no-npn", "raw", "tr-encoding", "tcp-nodelay", "tcp-fastopen", "path-as-is", "netrc",
+    "netrc-optional", "negotiate", "ntlm", "basic", "digest", "anyauth", "proxytunnel", "proxy-insecure", "proxy-basic",
+    "proxy-digest", "proxy-ntlm", "proxy-negotiate", "proxy-anyauth", "junk-session-cookies", "retry-connrefused",
+    "retry-all-errors", "suppress-connect-headers", "trace-time", "trace-ids", "parallel", "parallel-immediate", "styled-output",
+    "no-styled-output", "disable", "version", "help", "manual", "post301", "post302", "post303", "cert-status", "false-start",
+    "haproxy-protocol", "doh-insecure", "doh-cert-status", "disallow-username-in-url", "remote-time", "create-dirs",
+    "ignore-content-length", "list-only", "use-ascii", "remote-name", "remote-name-all", "remote-header-name", "next",
+    "no-location", "no-fail", "no-verbose", "no-silent", "no-compressed", "no-insecure",
 ];
 
 fn curl(c: &Simple) -> Result<(), String> {
@@ -522,11 +583,9 @@ fn curl(c: &Simple) -> Result<(), String> {
     while i < args.len() {
         let a = args[i];
         if a == "--" {
-            for u in &args[i + 1..] {
-                url_ok(u)?;
-                urls.push(u);
-            }
-            break;
+            // Para curl no termina las opciones (`-- -XDELETE` la usa): se sigue mirando igual.
+            i += 1;
+            continue;
         }
         if let Some(long) = a.strip_prefix("--") {
             let (name, inline) = match long.split_once('=') {
@@ -542,6 +601,9 @@ fn curl(c: &Simple) -> Result<(), String> {
                 None => None,
             };
             from_file(name, val)?;
+            if !CURL_LONG_VALUE.contains(&name) && !CURL_LONG_FLAG.contains(&name) {
+                return Err(format!("`curl --{name}`: cannot tell what it does"));
+            }
             match name {
                 "get" => get = true,
                 "data" | "data-raw" | "data-binary" | "data-ascii" | "data-urlencode" => data = true,
@@ -554,7 +616,7 @@ fn curl(c: &Simple) -> Result<(), String> {
                     urls.extend(val);
                 }
                 "json" | "form" | "form-string" | "upload-file" | "remote-name" | "remote-name-all" | "remote-header-name"
-                | "output-dir" | "config" | "cookie-jar" | "libcurl" | "hsts" | "alt-svc" | "etag-save" | "quote" | "next" => {
+                | "output-dir" | "variable" | "ssl-sessions" | "config" | "cookie-jar" | "libcurl" | "hsts" | "alt-svc" | "etag-save" | "quote" | "next" => {
                     return Err(format!("`curl --{name}` sends data or writes a file"));
                 }
                 _ => {}
@@ -576,6 +638,7 @@ fn curl(c: &Simple) -> Result<(), String> {
                             'd' => "data",
                             'H' => "header",
                             'b' => "cookie",
+                            'w' => "write-out",
                             _ => "",
                         },
                         v,
@@ -590,12 +653,16 @@ fn curl(c: &Simple) -> Result<(), String> {
                     break;
                 }
                 match ch {
+                    _ if !CURL_SHORT_FLAG.contains(ch) => return Err(format!("`curl {a}`: cannot tell what it does")),
                     'G' => get = true,
                     'O' | 'J' | ':' => return Err(format!("`curl -{ch}` writes a file")),
                     _ => {}
                 }
             }
         } else {
+            if open_word(&c.args()[i]) {
+                return Err(format!("`{a}` is only known at run time and curl could read it as an option; use `--url \"{a}\"`"));
+            }
             url_ok(a)?;
             urls.push(a);
         }
@@ -622,7 +689,10 @@ fn from_file(name: &str, val: Option<&str>) -> Result<(), String> {
     let v = val.unwrap_or("");
     let reads = match name {
         "data" | "data-binary" | "data-ascii" | "json" | "header" | "proxy-header" => v.starts_with('@'),
-        "data-urlencode" => v.split('=').next().is_some_and(|n| n.contains('@')),
+        "data-urlencode" | "url-query" => v.split('=').next().is_some_and(|n| n.contains('@')),
+        // `%output{archivo}` escribe ahi lo que sigue.
+        "write-out" if v.contains("%output") => return Err("`curl -w` with %output{} writes a file".into()),
+        "write-out" | "url" => v.starts_with('@'),
         "cookie" => !v.contains('='),
         _ => false,
     };
@@ -659,40 +729,66 @@ fn url_ok(u: &str) -> Result<(), String> {
 // ----------------------------------------------------------------------------- wget
 
 fn wget(c: &Simple) -> Result<(), String> {
-    let args = texts(c.args());
-    let mut stdout = false;
+    /// Opciones que no escriben ni corren nada, con valor y sin valor.
+    const VALUE: &[&str] = &[
+        "timeout", "dns-timeout", "connect-timeout", "read-timeout", "tries", "wait", "waitretry", "header", "user-agent", "referer",
+        "user", "password", "http-user", "http-password", "ca-certificate", "ca-directory", "certificate", "certificate-type",
+        "private-key", "private-key-type", "max-redirect", "secure-protocol", "ciphers", "prefer-family", "bind-address", "limit-rate",
+        "progress", "load-cookies", "compression", "dns-servers", "local-encoding", "remote-encoding",
+    ];
+    const FLAG: &[&str] = &[
+        "quiet", "verbose", "no-verbose", "debug", "server-response", "no-check-certificate", "no-proxy", "no-cache", "no-hsts",
+        "https-only", "inet4-only", "inet6-only", "show-progress", "no-dns-cache", "save-headers", "retry-connrefused",
+        "no-http-keep-alive", "ignore-length", "auth-no-challenge", "no-cookies", "content-on-error", "no-config", "version", "help",
+        "no-netrc", "random-wait", "no-glob", "no-iri",
+    ];
+    let args = c.args();
     let mut spider = false;
-    for (i, a) in args.iter().enumerate() {
-        let next = args.get(i + 1).copied();
+    let mut outs: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].text.as_str();
+        i += 1;
         if let Some(long) = a.strip_prefix("--") {
-            let name = long.split('=').next().unwrap_or(long);
+            let (name, value) = long.split_once('=').map_or((long, None), |(n, v)| (n, Some(v)));
             match name {
+                "" => {}
                 "spider" => spider = true,
-                "output-document" => stdout |= *a == "--output-document=-" || (!a.contains('=') && next == Some("-")),
-                "post-data" | "post-file" | "method" | "body-data" | "body-file" | "recursive" | "mirror" | "output-file"
-                | "append-output" | "directory-prefix" | "page-requisites" | "save-cookies" | "warc-file" => {
-                    return Err(format!("`wget --{name}` sends data or writes files"));
+                "output-document" => {
+                    outs.push(value.or(args.get(i).map(|w| w.text.as_str())).unwrap_or(""));
+                    i += usize::from(value.is_none());
                 }
-                _ => {}
+                _ if VALUE.contains(&name) => i += usize::from(value.is_none()),
+                _ if FLAG.contains(&name) => {}
+                _ => return Err(format!("`wget --{name}` can send data, write a file or run something")),
             }
         } else if a.starts_with('-') && a.len() > 1 {
-            for (k, ch) in a[1..].char_indices() {
+            for (k, ch) in a.char_indices().skip(1) {
+                let rest = &a[k + ch.len_utf8()..];
                 match ch {
                     // -O lleva el archivo: lo que sigue en el mismo grupo o el proximo argumento.
-                    'O' => {
-                        let rest = &a[1 + k + 1..];
-                        stdout |= rest == "-" || (rest.is_empty() && next == Some("-"));
+                    'O' | 'T' | 't' | 'w' | 'U' | 'Q' => {
+                        let value = if rest.is_empty() { args.get(i).map_or("", |w| w.text.as_str()) } else { rest };
+                        if ch == 'O' {
+                            outs.push(value);
+                        }
+                        i += usize::from(rest.is_empty());
                         break;
                     }
-                    'r' | 'm' | 'o' | 'a' | 'P' | 'p' | 'x' => return Err(format!("`wget -{ch}` writes files")),
-                    _ => {}
+                    // `-nv`: sin detalles.
+                    'n' if rest == "v" => break,
+                    'q' | 'v' | 'S' | '4' | '6' | 'd' | 'V' | 'h' => {}
+                    _ => return Err(format!("`wget -{ch}` can write files or run something")),
                 }
             }
         } else {
+            if open_word(&args[i - 1]) {
+                return Err(open_why("wget", &args[i - 1]));
+            }
             url_ok(a)?;
         }
     }
-    if spider || stdout {
+    if outs.iter().all(|o| matches!(*o, "-" | "/dev/null")) && (spider || !outs.is_empty()) {
         Ok(())
     } else {
         Err("wget saves a file (use --spider or -O -)".into())
@@ -704,7 +800,13 @@ fn wget(c: &Simple) -> Result<(), String> {
 const REDIS_VALUE: &[&str] = &[
     "-h", "-p", "-s", "-a", "-u", "-n", "-r", "-i", "-d", "-D", "--user", "--pass", "--sni", "--cacert", "--cacertdir",
     "--cert", "--key", "--tls-ciphers", "--tls-ciphersuites", "--count", "--pattern", "--quoted-pattern",
-    "--memkeys-samples", "--intrinsic-latency",
+    "--memkeys-samples", "--intrinsic-latency", "-t", "--show-pushes", "--cursor", "--top", "--name", "--keystats-samples",
+];
+/// Las que no llevan valor: con otra no se sabe cual palabra es el comando.
+const REDIS_FLAG: &[&str] = &[
+    "--tls", "--insecure", "--raw", "--no-raw", "--csv", "--json", "--quoted-json", "--quoted-input", "-c", "-x", "-e", "--stat",
+    "--latency", "--latency-history", "--latency-dist", "--bigkeys", "--memkeys", "--hotkeys", "--keystats", "--scan", "--verbose",
+    "--no-auth-warning", "-2", "-3", "-4", "-6", "--version", "-v", "--help",
 ];
 
 fn redis(c: &Simple) -> Result<(), String> {
@@ -713,6 +815,13 @@ fn redis(c: &Simple) -> Result<(), String> {
         matches!(**a, "--eval" | "--rdb" | "--functions-rdb" | "--pipe" | "--replica" | "--slave" | "--cluster" | "--ldb" | "--ldb-sync-mode")
     }) {
         return Err(format!("`redis-cli {a}` can change something or write a file"));
+    }
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        if !REDIS_VALUE.contains(&args[i]) && !REDIS_FLAG.contains(&args[i]) {
+            return Err(format!("`redis-cli {}`: cannot tell what it does", args[i]));
+        }
+        i += if REDIS_VALUE.contains(&args[i]) { 2 } else { 1 };
     }
     let pos = positionals(&args, REDIS_VALUE);
     let Some(cmd) = pos.first().map(|s| s.to_ascii_lowercase()) else {
@@ -750,6 +859,7 @@ fn redis(c: &Simple) -> Result<(), String> {
 // ----------------------------------------------------------------------------- php
 
 fn php(c: &Simple) -> Result<(), String> {
+    open_words(c.program(), c.args())?;
     let p = c.program();
     let args = texts(c.args());
     let fpm = p.starts_with("php-fpm");
@@ -859,9 +969,15 @@ fn awk_program(src: &str) -> Result<(), String> {
             }
             '(' => paren += 1,
             ')' => paren -= 1,
+            // Despues de `,`, `&&`, `||` o `\`, la linea que sigue es la misma sentencia.
+            '\n' if matches!(prev, ',' | '&' | '|' | '\\') => {}
             ';' | '\n' | '{' | '}' => in_print = false,
             '>' if in_print && paren <= 0 => return Err("this awk program writes to a file".into()),
-            '|' if i + 1 < n && s[i + 1] == '|' => i += 1,
+            '|' if i + 1 < n && s[i + 1] == '|' => {
+                prev = '|';
+                i += 2;
+                continue;
+            }
             '|' => return Err("this awk program runs a command".into()),
             '@' => return Err("this awk program loads code (`@load`, `@include`)".into()),
             _ if c.is_ascii_alphabetic() || c == '_' => {
@@ -956,9 +1072,18 @@ fn git(c: &Simple) -> Result<(), String> {
     }
     let sub = args.get(i).copied().unwrap_or("");
     let rest = &args[(i + 1).min(args.len())..];
-    if rest.iter().any(|a| a.starts_with("--output") || *a == "--ext-diff" || a.starts_with("--open-files-in-pager") || (sub == "grep" && a.starts_with("-O"))) {
+    // Tambien abreviadas (`--outp=f`), y `-O` junta con otras letras en `git grep -nO`.
+    let risky = |a: &str| {
+        let name = a.split('=').next().unwrap_or(a);
+        a.starts_with("--output")
+            || (name.len() > 3 && ["--output", "--ext-diff", "--open-files-in-pager", "--upload-pack", "--exec"].iter().any(|d| d.starts_with(name)))
+            || (sub == "grep" && a.starts_with('-') && !a.starts_with("--") && a[1..].chars().take_while(|c| !"efABCm".contains(*c)).any(|c| c == 'O'))
+            || (sub == "ls-remote" && a.contains("::"))
+    };
+    if rest.iter().any(|a| risky(a)) {
         return Err(format!("`git {sub}` with that option writes a file or runs a program"));
     }
+    open_words("git", &c.args()[(i + 1).min(args.len())..])?;
     let flag = |f: &str| rest.iter().any(|a| *a == f || a.starts_with(&format!("{f}=")));
     let pos: Vec<&str> = rest.iter().copied().filter(|a| !a.starts_with('-')).collect();
     let ok = match sub {
@@ -1067,11 +1192,118 @@ fn tmsh(c: &Simple) -> Result<(), String> {
 
 /// `hostname`, `hostname -I`, `-f`...: muestra. Con un nombre (o `-F archivo`) lo cambia.
 fn hostname(c: &Simple) -> Result<(), String> {
-    let changes = c.args().iter().any(|a| !a.text.starts_with('-') || matches!(a.text.as_str(), "-F" | "--file" | "-b" | "--boot"));
-    if changes {
-        Err("`hostname` with a name changes it".into())
-    } else {
+    const LONG: &[&str] = &[
+        "--short", "--fqdn", "--long", "--ip-address", "--all-ip-addresses", "--all-fqdns", "--domain", "--alias", "--nis", "--yp",
+        "--version", "--help",
+    ];
+    let shows = |t: &str| LONG.contains(&t) || t.strip_prefix('-').is_some_and(|f| !f.is_empty() && f.chars().all(|ch| "sfiIAdayVhv".contains(ch)));
+    if c.args().iter().all(|a| shows(&a.text)) {
         Ok(())
+    } else {
+        Err("`hostname` with a name changes it".into())
+    }
+}
+
+/// `date [+FORMATO]`, con `-d`, `-r`, `-u`...: muestra. `-s`, o un numero suelto, la cambia.
+fn date(c: &Simple) -> Result<(), String> {
+    const VALUE: &[&str] = &["--date", "--file", "--reference"];
+    const FLAG: &[&str] = &["--utc", "--universal", "--iso-8601", "--rfc-3339", "--rfc-2822", "--rfc-email", "--debug", "--resolution", "--version", "--help"];
+    let args = c.args();
+    let bad = || Err("`date` with these arguments can change the clock".to_string());
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t.starts_with("--") && t.len() > 2 {
+            let name = t.split('=').next().unwrap_or(t);
+            if VALUE.iter().any(|l| l.starts_with(name)) {
+                i += usize::from(!t.contains('='));
+            } else if !FLAG.iter().any(|l| l.starts_with(name)) {
+                return bad();
+            }
+        } else if t.starts_with('-') && t.len() > 1 && t != "--" {
+            for (k, ch) in t.char_indices().skip(1) {
+                match ch {
+                    'd' | 'f' | 'r' | 'v' | 'z' => {
+                        i += usize::from(k + 1 == t.len());
+                        break;
+                    }
+                    'I' => break,
+                    'u' | 'R' | 'j' => {}
+                    _ => return bad(),
+                }
+            }
+        } else if t != "--" && !t.starts_with('+') {
+            return bad();
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// `uniq [opciones] [ENTRADA]`: con un segundo archivo, lo escribe.
+fn uniq(c: &Simple) -> Result<(), String> {
+    let args = c.args();
+    open_words("uniq", args)?;
+    let mut files = 0;
+    let mut i = 0;
+    let mut opts = true;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if opts && t == "--" {
+            opts = false;
+        } else if opts && t.starts_with('-') && t.len() > 1 {
+            let long = ["--skip-fields", "--skip-chars", "--check-chars"].iter().any(|l| t.len() > 2 && l.starts_with(t));
+            let short = !t.starts_with("--") && t.ends_with(['f', 's', 'w']);
+            i += usize::from(long || short);
+        } else {
+            // Una variable sin comillas puede ser mas de una palabra.
+            files += if args[i].dynamic && !args[i].quoted { 2 } else { 1 };
+        }
+        i += 1;
+    }
+    if files < 2 {
+        Ok(())
+    } else {
+        Err("`uniq` with a second file writes it".into())
+    }
+}
+
+/// `ip [opciones] OBJETO [show ...]`: iproute2 acepta los verbos abreviados (`ip a a` agrega),
+/// asi que pasa lo que muestra y no se busca lo que cambia.
+fn ip(c: &Simple) -> Result<(), String> {
+    const FLAG: &[&str] = &[
+        "-4", "-6", "-0", "-s", "-ss", "-stats", "-statistics", "-d", "-details", "-o", "-oneline", "-r", "-resolve", "-br", "-brief",
+        "-j", "-json", "-p", "-pretty", "-c", "-color", "-h", "-human", "-human-readable", "-iec", "-t", "-timestamp", "-ts",
+        "-tshort", "-N", "-Numeric", "-a", "-all", "-V", "-Version", "-M", "-B",
+    ];
+    let args = c.args();
+    open_words("ip", args)?;
+    let mut i = 0;
+    while let Some(t) = args.get(i).map(|w| w.text.as_str()).filter(|t| t.starts_with('-')) {
+        let one = if t.starts_with("--") { &t[1..] } else { t };
+        if matches!(one, "-n" | "-netns" | "-l" | "-loops" | "-rc" | "-rcvbuf") {
+            i += 1;
+        } else if !FLAG.contains(&one.split('=').next().unwrap_or(one)) {
+            return Err(format!("`ip {t}` can change something"));
+        }
+        i += 1;
+    }
+    let object = args.get(i).map_or("", |w| w.text.as_str());
+    let verb = args.get(i + 1).map_or("", |w| w.text.as_str());
+    // Las politicas de IPsec muestran sus claves.
+    if object.starts_with('x') {
+        return Err("`ip xfrm` shows keys".into());
+    }
+    let shows = verb.is_empty()
+        || ["show", "list", "lst", "ls"].iter().any(|v| v.starts_with(verb) && (verb.len() > 1 || verb == "l"))
+        || (verb == "s" && ["address", "addr", "route", "neighbour", "neighbor", "rule"].iter().any(|o| o.starts_with(object)))
+        || (!verb.is_empty() && "get".starts_with(verb))
+        || matches!(verb, "help" | "list-id" | "identify" | "pids")
+        || "monitor".starts_with(object) && object.len() > 1;
+    if shows {
+        Ok(())
+    } else {
+        Err(format!("`ip {object} {verb}` can change something"))
     }
 }
 
@@ -1148,6 +1380,7 @@ fn mount(c: &Simple) -> Result<(), String> {
 /// `unzip -l` (lista), `-p` (a la salida), `-t`, `-v`, `-Z`: no extrae archivos.
 fn unzip(c: &Simple) -> Result<(), String> {
     let args = c.args();
+    open_words("unzip", args)?;
     let looks = args.iter().any(|a| a.text.starts_with('-') && !a.text.starts_with("--") && a.text[1..].contains(['l', 'p', 't', 'v', 'z', 'Z']));
     if looks && !args.iter().any(|a| a.text == "-d") {
         Ok(())
@@ -1307,6 +1540,152 @@ mod tests {
         for cmd in cmds {
             assert_eq!(inspects(cmd), Verdict::Allow, "should pass: {cmd}");
         }
+    }
+
+    /// Las formas menos conocidas de escribir o correr algo con un programa que solo mira.
+    #[test]
+    fn tricks_do_not_pass() {
+        let cmds = [
+            r#"echo "$'"; reboot; echo "'""#,
+            r#"echo ${x:-"}"}; reboot #""#,
+            "[[ x == @($(reboot)) ]]",
+            "echo x | uniq - /etc/cron.d/x",
+            "uniq $x",
+            "git ls-remote --exec='id;' .",
+            "git ls-remote --upl=id .",
+            "git ls-remote 'ext::sh -c id'",
+            "git grep -nO'id' x",
+            "git log --outp=/tmp/x",
+            "git show $x",
+            "awk 'BEGIN{print \"a\",\n\"b\" > \"/tmp/f\"}'",
+            "awk 'BEGIN{print 1 ||\n1 > \"/tmp/f\"}'",
+            "find . -fprint0 F",
+            "find /srv $(echo -delete)",
+            "echo -delete | xargs find /srv",
+            "ls | xargs find /srv",
+            "x=$(cat f); find $x",
+            "for f in *; do find \"$f\"; done",
+            "for f in /srv/* $(cat x); do find \"$f\"; done",
+            "d=\"/srv $(cat x)\"; find $d",
+            "d=/srv/$x; read d; find \"$d\"",
+            "sort \"-$x\" f",
+            "tree -o F",
+            "tree -ao F",
+            "rg --pre CMD x",
+            "rg --hostname-bin CMD x",
+            "sort --compress-program=CMD f",
+            "sort --comp CMD f",
+            "ss -K",
+            "ss -tK dst 1.1.1.1",
+            "file -C -m x",
+            "dmesg -n 1",
+            "journalctl --cursor-file=/etc/x",
+            "journalctl --setup-keys",
+            "sysctl vm.swappiness=1",
+            "sysctl -f x",
+            "openssl x509 -in a -CAcreateserial",
+            "openssl s_client -connect h:1 -keylogfile /tmp/k",
+            "docker compose config -o f.yml",
+            "docker compose config --output=f.yml",
+            "nc -z --sh-exec id h 1",
+            "wget -O- -O F http://h",
+            "wget --header -O- http://h",
+            "wget -O- -e use_askpass=/tmp/x http://h",
+            "wget --use-askpass=/tmp/x -O- http://h",
+            "wget -qO- --config=x http://h",
+            "wget -O- $x",
+            "curl -w '%output{F}x' http://h",
+            "curl -w @f http://h",
+            "curl --pubkey -G -d x http://h",
+            "curl --whatever -G -d x http://h",
+            "curl $(echo -XDELETE) http://h",
+            "curl -s \"$U\"",
+            "curl -- -XDELETE http://h",
+            "curl --variable x@/etc/hosts --expand-url 'http://h/{{x}}'",
+            "curl --url-query @/etc/hosts http://h",
+            "date 010100002030",
+            "date --se=x",
+            "date -us x",
+            "date $x",
+            "kubectl --cache-dir get delete pod web",
+            "kubectl --whatever get delete pod web",
+            "oc -n get delete pod web",
+            "oc get --raw /api/v1/namespaces/a/%73ecrets/db",
+            "oc get --raw /api/v1/nodes/n/proxy/run/a/b/c",
+            "oc get secret -o name | xargs oc get -o yaml",
+            "redis-cli --show-pushes get flushall",
+            "redis-cli --lru-test 1000",
+            "redis-cli --whatever get flushall",
+            "hostname -F/etc/x",
+            "hostname --file=/etc/x",
+            "ip a a 1.2.3.4/24 dev eth0",
+            "ip link s eth0 down",
+            "ip -ba file",
+            "ip xfrm state",
+            "ip route flush all",
+            "ls | xargs -I{} sh -c 'ls {}'",
+            "bash -o pipefail -c 'rm x'",
+        ];
+        let passed: Vec<_> = cmds.iter().filter(|c| inspects(c) == Verdict::Allow).collect();
+        assert!(passed.is_empty(), "should not pass: {passed:#?}");
+    }
+
+    /// Lo parecido a eso que si es mirar.
+    #[test]
+    fn lookalikes_pass() {
+        let cmds = [
+            "sort f | uniq -c -w 5",
+            "uniq -f 1 f",
+            "git grep -n -e Once",
+            "git log --oneline --stat -3",
+            "git -C $r status -sb",
+            "git log -5 -- $f",
+            "for d in */; do find \"$d\" -type f | wc -l; done",
+            "for f in /var/log/*.log; do sort \"$f\" | tail -n 1; done",
+            "d=/srv/$USER; find \"$d\" -name x",
+            "find \"./$d\" -type f",
+            "n=3; find . -mtime -$n",
+            "ls *.log | xargs -n1 tail -n 2",
+            "ls | xargs grep -l x",
+            "echo a b | xargs -n1 git show",
+            "tree -L 2 --noreport",
+            "ss -tlnp",
+            "dmesg -T | tail",
+            "journalctl -u nginx --since '1 hour ago' --no-pager -n 50",
+            "journalctl -u nginx --since=\"$s\"",
+            "sysctl -n vm.swappiness",
+            "sysctl -a",
+            "openssl s_client -connect h:443 -servername h < /dev/null",
+            "openssl x509 -noout -enddate -in c.pem",
+            "docker compose config --services",
+            "wget -q -T 5 -O /dev/null http://h",
+            "wget -nv -S --spider --timeout 5 http://h",
+            "curl -fsS --retry 3 --max-time 5 -w '%{http_code}\\n' -o /dev/null http://h",
+            "curl -sk --resolve h:443:1.1.1.1 --http1.1 https://h/x?a=b",
+            "curl -s --url \"$U\"",
+            "curl -s -H \"Authorization: $T\" http://h",
+            "date -u +%FT%TZ",
+            "date -d @1700000000 +%F",
+            "date --date='1 day ago' +%F",
+            "date -d \"$x\" +%s",
+            "kubectl -v 6 --context=a get pods",
+            "oc get --raw /apis/metrics.k8s.io/v1beta1/nodes",
+            "oc adm -n x top pods",
+            "oc get pods -o name | xargs -n1 oc logs --tail 5",
+            "redis-cli -h h -p 1 --no-auth-warning -a x info",
+            "hostname -fs",
+            "ip a s",
+            "ip -br -4 addr",
+            "ip -s link show eth0",
+            "ip r",
+            "ip route get 1.1.1.1",
+            "ip -n ns1 route list",
+            "ip neigh show",
+            "ip netns",
+            "awk '{print $1,\n$2}' f",
+        ];
+        let refused: Vec<_> = cmds.iter().map(|c| (c, inspects(c))).filter(|(_, v)| *v != Verdict::Allow).collect();
+        assert!(refused.is_empty(), "should pass: {refused:#?}");
     }
 
     /// Lo que cambia algo o muestra un secreto: no pasa.

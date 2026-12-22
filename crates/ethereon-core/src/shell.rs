@@ -194,7 +194,15 @@ enum Val {
     Lit(String),
     /// Seguro un numero (resultado de `$(( ))`, `$(date +%s)`...).
     Num,
+    /// No se sabe, pero empieza con algo fijo que no es `-` (`/srv/$x`, los nombres de `*.log`
+    /// no: uno puede ser `-x.log`; los de `/var/log/*` y `*/` si).
+    Fixed,
     Other,
+}
+
+/// Lo que empieza asi, escrito en la linea, no puede ser una opcion.
+fn fixed_start(t: &str) -> bool {
+    t.starts_with("*/") || t.starts_with(|c: char| !matches!(c, '-' | '*' | '?' | '[' | '$' | '`' | '+' | '@' | '!'))
 }
 
 /// Lo que una pasada sabe de las variables y funciones de la linea.
@@ -204,6 +212,8 @@ struct Known {
     /// Toma uno de varios textos fijos (`for c in a b`): se lee la linea con cada uno.
     alts: HashMap<Key, Vec<String>>,
     nums: HashSet<Key>,
+    /// Su valor no puede ser una opcion (`Val::Fixed`).
+    fixed: HashSet<Key>,
     funcs: HashSet<Key>,
     /// Arreglos asociativos (`declare -A`): sus indices son texto, no aritmetica.
     assoc: HashSet<Key>,
@@ -277,9 +287,15 @@ fn known_from(f: &Facts) -> Known {
         if list.iter().all(|a| match &a.val {
             Val::Num => true,
             Val::Lit(v) => is_num_text(v),
-            Val::Other => false,
+            Val::Fixed | Val::Other => false,
         }) {
             k.nums.insert(key.clone());
+        } else if list.iter().all(|a| match &a.val {
+            Val::Fixed => true,
+            Val::Lit(v) => fixed_start(v),
+            Val::Num | Val::Other => false,
+        }) {
+            k.fixed.insert(key.clone());
         }
     }
     for (key, list) in &f.defs {
@@ -393,6 +409,17 @@ impl Out {
     }
     fn value(&self, name: &str) -> Option<String> {
         self.known.vals.get(&self.key(name)).cloned()
+    }
+    /// Lo que va en `numtext` por el valor (que no se sabe) de una variable. Sin comillas la
+    /// shell lo parte, y la segunda parte puede empezar con cualquier cosa.
+    fn vague(&self, name: &str, quoted: bool) -> String {
+        if self.num(name) {
+            "0".into()
+        } else if quoted && self.known.fixed.contains(&self.key(name)) {
+            format!("/{VAGUE}")
+        } else {
+            VAGUE.into()
+        }
     }
     fn num(&self, name: &str) -> bool {
         self.known.nums.contains(&self.key(name))
@@ -1432,10 +1459,14 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, 
             if !brace_arith_ok(body, out) {
                 w.note = Some(ARITH_NOTE.into());
             }
-            let num = (body.first() == Some(&'#') && name_end == body.len()) || (start == 0 && is_name && name_end == body.len() && out.num(&name));
+            let whole = name_end == body.len();
             w.text.push('$');
             w.text.push_str(&text);
-            w.numtext.push(if num { '0' } else { VAGUE });
+            w.numtext.push_str(&match body.first() {
+                Some('#') if whole => "0".into(),
+                _ if start == 0 && is_name && whole => out.vague(&name, quoted),
+                _ => VAGUE.to_string(),
+            });
             w.dynamic = true;
             Ok(j + 1)
         }
@@ -1452,7 +1483,7 @@ fn read_dollar(s: &[char], i: usize, w: &mut Word, out: &mut Out, depth: usize, 
             }
             w.text.push('$');
             w.text.push_str(&name);
-            w.numtext.push(if out.num(&name) { '0' } else { VAGUE });
+            w.numtext.push_str(&out.vague(&name, quoted));
             w.dynamic = true;
             Ok(j)
         }
@@ -1896,6 +1927,8 @@ fn record(out: &mut Out, w: &Word, defining: bool) {
         Val::Lit(w.text[eq + 1..].to_string())
     } else if w.numtext.find('=').is_some_and(|p| is_num_text(&w.numtext[p + 1..])) {
         Val::Num
+    } else if w.dynamic && w.hide.is_none() && fixed_start(&w.text[eq + 1..]) {
+        Val::Fixed
     } else {
         Val::Other
     };
@@ -2075,6 +2108,8 @@ fn loop_var(simple: &Simple, out: &mut Out) {
             Val::Lit(w.text.clone())
         } else if is_num_text(&w.numtext) && !w.split {
             Val::Num
+        } else if w.glob && !w.dynamic && fixed_start(&w.text) {
+            Val::Fixed
         } else {
             Val::Other
         };
