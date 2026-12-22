@@ -101,7 +101,8 @@ fn risky() -> &'static regex::Regex {
 /// ellas, cada linea se ejecuta).
 pub fn warning(text: &str, cfg: &Paste, bracketed: bool) -> Option<String> {
     let mut why: Vec<String> = Vec::new();
-    let lines = text.trim_end_matches(['\r', '\n']).lines().count();
+    // Un `\r` solo tambien es un Enter para la shell.
+    let lines = text.trim_end_matches(['\r', '\n']).replace("\r\n", "\n").split(['\r', '\n']).count();
     let multi = match cfg.warn_multiline {
         WarnLines::Off => false,
         WarnLines::Auto => !bracketed,
@@ -148,6 +149,7 @@ mod tests {
     fn warnings() {
         let mut p = Paste { warn_multiline: WarnLines::Auto, ..Default::default() };
         assert_eq!(warning("a\nb\n", &p, false).as_deref(), Some("2 lines"));
+        assert_eq!(warning("a\rb\r\nc", &p, false).as_deref(), Some("3 lines"));
         // Con marcas de pegado no se ejecuta linea por linea: en "auto" no pregunta.
         assert_eq!(warning("a\nb\n", &p, true), None);
         // Una sola linea con su salto final no es "varias".
