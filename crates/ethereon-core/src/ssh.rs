@@ -450,9 +450,11 @@ pub fn sh_quote(s: &str) -> String {
 }
 
 /// Envuelve el comando para sudo: la contrasena se lee de stdin (`-S`), sin prompt
-/// (`-p ''`), y `-k` fuerza a pedirla siempre, asi nunca queda en la entrada del comando.
+/// (`-p ''`), y `-k` fuerza a pedirla aunque se haya usado hace poco. Con NOPASSWD sudo no la
+/// lee igual y quedaria en la entrada del comando (`cat` la mostraria): por eso adentro
+/// primero se tira lo que haya quedado y el comando arranca con la entrada vacia.
 pub fn sudo_wrap(command: &str) -> String {
-    format!("sudo -k -S -p '' -- sh -c {}", sh_quote(command))
+    format!("sudo -k -S -p '' -- sh -c {}", sh_quote(&format!("cat >/dev/null 2>&1; exec </dev/null; {command}")))
 }
 
 /// Shell interactiva con PTY, para la terminal de la interfaz.
@@ -544,6 +546,6 @@ mod tests {
     #[test]
     fn quoting() {
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
-        assert_eq!(sudo_wrap("ls /root"), "sudo -k -S -p '' -- sh -c 'ls /root'");
+        assert_eq!(sudo_wrap("ls /root"), "sudo -k -S -p '' -- sh -c 'cat >/dev/null 2>&1; exec </dev/null; ls /root'");
     }
 }

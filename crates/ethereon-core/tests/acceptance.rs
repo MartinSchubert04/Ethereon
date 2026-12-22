@@ -71,6 +71,17 @@ async fn acceptance() {
             policy: Some(Policy { mode: Mode::Guarded, ..Default::default() }),
             ..Default::default()
         });
+        d.hosts.push(Host {
+            name: "nopass".into(),
+            hostname: "target".into(),
+            port: 22,
+            user: "nopass".into(),
+            credential: "target-pw".into(),
+            sudo_credential: Some("target-sudo".into()),
+            jump: vec!["bastion".into()],
+            policy: Some(Policy { mode: Mode::Free, ..Default::default() }),
+            ..Default::default()
+        });
         Ok(())
     })
     .unwrap();
@@ -115,6 +126,11 @@ async fn acceptance() {
     assert!(ps.stdout.contains("sudo -k -S"), "sudo was running while ps looked: {}", ps.stdout);
     assert_eq!(ps.masked, 0, "the password is not in any command line");
     assert_eq!(slow.unwrap().stdout.trim(), "done");
+    // Con NOPASSWD sudo no lee la contrasena: el comando tampoco la puede leer (ni en base64,
+    // que no se enmascararia), y la entrada del sudo de arriba ya esta vacia.
+    let r = b.agent_run(&ctx, "nopass", "id -u; cat | base64; timeout 2 cat /proc/$PPID/fd/0 | base64", true, "nopasswd").await.unwrap();
+    println!("sudo NOPASSWD -> {:?} {:?}", r.stdout, r.stderr);
+    assert_eq!((r.stdout.trim(), r.masked), ("0", 0));
     let audit = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
     assert!(!audit.contains(PW) && !audit.contains(VAULT_TOKEN));
 
