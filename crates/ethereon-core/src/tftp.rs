@@ -268,8 +268,10 @@ async fn receive(sock: &UdpSocket, path: &Path, req: &Request, peer: &str, log: 
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension("tftp-part");
-    let mut f = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
+    // Con el nombre entero y un numero: `config.sw1` y `config.sw2` pueden subir a la vez.
+    let name = path.file_name().ok_or("bad file name")?.to_string_lossy();
+    let tmp = path.with_file_name(format!("{name}.{}.tftp-part", hex::encode(crate::vault::random::<4>())));
+    let mut f = tokio::fs::File::create_new(&tmp).await.map_err(|e| e.to_string())?;
     let (bs, timeout, opts) = negotiate(req, size);
     // La primera respuesta: OACK si hubo opciones, si no ACK 0.
     let mut reply = if opts.is_empty() { [ACK.to_be_bytes(), 0u16.to_be_bytes()].concat() } else { oack(&opts) };
@@ -449,5 +451,31 @@ mod tests {
         }
         // Con el ultimo ACK el archivo ya esta en su lugar.
         assert_eq!(std::fs::read(dir.path().join("cfg/switch.cfg")).unwrap(), body);
+    }
+
+    /// Dos equipos suben a la vez archivos que solo difieren en la extension: no se mezclan.
+    #[tokio::test]
+    async fn two_uploads_at_once() {
+        let (dir, s, _) = server(true).await;
+        let mut buf = [0u8; 600];
+        let mut up = Vec::new();
+        for name in ["config.sw1", "config.sw2"] {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            sock.send_to(format!("\0\x02{name}\0octet\0").as_bytes(), ("127.0.0.1", s.port)).await.unwrap();
+            let (_, from) = sock.recv_from(&mut buf).await.unwrap();
+            up.push((sock, from, name));
+        }
+        for (block, len) in [(1u8, 512), (2, 100)] {
+            for (sock, from, name) in &up {
+                let mut pkt = vec![0, 3, 0, block];
+                pkt.extend(std::iter::repeat_n(*name.as_bytes().last().unwrap(), len));
+                sock.send_to(&pkt, from).await.unwrap();
+                sock.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..4], &[0, 4, 0, block]);
+            }
+        }
+        assert_eq!(std::fs::read(dir.path().join("config.sw1")).unwrap(), vec![b'1'; 612]);
+        assert_eq!(std::fs::read(dir.path().join("config.sw2")).unwrap(), vec![b'2'; 612]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }
