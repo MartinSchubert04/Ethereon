@@ -637,12 +637,12 @@ pub fn policy_test(s: State<AppState>, host: String, command: String) -> R<TestR
     })?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn audit_search(s: State<AppState>, query: String, limit: Option<usize>) -> Vec<Entry> {
     s.broker.audit().search(&query, limit.unwrap_or(300))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn audit_verify(s: State<AppState>) -> R<String> {
     match s.broker.audit_verify()? {
         Ok(n) => Ok(format!("{n} signed entries, chain intact")),
@@ -650,7 +650,7 @@ pub fn audit_verify(s: State<AppState>) -> R<String> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn audit_export(s: State<AppState>, path: String) -> R<usize> {
     let p = PathBuf::from(&path);
     if p.extension().is_some_and(|e| e == "jsonl") {

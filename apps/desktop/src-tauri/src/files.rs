@@ -177,7 +177,11 @@ pub async fn files_transfer(
     let src = from.map(|id| session(&s, id)).transpose()?;
     let dst = to.map(|id| session(&s, id)).transpose()?;
     let total = match &src {
-        None => paths.iter().map(|p| files::size_local(&PathBuf::from(p))).sum(),
+        None => {
+            // Una carpeta grande tarda: fuera de los hilos que atienden todo lo demas.
+            let list = paths.clone();
+            tauri::async_runtime::spawn_blocking(move || list.iter().map(|p| files::size_local(&PathBuf::from(p))).sum()).await.unwrap_or(0)
+        }
         Some((_, sftp)) => {
             let mut t = 0;
             for p in &paths {
@@ -246,22 +250,22 @@ pub fn local_home() -> String {
     files::home_local().to_string_lossy().to_string()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn local_list(path: String) -> Result<Vec<FileEntry>, Error> {
     files::list_local(&path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn local_mkdir(path: String) -> Result<(), Error> {
     std::fs::create_dir(&path).map_err(|e| Error::Invalid(e.to_string()))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn local_rename(from: String, to: String) -> Result<(), Error> {
     std::fs::rename(&from, &to).map_err(|e| Error::Invalid(e.to_string()))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn local_remove(paths: Vec<String>) -> Result<(), Error> {
     for p in paths {
         files::remove_local(&PathBuf::from(p))?;

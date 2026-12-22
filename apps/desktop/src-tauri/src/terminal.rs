@@ -393,12 +393,12 @@ fn which(exe: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(exe)).find(|p| p.is_file())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn local_shells() -> Vec<LocalShell> {
     shells().into_iter().map(|(s, ..)| s).collect()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn term_open_local(
     w: tauri::Webview,
     s: State<'_, AppState>,
@@ -778,7 +778,7 @@ pub async fn term_paste_image_local(app: tauri::AppHandle) -> Result<Option<Stri
 }
 
 /// Si hay una imagen en el portapapeles (para pasarle a Claude Code la tecla con la que la pega).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clipboard_has_image(app: tauri::AppHandle) -> bool {
     use tauri_plugin_clipboard_manager::ClipboardExt;
     app.clipboard().read_image().is_ok()
@@ -787,7 +787,7 @@ pub fn clipboard_has_image(app: tauri::AppHandle) -> bool {
 /// Los ultimos comandos que la persona escribio en una shell local, del historial de la propia
 /// shell (PSReadLine en PowerShell, ~/.bash_history en Git Bash), mas nuevos al final. Para
 /// las sugerencias en gris de la terminal (lib/suggest.ts). Vacio si la shell no guarda uno.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shell_history(shell: String) -> Vec<String> {
     let home = |rest: &str| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join(rest));
     let file = match shell.as_str() {

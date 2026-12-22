@@ -9,15 +9,29 @@
 
   let query = $state("");
   let rows = $state<AuditEntry[]>([]);
-  let open = $state<number | null>(null);
+  /** La fila abierta, por lo que es y no por su lugar: las nuevas entran arriba. */
+  let open = $state<string | null>(null);
+  const idOf = (r: AuditEntry) => [r.ts, r.device, r.host, r.command, r.decision].join("\n");
 
+  let turn = 0;
   async function load() {
-    rows = await api.auditSearch(query);
+    const mine = ++turn;
+    const r = await api.auditSearch(query);
+    if (mine === turn) rows = r;
   }
   load();
+  // Cada busqueda lee todo el archivo: se espera a que se deje de escribir (o de llegar actividad).
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const soon = () => {
+    clearTimeout(timer);
+    timer = setTimeout(load, 150);
+  };
   // Se actualiza sola cuando el agente corre algo.
-  const un = listen("activity", () => load());
-  onDestroy(() => un.then((f) => f()));
+  const un = listen("activity", soon);
+  onDestroy(() => {
+    clearTimeout(timer);
+    un.then((f) => f());
+  });
 
   async function verify() {
     try {
@@ -48,7 +62,7 @@
     <h1>Audit</h1>
     <span class="sub">Every agent request and every terminal you open.</span>
     <span class="grow"></span>
-    <input class="q" placeholder="Search host, command, device..." bind:value={query} oninput={load} />
+    <input class="q" placeholder="Search host, command, device..." bind:value={query} oninput={soon} />
     <button class="icon-btn" title="Reload" onclick={load}><RefreshCw size={14} /></button>
     <button class="btn" onclick={verify}><ShieldCheck size={14} /> Verify</button>
     <button class="btn" onclick={exportLog}><Download size={14} /> Export</button>
@@ -61,8 +75,8 @@
       <table class="list">
         <thead><tr><th>Time</th><th>Device</th><th>Host</th><th>Command</th><th>Result</th><th>Exit</th><th>ms</th></tr></thead>
         <tbody>
-          {#each rows as r, i}
-            <tr class="click" onclick={() => (open = open === i ? null : i)}>
+          {#each rows as r}
+            <tr class="click" onclick={() => (open = open === idOf(r) ? null : idOf(r))}>
               <td class="faint nowrap">{time(r.ts)}</td>
               <td class="muted">{r.device}</td>
               <td>{r.host}</td>
@@ -71,7 +85,7 @@
               <td class="mono">{r.exit_code ?? ""}</td>
               <td class="mono faint">{r.duration_ms ?? ""}</td>
             </tr>
-            {#if open === i}
+            {#if open === idOf(r)}
               <tr class="detail">
                 <td colspan="7">
                   <div class="kv">
