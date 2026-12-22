@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use zeroize::Zeroizing;
 
-use crate::files::{local_name, rjoin, rname, FileEntry, Sftp};
+use crate::files::{local_name, rjoin, rname, save_local, Feed, FileEntry, Sftp};
 use crate::ssh::{self, Conn};
 use crate::{Error, Result};
 
@@ -292,24 +292,7 @@ impl Scp {
                     let (size, name) = header(&text)?;
                     let path = here.join(local_name(&name)?);
                     w.write_all(&[0]).await.map_err(io_err)?;
-                    let mut f = tokio::fs::File::create(&path).await.map_err(io_err)?;
-                    let mut left = size;
-                    let mut buf = vec![0u8; CHUNK];
-                    while left > 0 {
-                        if cancel.load(Ordering::Relaxed) {
-                            drop(f);
-                            let _ = std::fs::remove_file(&path);
-                            return Err(cancelled());
-                        }
-                        let k = r.read(&mut buf[..CHUNK.min(left as usize)]).await.map_err(io_err)?;
-                        if k == 0 {
-                            return Err(Error::Invalid("the connection closed in the middle of a file".into()));
-                        }
-                        f.write_all(&buf[..k]).await.map_err(io_err)?;
-                        left -= k as u64;
-                        progress(k as u64, &name);
-                    }
-                    f.flush().await.map_err(io_err)?;
+                    save_local(&mut (&mut r).take(size), io_err, Some(size), &path, &Feed { name: &name, progress, cancel }).await?;
                     ack(&mut r).await?;
                     w.write_all(&[0]).await.map_err(io_err)?;
                 }
@@ -624,16 +607,12 @@ impl Ftp {
                     stack.push((rjoin(&r, &e.name), l.join(local_name(&e.name)?)));
                 }
             } else {
+                // Si se corta la conexion de datos parece el final del archivo: el tamaño lo dice.
+                let size = s.size(&r).await.ok().map(|n| n as u64);
                 let mut src = s.retr_as_stream(&r).await.map_err(ftp_err)?;
-                let mut dst = tokio::fs::File::create(&l).await.map_err(io_err)?;
-                let res = pump(&mut src, &mut dst, rname(&r), progress, cancel).await;
+                let res = save_local(&mut src, io_err, size, &l, &Feed { name: rname(&r), progress, cancel }).await;
                 let _ = src.finish().await;
-                if let Err(e) = res {
-                    drop(dst);
-                    let _ = std::fs::remove_file(&l);
-                    return Err(e);
-                }
-                dst.flush().await.map_err(io_err)?;
+                res?;
             }
         }
         let _ = s.quit().await;

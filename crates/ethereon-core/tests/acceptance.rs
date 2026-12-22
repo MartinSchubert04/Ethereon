@@ -550,6 +550,81 @@ async fn replace_never_loses_the_old_file() {
     }
 }
 
+/// Las transferencias de la persona (subir, bajar, de un servidor a otro) al reemplazar un archivo
+/// grande: cancelar deja el de antes entero, y al terminar queda el nuevo con los permisos y el
+/// enlace de antes. En los dos servidores.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "necesita los contenedores de tests/ssh-fixture"]
+async fn person_replaces_files() {
+    use ethereon_core::files::Sftp;
+    use ethereon_core::remote::Remote;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let b = Broker::new(dir.path().join("data"), Arc::new(Quiet));
+    b.create("master-password-1").unwrap();
+    let big = vec![b'n'; 700 * 1024];
+    let local = dir.path().join("sent");
+    std::fs::create_dir_all(local.join("sub")).unwrap();
+    std::fs::write(local.join("big.bin"), &big).unwrap();
+    std::fs::write(local.join("sub/small.txt"), b"new small\n").unwrap();
+    let no = AtomicBool::new(false);
+    let quiet = |_: u64, _: &str| {};
+    let mut both = Vec::new();
+    for port in [2222, 2223] {
+        let host = local_host(&b, port).await;
+        let conn = b.connection(&host).await.unwrap();
+        let sh = |cmd: &'static str| {
+            let conn = conn.clone();
+            async move {
+                let r = ethereon_core::ssh::exec(&conn, cmd, None, std::time::Duration::from_secs(20), 1 << 20).await.unwrap();
+                String::from_utf8_lossy(&r.stdout).trim().to_string()
+            }
+        };
+        let r = Remote::Sftp(Sftp::open(conn.clone()).await.unwrap());
+        // `big.bin` es un enlace a un archivo con otros permisos; `small.txt` tiene otro nombre (enlace duro).
+        sh("rm -rf per; mkdir -p per/sent/sub per/real; echo old > per/real/b; chmod 640 per/real/b; ln -s ../real/b per/sent/big.bin; \
+            echo old > per/sent/sub/small.txt; ln per/sent/sub/small.txt per/real/hard")
+            .await;
+        let state = "cd per; head -c 3 sent/big.bin; echo; wc -c < real/b; stat -c %a real/b; test -L sent/big.bin && echo link; cat real/hard; find . -name '*ethereon-*' | wc -l";
+
+        let cancel = AtomicBool::new(false);
+        let stop = |_: u64, f: &str| cancel.store(f == "big.bin", Ordering::Relaxed);
+        let e = r.upload(&local.join("big.bin"), "per/sent", &stop, &cancel).await.unwrap_err();
+        assert!(e.to_string().contains("cancelled"), "{e}");
+        assert_eq!(sh(state).await, "old\n4\n640\nlink\nold\n0", "{port}: cancelar deja el de antes");
+        r.upload(&local, "per", &quiet, &no).await.unwrap();
+        assert_eq!(sh(state).await, "nnn\n716800\n640\nlink\nnew small\n0", "{port}: reemplaza lo que hay del otro lado del enlace");
+
+        // Bajar encima de uno que ya esta.
+        let into = dir.path().join(format!("got{port}"));
+        std::fs::create_dir_all(into.join("sent")).unwrap();
+        std::fs::write(into.join("sent/big.bin"), b"mine").unwrap();
+        cancel.store(false, Ordering::Relaxed);
+        assert!(r.download("per/sent/big.bin", &into.join("sent"), &stop, &cancel).await.is_err());
+        assert_eq!(std::fs::read(into.join("sent/big.bin")).unwrap(), b"mine");
+        r.download("per/sent", &into, &quiet, &no).await.unwrap();
+        assert!(std::fs::read(into.join("sent/big.bin")).unwrap() == big);
+        assert_eq!(std::fs::read(into.join("sent/sub/small.txt")).unwrap(), b"new small\n");
+        assert_eq!(std::fs::read_dir(into.join("sent")).unwrap().count(), 2);
+        both.push((r, conn));
+    }
+    // De un servidor al otro.
+    let sh = |i: usize, cmd: &'static str| {
+        let conn = both[i].1.clone();
+        async move { String::from_utf8_lossy(&ethereon_core::ssh::exec(&conn, cmd, None, std::time::Duration::from_secs(20), 1 << 20).await.unwrap().stdout).trim().to_string() }
+    };
+    sh(1, "rm -rf per/sent; mkdir per/sent; echo old > per/sent/big.bin").await;
+    let cancel = AtomicBool::new(false);
+    let stop = |_: u64, f: &str| cancel.store(f == "big.bin", Ordering::Relaxed);
+    assert!(both[0].0.copy_to(&both[1].0, "per/sent/big.bin", "per/sent", &stop, &cancel).await.is_err());
+    assert_eq!(sh(1, "cat per/sent/big.bin; ls -A per/sent").await, "old\nbig.bin");
+    both[0].0.copy_to(&both[1].0, "per/sent", "per", &quiet, &no).await.unwrap();
+    assert_eq!(sh(1, "wc -c < per/sent/big.bin; cat per/sent/sub/small.txt; ls -A per/sent").await, "716800\nnew small\nbig.bin\nsub");
+    for i in [0, 1] {
+        sh(i, "rm -rf per").await;
+    }
+}
+
 /// Un servidor que solo acepta los intercambios de claves de un F5 (ECDH NIST y los de
 /// SHA-1, en el puerto 2223 del fixture): se conecta con ecdh-sha2-nistp256.
 #[tokio::test(flavor = "multi_thread")]
