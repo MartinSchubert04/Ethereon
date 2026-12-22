@@ -30,6 +30,7 @@ pub struct Session {
     pub shared: Arc<Shared>,
     pub pty: pty::Pty,
     pub wake: Arc<AtomicBool>,
+    target: Target,
     pub v: ViewState,
     pub exited: Option<u32>,
     pub scrollbar_until: Option<std::time::Instant>,
@@ -110,7 +111,7 @@ impl Session {
         let (tx, rx) = std::sync::mpsc::channel();
         let emu = Arc::new(Mutex::new(Emu::new(cols, rows, Listener { tx: tx.clone(), shared: shared.clone() })));
         let wake = Arc::new(AtomicBool::new(false));
-        let (t1, t2) = (target.clone(), target);
+        let (t1, t2) = (target.clone(), target.clone());
         let w1 = wake.clone();
         let pty = pty::spawn(
             &shell,
@@ -137,7 +138,17 @@ impl Session {
             (Some(d), _) => folder_name(d),
             (None, _) => "This PC".to_string(),
         };
-        Ok(Session { id, shell, emu, shared, pty, wake, v, exited: None, scrollbar_until: None, label, reported: false, seen: start.map(|d| (d, Instant::now().checked_sub(FOLDER_DELAY).unwrap_or_else(Instant::now))) })
+        Ok(Session { id, shell, emu, shared, pty, wake, target, v, exited: None, scrollbar_until: None, label, reported: false, seen: start.map(|d| (d, Instant::now().checked_sub(FOLDER_DELAY).unwrap_or_else(Instant::now))) })
+    }
+
+    /// Avisa a la ventana que hay algo nuevo para dibujar, desde otro hilo (como la salida de la shell).
+    pub fn waker(&self, wake_msg: u32) -> impl FnOnce() + Send + 'static {
+        let (wake, target, id) = (self.wake.clone(), self.target.clone(), self.id);
+        move || {
+            if !wake.swap(true, Ordering::AcqRel) {
+                target.post(wake_msg, WPARAM(id), LPARAM(0));
+            }
+        }
     }
 
     /// Carpeta actual de la shell, si la aviso.

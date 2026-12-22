@@ -510,16 +510,23 @@ clears the screen (`clear`, `cls`, `Clear-Host`, Ctrl+L): the commands and their
 drawn again at the top, still moving, and the prompt continues below it as in a new tab. Tabs without a
 cover are not affected. ConPTY doesn't know: after a clear it puts its row 1 at the top,
 so until the output pushes the cover into the history Etherm moves ConPTY's rows down by the cover's
-height (`emu.rs`, `Lift`). After a resize, the cover is built again for the new size (in the background,
-half a second after the last change), so the next clear draws it whole and centered; when the design no
-longer fits, a clear is a plain one. Off: a clear takes the cover too.
+height (`emu.rs`, `Lift`). When the design no longer fits the window, a clear is a plain one. Off: a clear
+takes the cover too.
 
-The cover on screen is not rebuilt when the window or the pane changes size (it is text in the grid, like the
-shell's). Its rows are not reflowed either: in a narrower window each one is cut at the edge and what does
-not fit comes back when it widens again, in place, also from the history (`emu.rs`, `Emu::resize`). Reflowed,
-they would split in two: the panel would land on the drawing, the marker cells an overlay looks for would no
-longer be one per row, and ConPTY, which sees those rows as empty, would end up rows away from the grid. A
-cover still being built when the size changes is built again for the new one before it goes in (`pty.rs`).
+The cover on screen follows the size of the window or the pane: it is built again for the new size and
+replaces the old one in its own rows, also in the history, so the drawing stays centered and a design
+changes to its narrow layout while the border is dragged (`emu.rs`, `refit_cover`, `Emu::redraw_cover`).
+The shell's rows and the cursor don't move, so ConPTY, which sees the cover's rows as empty, doesn't notice.
+When the last build took under 5 ms it happens before the frame is drawn; otherwise in the background, only
+for the newest size. In a window smaller than the design's `min`, the cover for that minimum is cut at the
+edge. It stays as it was when a program wrote over it, while an alternate screen program (vim) is open, or
+when the new one needs more rows.
+
+Its rows are never reflowed like text: when the grid narrows each one is cut at the edge and what does not
+fit is kept aside (`Emu::resize`). Reflowed, they would split in two: the panel would land on the drawing,
+the marker cells an overlay looks for would no longer be one per row, and ConPTY would end up rows away from
+the grid. A cover still being built when the size changes is built again for the new one before it goes in
+(`pty.rs`).
 
 ### Designs
 

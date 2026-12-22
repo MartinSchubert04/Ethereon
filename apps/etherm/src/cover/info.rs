@@ -28,6 +28,8 @@ pub struct Ctx {
     pub yellow: u32,
     pub bar_width: usize,
     pub bar_chars: (char, char),
+    /// Los modulos que ya se leyeron para un diseño (design.rs, `Data`).
+    pub seen: std::sync::Mutex<std::collections::HashMap<String, Option<Out>>>,
 }
 
 impl Ctx {
@@ -42,6 +44,7 @@ impl Ctx {
             yellow: 80,
             bar_width: 12,
             bar_chars: ('█', '░'),
+            seen: Default::default(),
         }
     }
 }

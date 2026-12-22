@@ -334,7 +334,9 @@ pub fn spawn(shell: &Shell, cwd: Option<&Path>, cols: u16, rows: u16, emu: Arc<M
                 let now = (e.term.columns(), e.term.screen_lines());
                 drop(e);
                 if now != size {
-                    crate::emu::refit_cover(&emu, now.0, now.1);
+                    if let Some(r) = crate::emu::refit_cover(&emu, now.0, now.1) {
+                        r.run();
+                    }
                 }
             }
         }

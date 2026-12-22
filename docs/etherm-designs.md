@@ -120,10 +120,17 @@ reaches the right edge (an `at` of -1 or 0, a full-width image) keeps it where i
 Ctrl+L) draws the cover again with the same rows, columns and marker cells (`[cover] keep_on_clear`, on
 by default), so an overlay that finds its art through them keeps finding it. The marker cells count only
 while the rows of the cover are as they were drawn: once a program writes or erases over one of them
-(it moves the cursor up into the cover), or a narrower window wraps them, Etherm stops drawing the marker
+(it moves the cursor up into the cover), Etherm stops drawing the marker
 cells' color and `CoverOn` goes to 0 ([Where the cover is](#where-the-cover-is)), so the art does not land
-on top of the program's text. They count again if the rows come back as they were (the window widened
-again). `layers` are drawn in order; every layer takes:
+on top of the program's text. They count again if the rows come back as they were.
+
+When the window or the pane changes size, the cover on screen is built again for the new one and replaced in
+its own rows, while the border is dragged: it stays centered, and the layers' `from` / `upto` pick the layout
+for the new width. Give every layout the same `cursor` (the same height): the shell's rows can't move, so a
+layout that needs more rows than the cover on screen has does not replace it. In a window smaller than
+`min`, the cover for `min` is cut at the edge. A new tab in such a window has no cover.
+
+`layers` are drawn in order; every layer takes:
 
 | Key | |
 |---|---|
@@ -282,7 +289,7 @@ keep `fps` as low as it looks right, and have no cover layers (or say `"live": t
 
 An overlay that draws on its design's cover (a ship next to the log, a knight in the frame) needs to know where
 that cover is: it moves up as the shell writes below it, it is centered in wide windows, it is redrawn by a
-clear, it is cut when the window narrows, and it stops counting when a program writes over it. Etherm works
+clear and by a resize, and it stops counting when a program writes over it. Etherm works
 all of that out on the CPU from the cover's **marker cells** and gives it to every overlay:
 
 | | |

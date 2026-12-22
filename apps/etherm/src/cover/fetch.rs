@@ -1127,12 +1127,14 @@ pub struct Want {
     pub start: PathBuf,
     pub cols: u16,
     pub rows: u16,
+    /// Los datos de la ultima vez y cuando se leyeron (`ctx_lately`).
+    pub(super) lately: Arc<std::sync::Mutex<Option<(std::time::Instant, Arc<Ctx>)>>>,
 }
 
 impl Want {
     pub fn new(cfg: &Config, look: &Look, shell: &crate::pty::Shell, cwd: Option<&Path>, cols: u16, rows: u16) -> Option<Self> {
         let start = cwd.filter(|d| d.is_dir()).map(Path::to_path_buf).or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))?;
-        Some(Want { cfg: cfg.clone(), pal: look.palette.clone(), font: look.fonts.first().cloned().unwrap_or_default(), font_pt: look.size_pt, shell: shell.clone(), start, cols, rows })
+        Some(Want { cfg: cfg.clone(), pal: look.palette.clone(), font: look.fonts.first().cloned().unwrap_or_default(), font_pt: look.size_pt, shell: shell.clone(), start, cols, rows, lately: Default::default() })
     }
 
     /// Los datos para las lineas de informacion.
@@ -1141,6 +1143,20 @@ impl Want {
         c.font = self.font.clone();
         c.font_pt = self.font_pt;
         c
+    }
+
+    /// Los datos para un diseño, los mismos por unos segundos: al arrastrar el borde de la ventana el
+    /// cover se rehace en cada paso, y leerlos es casi todo lo que tarda (ademas, los numeros no bailan).
+    pub(super) fn ctx_lately(&self) -> Arc<Ctx> {
+        let mut l = self.lately.lock().unwrap_or_else(|e| e.into_inner());
+        match &*l {
+            Some((at, c)) if at.elapsed() < std::time::Duration::from_secs(10) => c.clone(),
+            _ => {
+                let c = Arc::new(self.ctx());
+                *l = Some((std::time::Instant::now(), c.clone()));
+                c
+            }
+        }
     }
 }
 
@@ -1185,6 +1201,10 @@ pub fn compose(w: &Want, preset: cs::Preset, peek: Option<&mut super::Peek>, art
 pub struct Recipe {
     want: Want,
     preset: cs::Preset,
+    /// Lo que tardo en armarse la ultima vez, en microsegundos (0: nunca se armo).
+    cost: std::sync::atomic::AtomicU64,
+    /// Para rehacerlo de a uno (`emu::Refit::later`).
+    pub turn: std::sync::Mutex<()>,
 }
 
 impl Recipe {
@@ -1193,7 +1213,30 @@ impl Recipe {
         let mut w = self.want.clone();
         w.cols = cols;
         w.rows = rows;
-        compose(&w, self.preset, None, &mut media_live)
+        let t = std::time::Instant::now();
+        let b = compose(&w, self.preset, None, &mut media_live);
+        self.cost.store(t.elapsed().as_micros().max(1) as u64, std::sync::atomic::Ordering::Relaxed);
+        b
+    }
+
+    /// Lo que tardo la ultima vez.
+    pub fn cost(&self) -> Option<std::time::Duration> {
+        let us = self.cost.load(std::sync::atomic::Ordering::Relaxed);
+        (us > 0).then(|| std::time::Duration::from_micros(us))
+    }
+
+    /// El cover para una ventana que cambio a `cols` x `rows`, y el tamaño para el que se armo: un
+    /// diseño que no entra va en su minimo (la grilla corta lo que sobra, `Emu::redraw_cover`).
+    pub fn refit(&self, cols: u16, rows: u16) -> Option<(Vec<u8>, (u16, u16))> {
+        if let Some(b) = self.build(cols, rows) {
+            return Some((b, (cols, rows)));
+        }
+        if self.preset != cs::Preset::Design {
+            return None;
+        }
+        let (min, _) = super::design::glance(&self.want.cfg, &self.want.pal);
+        let to = (cols.max(min.0), rows.max(min.1));
+        Some((self.build(to.0, to.1)?, to))
     }
 
     /// Lo arma en otro hilo mientras se crea la ventana (o la pestaña).
@@ -1213,7 +1256,7 @@ pub fn recipe(cfg: &Config, look: &Look, shell: &crate::pty::Shell, cwd: Option<
         return None;
     }
     let want = Want::new(cfg, look, shell, cwd, 0, 0)?;
-    Some(Arc::new(Recipe { want, preset }))
+    Some(Arc::new(Recipe { want, preset, cost: Default::default(), turn: Default::default() }))
 }
 
 /// Arma el cover en otro hilo mientras se crea la ventana (o la pestaña).
@@ -1262,6 +1305,31 @@ mod tests {
     fn ctx() -> Ctx {
         let exe = std::env::current_exe().unwrap();
         Ctx::read(&exe, "pwsh", &std::env::temp_dir())
+    }
+
+    /// `cargo test --release -p etherm bench_refit -- --ignored --nocapture`: cuanto tarda rehacer el
+    /// cover de la config del usuario al cambiar el ancho (menos de 5 ms: antes de dibujar el cuadro).
+    #[test]
+    #[ignore]
+    fn bench_refit() {
+        let l = crate::config::load_all(None);
+        let shell = crate::pty::resolve(&[]).unwrap();
+        let want = Want::new(&l.cfg, &l.style, &shell, None, 0, 0).unwrap();
+        let r = Recipe { want, preset: chosen(&l.cfg), cost: Default::default(), turn: Default::default() };
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let ctx = r.want.ctx();
+            let read = t.elapsed();
+            let dir = super::super::design::find(&l.cfg.cover.design);
+            let Some((d, _)) = dir.and_then(|d| super::super::design::Design::load_mode(&d, &r.want.pal, "").ok()) else { break };
+            let load = t.elapsed() - read;
+            super::super::design::build(&d, &ctx, 200, 50, &mut |_, _, _| None);
+            println!("data {read:?}, design.json {load:?}, layers {:?}", t.elapsed() - read - load);
+        }
+        for cols in [200, 190, 180, 170, 160, 150, 140, 130, 120, 100] {
+            let b = r.refit(cols, 50);
+            println!("{cols}: {:?} {:?}", r.cost().unwrap(), b.map(|b| (b.0.len(), b.1)));
+        }
     }
 
     fn plain(b: &[u8]) -> String {

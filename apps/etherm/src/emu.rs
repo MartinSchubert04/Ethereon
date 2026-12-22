@@ -512,6 +512,12 @@ pub struct Emu {
     /// Hay (o hubo hasta el ultimo cambio de tamaño) filas del cover: sin ellas, `resize` no
     /// recorre el historial.
     any_cover: bool,
+    /// Las filas del ultimo cover dibujado: el numero de la primera y cuantas son (`mark_cover`).
+    cover_rows: (u32, usize),
+    /// La huella de cada una como se dibujo (None: no estaba en la grilla), ver `redraw_cover`.
+    cover_sheet: Vec<Option<u64>>,
+    /// Para que tamaño de grilla se armo el que esta en pantalla.
+    cover_for: (usize, usize),
 }
 
 /// `Emu::cover_check`: (`feeds`, desplazamiento, columnas, filas, `cover_shift`, `cover_gen`).
@@ -574,6 +580,9 @@ impl Emu {
             cover_tails: HashMap::new(),
             next_cover_row: 0,
             any_cover: false,
+            cover_rows: (0, 0),
+            cover_sheet: Vec::new(),
+            cover_for: (0, 0),
         }
     }
 
@@ -583,6 +592,7 @@ impl Emu {
     pub fn mark_cover(&mut self) {
         let g = self.term.grid_mut();
         let end = g.cursor.point.line.0.max(0);
+        self.cover_rows = (self.next_cover_row, end as usize);
         for l in 0..end {
             let cell = &mut g[Line(l)][Column(0)];
             if let Some(old) = cover_row(cell) {
@@ -696,12 +706,124 @@ impl Emu {
     pub fn keep_cover(&mut self, bytes: Vec<u8>, cols: usize, rows: usize) {
         let gen = self.lift.kept.as_ref().map_or(0, |k| k.gen);
         self.lift.kept = Some(Kept { bytes, cols, rows, gen });
+        self.cover_for = (cols, rows);
         self.note_cover();
     }
 
-    /// Anota las filas del cover que llevan celda marca tal como estan en pantalla (recien dibujado).
-    fn note_cover(&mut self) {
+    /// Las filas del ultimo cover que siguen en la grilla (historial incluido), de arriba hacia abajo:
+    /// (cual es, desde 0; linea). Vacio si no estan seguidas hasta la ultima: algo borro una del medio.
+    /// Las de arriba pueden faltar (salieron del historial).
+    fn cover_lines(&self) -> Vec<(usize, i32)> {
+        let (first, count) = self.cover_rows;
         let g = self.term.grid();
+        let mut out: Vec<(usize, i32)> = Vec::new();
+        if !self.any_cover || count == 0 {
+            return out;
+        }
+        let top = g.topmost_line().0;
+        for l in (top..=g.bottommost_line().0).rev() {
+            let k = cover_row(&g[Line(l)][Column(0)]).map(|n| ((n + COVER_ROWS - first) % COVER_ROWS) as usize).filter(|k| *k < count);
+            match (k, out.last()) {
+                (None, None) => continue,
+                (Some(k), None) if k + 1 == count => out.push((k, l)),
+                (Some(k), Some(&(under, _))) if k + 1 == under => out.push((k, l)),
+                _ => return Vec::new(),
+            }
+            if k == Some(0) {
+                break;
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    /// Cambia el cover que ya esta en la grilla por `bytes`, el mismo armado para `built` columnas y
+    /// filas, en su lugar: las mismas filas (en pantalla o en el historial), sin mover el cursor ni lo
+    /// de la shell, asi ConPTY no se entera. `grid`: el tamaño de grilla para el que es; con `built` mas
+    /// ancho (el diseño no entra), lo que no entra queda cortado como en `resize`. `false`, sin tocar
+    /// nada: la grilla ya es otra, hay un programa en la pantalla alternativa, algo escribio sobre el
+    /// cover, o el nuevo necesita mas filas de las que tiene.
+    fn redraw_cover(&mut self, bytes: &[u8], built: (usize, usize), grid: (usize, usize)) -> bool {
+        let cols = self.term.columns();
+        if (cols, self.term.screen_lines()) != grid || self.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) {
+            return false;
+        }
+        let lines = self.cover_lines();
+        let g = self.term.grid();
+        let same = |&(k, l): &(usize, i32)| {
+            let row = &g[Line(l)];
+            self.cover_sheet.get(k).copied().flatten() == Some(row_print(row, cols, tail_of(&self.cover_tails, row)))
+        };
+        if lines.is_empty() || !lines.iter().all(same) {
+            return false;
+        }
+        // Se dibuja aparte, en una grilla del tamaño para el que se armo, con otro parser: el de la
+        // shell puede estar a mitad de una secuencia.
+        let config = Config { scrolling_history: 1, ..Config::default() };
+        let listener = Listener { tx: self.lift.reply.clone(), shared: self.shared.clone() };
+        let mut term = Term::new(config, &Size { cols: built.0, rows: built.1 }, listener);
+        let mut parser = Processor::new();
+        let mut scan = Scan { st: St::Ground, held: Vec::new(), six: Vec::new(), osc: Vec::new() };
+        let (marking, shift) = (std::mem::take(&mut self.marking), self.cover_shift);
+        std::mem::swap(&mut self.term, &mut term);
+        std::mem::swap(&mut self.parser, &mut parser);
+        std::mem::swap(&mut self.scan, &mut scan);
+        let busy = std::mem::replace(&mut self.lift.busy, true);
+        let mut cmd = Cmd { start: None, next: 0, done: Vec::new(), marked: false };
+        self.feed_inner(bytes, &mut cmd);
+        flush(&mut self.parser, &mut self.term);
+        self.lift.busy = busy;
+        std::mem::swap(&mut self.term, &mut term);
+        std::mem::swap(&mut self.parser, &mut parser);
+        std::mem::swap(&mut self.scan, &mut scan);
+        self.marking = marking;
+        let new = term.grid();
+        let end = new.cursor.point.line.0.max(0) as usize;
+        if end == 0 || end > self.cover_rows.1 || new.history_size() > 0 {
+            self.cover_shift = shift;
+            return false;
+        }
+        let g = self.term.grid_mut();
+        for &(k, l) in &lines {
+            let row = &mut g[Line(l)];
+            let n = (self.cover_rows.0 + k as u32) % COVER_ROWS;
+            let lift = has_lift(&row[Column(0)]);
+            // Mas corto que el de antes: sus ultimas filas quedan vacias.
+            let from = (k < end).then(|| &new[Line(k as i32)]);
+            let mut cut = cols.min(built.0);
+            if cut < built.0 && cut > 1 && from.is_some_and(|f| f[Column(cut - 1)].flags.contains(Flags::WIDE_CHAR)) {
+                cut -= 1;
+            }
+            for c in 0..cols {
+                row[Column(c)] = from.filter(|_| c < cut).map_or_else(Cell::default, |f| f[Column(c)].clone());
+            }
+            let first = &mut row[Column(0)];
+            first.push_zerowidth(char::from_u32(COVER_ROW_BASE + n).unwrap_or(LIFT_MARK));
+            if lift {
+                first.push_zerowidth(LIFT_MARK);
+            }
+            self.cover_tails.remove(&n);
+            if let Some(f) = from.filter(|_| cut < built.0) {
+                self.cover_tails.insert(n, (cut, (cut..built.0).map(|c| f[Column(c)].clone()).collect()));
+            }
+        }
+        self.cover_for = grid;
+        self.note_cover();
+        true
+    }
+
+    /// Anota las filas del cover tal como estan en la grilla (recien dibujado): la huella de cada una y
+    /// las que llevan celda marca.
+    fn note_cover(&mut self) {
+        let lines = self.cover_lines();
+        let g = self.term.grid();
+        self.cover_sheet = vec![None; self.cover_rows.1];
+        for &(k, l) in &lines {
+            let row = &g[Line(l)];
+            self.cover_sheet[k] = Some(row_print(row, g.columns(), tail_of(&self.cover_tails, row)));
+        }
+        // Sin sus numeros (las pruebas), lo que se ve.
+        let lines: Vec<i32> = if lines.is_empty() { (0..g.screen_lines() as i32).collect() } else { lines.iter().map(|x| x.1).collect() };
         let (col, cols) = (self.cover_shift as usize, g.columns());
         let mut prints = Vec::new();
         // Filas con marca (el numero mas grande) y hasta donde llega lo escrito en ellas, con lo
@@ -709,12 +831,12 @@ impl Emu {
         let mut size = (0, 0);
         if col < cols {
             let mut first = None;
-            for l in 0..g.screen_lines() {
-                let row = &g[Line(l as i32)];
+            for l in lines {
+                let row = &g[Line(l)];
                 if let Some((_, n)) = place::mark_of(&row[Column(col)]) {
                     let top = *first.get_or_insert(l);
                     let tail = tail_of(&self.cover_tails, row);
-                    prints.push((l - top, row_print(row, cols, tail)));
+                    prints.push(((l - top) as usize, row_print(row, cols, tail)));
                     let right = place::row_right(row, cols).max(tail.map_or(0, |(s, t)| (s + t.len()) as u32));
                     size = (size.0.max(n as u32), size.1.max(right));
                 }
@@ -1196,7 +1318,7 @@ impl Emu {
         // Armado para una grilla mas grande (todavia no se rehizo, `refit_cover`, o el diseño no
         // entra): clear comun, 1:1 con el cursor donde lo tiene ConPTY (lo de antes del clear pudo
         // haberlo corrido).
-        let Some(bytes) = self.lift.kept.as_ref().filter(|k| k.cols <= cols && k.rows <= rows).map(|k| k.bytes.clone()) else {
+        let Some((bytes, size)) = self.lift.kept.as_ref().filter(|k| k.cols <= cols && k.rows <= rows).map(|k| (k.bytes.clone(), (k.cols, k.rows))) else {
             self.lift.on = false;
             let to = format!("\x1b[{};{c}H", r.min(rows));
             self.parser.advance(&mut self.term, to.as_bytes());
@@ -1231,6 +1353,7 @@ impl Emu {
             g[Line(end as i32 - 1)][Column(0)].push_zerowidth(LIFT_MARK);
         }
         self.lift.on = end > 0;
+        self.cover_for = size;
         self.note_cover();
         let to = format!("\x1b[{};{c}H", (r + end).min(rows));
         self.parser.advance(&mut self.term, to.as_bytes());
@@ -1339,35 +1462,76 @@ fn collapse(term: &mut Term<Listener>, parser: &mut Processor<StdSyncHandler>, l
     lift.on = false;
 }
 
-/// La grilla cambio de tamaño: el cover guardado de la pestaña se rehace para el tamaño nuevo en otro
-/// hilo, medio segundo despues del ultimo cambio, asi el proximo clear lo dibuja entero y centrado
-/// (cover/design.rs centra segun el ancho). Lo que ya esta en pantalla no se toca.
-pub fn refit_cover(emu: &Arc<Mutex<Emu>>, cols: usize, rows: usize) {
-    let (recipe, gen) = {
-        let mut e = emu.lock().unwrap();
-        let l = &mut e.lift;
-        let (Some(recipe), Some(k)) = (l.recipe.clone(), l.kept.as_mut()) else { return };
-        // Tambien al volver al tamaño de antes: lo que se estaba rehaciendo para otro ya no sirve.
-        k.gen += 1;
-        if !l.keep || (k.cols == cols && k.rows == rows) {
-            return;
+/// La grilla cambio a `cols` x `rows`: el cover de la pestaña se rehace para ese tamaño (cover/design.rs
+/// lo centra segun el ancho, y un diseño puede tener otra disposicion mas angosta), el que esta en
+/// pantalla (`Emu::redraw_cover`) y el guardado para el proximo clear. Devuelve lo que falta hacer; None:
+/// nada, porque no hay cover, o ya se puso el que estaba guardado de antes para este mismo tamaño.
+pub fn refit_cover(emu: &Arc<Mutex<Emu>>, cols: usize, rows: usize) -> Option<Refit> {
+    let mut e = emu.lock().unwrap();
+    let recipe = e.lift.recipe.clone()?;
+    let k = e.lift.kept.as_mut()?;
+    // Tambien al volver al tamaño de antes: lo que se estaba rehaciendo para otro ya no sirve.
+    k.gen += 1;
+    let gen = k.gen;
+    if (k.cols, k.rows) == (cols, rows) {
+        if e.cover_for != (cols, rows) {
+            let bytes = e.lift.kept.as_ref().map(|k| k.bytes.clone())?;
+            e.redraw_cover(&bytes, (cols, rows), (cols, rows));
         }
-        (recipe, k.gen)
-    };
-    let emu = emu.clone();
-    let _ = std::thread::Builder::new().name("cover-refit".into()).spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
-        if emu.lock().unwrap().lift.kept.as_ref().map(|k| k.gen) != Some(gen) {
-            return;
+        return None;
+    }
+    drop(e);
+    Some(Refit { emu: emu.clone(), recipe, gen, cols, rows })
+}
+
+/// Un cover por rehacer (`refit_cover`).
+pub struct Refit {
+    emu: Arc<Mutex<Emu>>,
+    recipe: Arc<crate::cover::fetch::Recipe>,
+    gen: u64,
+    cols: usize,
+    rows: usize,
+}
+
+impl Refit {
+    /// Armarlo tarda menos de lo que se nota en un cuadro (lo que tardo la ultima vez): se puede hacer
+    /// antes de dibujar, y el cover sigue al borde de la ventana sin un cuadro cortado en el medio.
+    pub fn quick(&self) -> bool {
+        self.recipe.cost().is_some_and(|t| t < Duration::from_millis(5))
+    }
+
+    fn stale(&self) -> bool {
+        self.emu.lock().unwrap().lift.kept.as_ref().map(|k| k.gen) != Some(self.gen)
+    }
+
+    /// Lo arma y lo pone. `true`: cambio lo que se ve.
+    pub fn run(self) -> bool {
+        let to = |n: usize| n.min(u16::MAX as usize) as u16;
+        let Some((bytes, built)) = self.recipe.refit(to(self.cols), to(self.rows)) else { return false };
+        let (built, grid) = ((built.0 as usize, built.1 as usize), (self.cols, self.rows));
+        let mut e = self.emu.lock().unwrap();
+        let Some(k) = e.lift.kept.as_mut().filter(|k| k.gen == self.gen) else { return false };
+        // Uno mas grande que la grilla (el diseño no entra) no sirve para un clear.
+        if built == grid {
+            (k.cols, k.rows) = grid;
+            k.bytes = bytes.clone();
         }
-        let Some(bytes) = recipe.build(cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16) else { return };
-        let mut e = emu.lock().unwrap();
-        if let Some(k) = e.lift.kept.as_mut().filter(|k| k.gen == gen) {
-            k.bytes = bytes;
-            k.cols = cols;
-            k.rows = rows;
-        }
-    });
+        e.redraw_cover(&bytes, built, grid)
+    }
+
+    /// En otro hilo, despues de `wait`, y `wake` si cambio lo que se ve. Mientras se arrastra el borde
+    /// llegan muchos: solo se arma el ultimo.
+    pub fn later(self, wait: Duration, wake: impl FnOnce() + Send + 'static) {
+        let _ = std::thread::Builder::new().name("cover-refit".into()).spawn(move || {
+            std::thread::sleep(wait);
+            let recipe = self.recipe.clone();
+            // De a uno por pestaña: el que espera su turno mira de nuevo si sigue haciendo falta.
+            let _turn = recipe.turn.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.stale() && self.run() {
+                wake();
+            }
+        });
+    }
 }
 
 /// Si el color es el de una celda marca del cover (`{##1a17NN}` o `{##1b17NN}`, NN de 1 a 40): lo que
@@ -2183,6 +2347,118 @@ mod tests {
         assert_eq!((text(&e, 0), text(&e, 1), text(&e, 3)), ("█ art".into(), "".into(), "$".into()));
         e.resize(40, 10);
         assert_eq!(text(&e, 0), format!("█ art{}panel one", " ".repeat(19)));
+    }
+
+    /// Un cover de 3 filas con el panel en la columna `at`, como lo arma un diseño para `cols` x 10.
+    fn fitted(at: usize) -> Vec<u8> {
+        let mut s = String::from("\x1b]9271;shift;0\x07");
+        for r in 1..=3 {
+            s += &format!("\x1b[{r};1H\x1b[38;2;26;23;{r}m█\x1b[0m\x1b[{r};{at}Hpanel {r}");
+        }
+        (s + "\x1b[4;1H").into_bytes()
+    }
+
+    fn fitted_tab() -> Emu {
+        let (mut e, _rx) = emu();
+        e.resize(40, 10);
+        e.feed(&fitted(30));
+        e.mark_cover();
+        e.keep_cover(fitted(30), 40, 10);
+        e.feed(b"$ ls\r\nfile\r\n$ ");
+        e
+    }
+
+    fn panel(at: usize, n: usize) -> String {
+        format!("█{}panel {n}", " ".repeat(at - 2))
+    }
+
+    /// Al cambiar el tamaño el cover se cambia en su lugar por el armado para el ancho nuevo: lo de la
+    /// shell y su cursor no se mueven, y el overlay sigue valiendo.
+    #[test]
+    fn the_cover_on_screen_follows_the_width() {
+        let mut e = fitted_tab();
+        let before = cursor(&e);
+        for (cols, at) in [(30, 20), (24, 12), (60, 45), (40, 30)] {
+            e.resize(cols, 10);
+            assert!(e.redraw_cover(&fitted(at), (cols, 10), (cols, 10)));
+            assert_eq!((text(&e, 0), text(&e, 2), text(&e, 3)), (panel(at, 1), panel(at, 3), "$ ls".into()));
+            assert_eq!(cursor(&e), before);
+            assert!(e.cover_marks_ok() && e.cover_place().on);
+            assert_eq!(e.cover_place().right as usize, at + 6);
+            assert!(e.cover_tails.is_empty());
+        }
+        // Lo que sigue de la shell entra donde iba, tambien si estaba a mitad de una secuencia.
+        e.feed(b"\x1b[3");
+        assert!(e.redraw_cover(&fitted(25), (40, 10), (40, 10)));
+        e.feed(b"1mx");
+        assert_eq!((text(&e, 0), text(&e, 5)), (panel(25, 1), "$ x".into()));
+    }
+
+    /// Mas angosta que el diseño: el de su ancho minimo, cortado; al ensanchar vuelve lo cortado.
+    #[test]
+    fn a_window_too_narrow_cuts_the_narrowest_cover() {
+        let mut e = fitted_tab();
+        e.resize(15, 10);
+        assert!(e.redraw_cover(&fitted(12), (24, 10), (15, 10)));
+        assert_eq!(text(&e, 0), "█          pane");
+        assert!(e.cover_marks_ok());
+        e.resize(24, 10);
+        assert_eq!(text(&e, 0), panel(12, 1));
+        assert!(e.cover_marks_ok());
+    }
+
+    /// En el historial (entero o en parte) tambien se cambia, y las marcas valen al subir a verlo.
+    #[test]
+    fn a_scrolled_cover_follows_too() {
+        let mut e = fitted_tab();
+        for i in 0..5 {
+            e.feed(format!("out {i}\r\n").as_bytes());
+        }
+        assert_eq!((e.term.grid().history_size(), text(&e, -1)), (1, panel(30, 1)));
+        e.resize(30, 10);
+        assert!(e.redraw_cover(&fitted(20), (30, 10), (30, 10)));
+        assert_eq!((text(&e, -1), text(&e, 0), text(&e, 1), text(&e, 2)), (panel(20, 1), panel(20, 2), panel(20, 3), "$ ls".into()));
+        assert!(e.cover_marks_ok());
+        assert_eq!(e.cover_place().row, -1);
+        e.term.scroll_display(alacritty_terminal::grid::Scroll::Top);
+        assert!(e.cover_marks_ok());
+        assert_eq!(e.cover_place().row, 0);
+    }
+
+    /// Con algo escrito encima, un programa en la pantalla alternativa, otro tamaño ya, o un cover mas
+    /// alto que el lugar que tiene: no se toca.
+    #[test]
+    fn a_cover_that_cannot_be_replaced_stays() {
+        let new = || fitted(20);
+        let mut e = fitted_tab();
+        assert!(!e.redraw_cover(&new(), (30, 10), (30, 10)), "la grilla sigue de 40");
+        let tall = [&fitted(20)[..], b"\x1b[6;1H"].concat();
+        assert!(!e.redraw_cover(&tall, (40, 10), (40, 10)));
+        assert_eq!(text(&e, 0), panel(30, 1));
+        assert!(e.cover_marks_ok());
+        e.feed(b"\x1b[?1049h");
+        assert!(!e.redraw_cover(&new(), (40, 10), (40, 10)));
+        e.feed(b"\x1b[?1049l");
+        // Una fila borrada o escrita por un programa.
+        e.feed(b"\x1b7\x1b[2;5Hzz\x1b8");
+        assert!(!e.redraw_cover(&new(), (40, 10), (40, 10)));
+        assert_eq!(text(&e, 0), panel(30, 1));
+        let mut e = fitted_tab();
+        e.feed(b"\x1b7\x1b[2;1H\x1b[2K\x1b8");
+        assert!(!e.redraw_cover(&new(), (40, 10), (40, 10)));
+    }
+
+    /// Despues de un clear el cover tambien sigue al ancho, y lo de ConPTY queda en su lugar.
+    #[test]
+    fn the_cover_after_a_clear_follows_the_width() {
+        let mut e = fitted_tab();
+        e.feed(b"\x1b[H\x1b[2J\x1b[3J$ ");
+        e.resize(30, 10);
+        assert!(e.redraw_cover(&fitted(20), (30, 10), (30, 10)));
+        assert_eq!((text(&e, 0), text(&e, 3)), (panel(20, 1), "$".into()));
+        e.feed(b"\x1b[1;3Hx");
+        assert_eq!(text(&e, 3), "$ x");
+        assert!(e.lift.on && e.cover_marks_ok());
     }
 
     /// Lo que no es del cover se reacomoda como siempre, y sin cover no se recorre nada.

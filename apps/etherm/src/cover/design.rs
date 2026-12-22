@@ -855,14 +855,13 @@ fn athanor_color(k: &str) -> Option<u32> {
 /// Los datos de los `{campos}`, leidos una vez cada uno.
 struct Data<'a> {
     ctx: &'a Ctx,
-    seen: RefCell<HashMap<String, Option<info::Out>>>,
 }
 
 impl Data<'_> {
     /// `{cpu.name}`, o `{cpu}` con su formato de siempre. None: no existe.
     fn field(&self, name: &str) -> Option<String> {
         let (module, field) = name.split_once('.').map(|(m, f)| (m, Some(f))).unwrap_or((name, None));
-        let mut seen = self.seen.borrow_mut();
+        let mut seen = self.ctx.seen.lock().unwrap_or_else(|e| e.into_inner());
         let out = seen.entry(module.to_string()).or_insert_with(|| self.ctx.module(module));
         match (out, field) {
             // Existe pero esta PC no lo da (sin bateria, sin git).
@@ -994,7 +993,7 @@ pub fn build(d: &Design, ctx: &Ctx, cols: u16, rows: u16, art: &mut Art) -> Buil
 
     let (w, h) = (cols as i64, rows as i64);
     let fits = cols >= min.0 && rows >= min.1;
-    let data = Data { ctx, seen: RefCell::new(HashMap::new()) };
+    let data = Data { ctx };
     let color = |n: &str| d.color_named(n);
     // Lo que va en la pantalla, antes de centrarlo: (fila, columna, estilo, texto) e imagenes (fila,
     // columna, ancho, numero).
@@ -1254,7 +1253,7 @@ pub fn compose(w: &Want, art: &mut Art) -> Option<Vec<u8>> {
         Ok(x) => x,
         Err(e) => return say(vec![format!("Cover {name}: {e}")]),
     };
-    let b = build(&d, &w.ctx(), w.cols, w.rows, art);
+    let b = build(&d, &w.ctx_lately(), w.cols, w.rows, art);
     issues.extend(b.issues);
     let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| format!("Cover {name}: {i}")).collect();
     if errors.is_empty() {

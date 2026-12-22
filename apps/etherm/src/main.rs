@@ -704,11 +704,18 @@ impl App {
         }
         self.cols = cols;
         self.rows = rows;
-        for t in &self.tabs {
+        for (i, t) in self.tabs.iter().enumerate() {
             t.emu.lock().unwrap().resize(cols, rows);
             t.pty.resize(cols as u16, rows as u16);
-            // El cover que vuelve con un clear, rehecho para este tamaño.
-            emu::refit_cover(&t.emu, cols, rows);
+            // El cover, rehecho para este tamaño: el de la pestaña que se ve, antes de dibujarla si es
+            // rapido de armar; los de atras, cuando la ventana se queda quieta.
+            let Some(r) = emu::refit_cover(&t.emu, cols, rows) else { continue };
+            if i == self.active && r.quick() {
+                r.run();
+            } else {
+                let wait = if i == self.active { 0 } else { 200 };
+                r.later(Duration::from_millis(wait), t.waker(WM_WAKE));
+            }
         }
     }
 
