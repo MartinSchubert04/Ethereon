@@ -15,12 +15,13 @@ use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tauri::State;
 
+use crate::owner::Owner;
 use crate::AppState;
 
 #[derive(Default)]
 pub struct Sftps {
-    /// id -> (host, sesion, bloqueos del vault cuando se abrio)
-    sessions: Mutex<HashMap<u32, (String, Arc<Remote>, usize)>>,
+    /// id -> (host, sesion, bloqueos del vault cuando se abrio, ventana)
+    sessions: Mutex<HashMap<u32, (String, Arc<Remote>, usize, Owner)>>,
     transfers: Arc<Mutex<HashMap<u32, Arc<AtomicBool>>>>,
     next: AtomicU32,
 }
@@ -29,6 +30,11 @@ impl Sftps {
     /// Hay una transferencia en curso (siguen con la ventana cerrada).
     pub fn copying(&self) -> bool {
         !self.transfers.lock().unwrap().is_empty()
+    }
+
+    /// La ventana se cerro: sus sesiones tambien. Lo que se esta copiando tiene la suya y termina.
+    pub fn window_gone(&self, label: &str) {
+        self.sessions.lock().unwrap().retain(|_, s| !s.3.is(label));
     }
 }
 
@@ -50,7 +56,7 @@ pub struct Opened {
 
 fn session(s: &State<AppState>, id: u32) -> Result<(String, Arc<Remote>), Error> {
     s.broker.read(|_| ())?; // con el vault cerrado no se toca nada remoto
-    let (host, sftp, locks) = s.sftps.sessions.lock().unwrap().get(&id).cloned().ok_or(Error::NotFound("file session".into()))?;
+    let (host, sftp, locks, _) = s.sftps.sessions.lock().unwrap().get(&id).cloned().ok_or(Error::NotFound("file session".into()))?;
     if locks != s.broker.lock_count() {
         s.sftps.sessions.lock().unwrap().remove(&id);
         return Err(Error::Invalid("the vault was locked since this tab opened. Reopen the tab.".into()));
@@ -74,14 +80,19 @@ fn audit(s: &State<AppState>, host: &str, proto: &str, what: String, ok: &Result
 }
 
 #[tauri::command]
-pub async fn sftp_open(s: State<'_, AppState>, host: String) -> Result<Opened, Error> {
+pub async fn sftp_open(w: tauri::Webview, s: State<'_, AppState>, host: String) -> Result<Opened, Error> {
+    let owner = s.windows.owner(w.label());
     let b = s.broker.clone();
     let locks = b.lock_count();
     let remote = b.open_remote(&host).await?;
     let proto = remote.proto();
     let home = remote.home().await.unwrap_or_else(|_| "/".into());
     let id = s.sftps.next.fetch_add(1, Ordering::Relaxed) + 1;
-    s.sftps.sessions.lock().unwrap().insert(id, (host.clone(), Arc::new(remote), locks));
+    s.sftps.sessions.lock().unwrap().insert(id, (host.clone(), Arc::new(remote), locks, owner.clone()));
+    if s.windows.gone(&owner) {
+        s.sftps.sessions.lock().unwrap().remove(&id);
+        return Err(Error::Invalid("the window was closed".into()));
+    }
     audit(&s, &host, proto, "open".into(), &Ok(()));
     Ok(Opened { id, home, proto })
 }

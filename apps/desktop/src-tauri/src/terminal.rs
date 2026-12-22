@@ -1,9 +1,9 @@
 //! Terminal interactiva para la persona (no para el agente: no pasa por las reglas).
 //! Puede ser una shell en un host por SSH, una consola serial (los bytes del puerto tal
 //! cual, sin login automatico) o una shell local de esta PC (ConPTY).
-//! La salida va al WebView por un canal IPC en bytes crudos (juntada, ver `GAP`); si la ventana se cierra, el
-//! canal falla y la sesion se corta sola. Una terminal se puede pasar a otra ventana sin
-//! cortarse: la vieja suelta el canal (`term_detach`) y la nueva lo toma (`term_attach`).
+//! La salida va al WebView por un canal IPC en bytes crudos (juntada, ver `GAP`). Cada terminal es de
+//! una ventana (owner.rs) y se cierra con ella. Se puede pasar a otra ventana sin cortarse: la vieja
+//! suelta el canal (`term_detach`) y la nueva lo toma (`term_attach`).
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -21,6 +21,7 @@ use tauri::State;
 use ethereon_core::audit::Entry;
 use ethereon_core::Error;
 
+use crate::owner::{Owner, Windows};
 use crate::AppState;
 
 /// Una shell local: el lado "master" del PTY, por donde se escribe y se cambia el tamaño.
@@ -58,6 +59,8 @@ struct Sink {
     backlog: VecDeque<u8>,
     /// Soltada a proposito, esperando otra ventana.
     held: bool,
+    /// Cuantas veces se solto: el plazo de una vez no vale para la siguiente.
+    let_go: u32,
     /// Salida que todavia no se mando (tambien esta en `backlog`).
     pending: Vec<u8>,
     /// Hay un envio de `pending` programado.
@@ -69,10 +72,11 @@ struct Sink {
 impl Sink {
     fn new(ch: Events) -> Arc<Mutex<Sink>> {
         let last = Instant::now().checked_sub(GAP).unwrap_or_else(Instant::now);
-        Arc::new(Mutex::new(Sink { ch: Some(ch), backlog: VecDeque::new(), held: false, pending: Vec::new(), scheduled: false, last }))
+        Arc::new(Mutex::new(Sink { ch: Some(ch), backlog: VecDeque::new(), held: false, let_go: 0, pending: Vec::new(), scheduled: false, last }))
     }
 
-    /// Devuelve false si la ventana se cerro (y nadie la esta esperando): hay que cortar.
+    /// Devuelve false si el canal fallo y nadie la esta esperando: hay que cortar. (Que la ventana se
+    /// cierre no hace fallar el canal, ver owner.rs.)
     fn push(sink: &Arc<Mutex<Sink>>, data: &[u8]) -> bool {
         let mut k = sink.lock().unwrap();
         k.backlog.extend(data);
@@ -120,6 +124,7 @@ impl Sink {
 struct Live {
     session: Session,
     sink: Arc<Mutex<Sink>>,
+    owner: Owner,
 }
 
 #[derive(Default)]
@@ -129,10 +134,80 @@ pub struct Terms {
 }
 
 impl Terms {
-    fn add(&self, session: Session, sink: Arc<Mutex<Sink>>) -> u32 {
+    fn add(&self, session: Session, sink: Arc<Mutex<Sink>>, owner: Owner) -> u32 {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        self.map.lock().unwrap().insert(id, Live { session, sink });
+        self.map.lock().unwrap().insert(id, Live { session, sink, owner });
         id
+    }
+
+    /// La ventana se cerro mientras se abria: la sesion no es de nadie.
+    fn orphan(&self, id: u32, windows: &Windows) -> Result<u32, Error> {
+        let gone = self.map.lock().unwrap().get(&id).is_some_and(|l| windows.gone(&l.owner));
+        if gone {
+            self.close(id);
+            return Err(Error::Invalid("the window was closed".into()));
+        }
+        Ok(id)
+    }
+
+    fn close(&self, id: u32) {
+        let live = self.map.lock().unwrap().remove(&id);
+        if let Some(l) = live {
+            close_session(l.session);
+        }
+    }
+
+    /// La ventana `label` se cerro: sus terminales tambien, salvo las que solto para otra.
+    pub fn window_gone(&self, label: &str) {
+        let ids: Vec<u32> = self.map.lock().unwrap().iter().filter(|(_, l)| l.owner.is(label) && !l.sink.lock().unwrap().held).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.close(id);
+        }
+    }
+
+    /// La ventana que la tenia la suelta. Si en `max` nadie la toma, se cierra.
+    fn detach(&self, id: u32, max: Duration) -> Result<(), Error> {
+        let sink = self.map.lock().unwrap().get(&id).map(|e| e.sink.clone()).ok_or(Error::NotFound("terminal session".into()))?;
+        let turn = {
+            let mut k = sink.lock().unwrap();
+            k.held = true;
+            k.ch = None;
+            k.let_go += 1;
+            k.let_go
+        };
+        let map = self.map.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(max).await;
+            let late = {
+                let k = sink.lock().unwrap();
+                k.held && k.let_go == turn
+            };
+            let live = if late { map.lock().unwrap().remove(&id) } else { None };
+            if let Some(e) = live {
+                close_session(e.session);
+            }
+        });
+        Ok(())
+    }
+
+    fn attach(&self, id: u32, on_event: Events, owner: Owner) -> Result<(), Error> {
+        let sink = {
+            let mut map = self.map.lock().unwrap();
+            let l = map.get_mut(&id).ok_or(Error::NotFound("terminal session".into()))?;
+            l.owner = owner;
+            l.sink.clone()
+        };
+        let mut k = sink.lock().unwrap();
+        // Lo que faltaba mandar ya esta en el historial que se repite.
+        k.pending.clear();
+        let back: Vec<u8> = k.backlog.iter().copied().collect();
+        for chunk in back.chunks(64 * 1024) {
+            let _ = on_event.send(data(chunk.to_vec()));
+        }
+        let _ = on_event.send(event(TermEvent::Replayed));
+        k.ch = Some(on_event);
+        k.held = false;
+        Ok(())
     }
 }
 
@@ -158,18 +233,19 @@ fn event(e: TermEvent) -> InvokeResponseBody {
 }
 
 #[tauri::command]
-pub async fn term_open(s: State<'_, AppState>, host: String, cols: u32, rows: u32, on_event: Events) -> Result<u32, Error> {
+pub async fn term_open(w: tauri::Webview, s: State<'_, AppState>, host: String, cols: u32, rows: u32, on_event: Events) -> Result<u32, Error> {
+    let owner = s.windows.owner(w.label());
     let b = s.broker.clone();
     b.touch_ui();
     let h = b.read(|d| d.hosts.iter().find(|x| x.name == host).cloned())?.ok_or(Error::NotFound(host.clone()))?;
     if h.is_serial() {
-        return open_serial(&s, &h, on_event);
+        return open_serial(&s, &h, on_event, owner);
     }
     let conn = b.connection(&h).await?;
     let ch = ethereon_core::ssh::open_shell(&conn, cols, rows).await.map_err(|e| Error::Invalid(format!("ssh error: {e}")))?;
     let (mut read, write) = ch.split();
     let sink = Sink::new(on_event);
-    let id = s.terms.add(Session::Ssh(Arc::new(write)), sink.clone());
+    let id = s.terms.add(Session::Ssh(Arc::new(write)), sink.clone(), owner);
     b.audit_log(Entry {
         device: "ui".into(),
         host: host.clone(),
@@ -207,7 +283,7 @@ pub async fn term_open(s: State<'_, AppState>, host: String, cols: u32, rows: u3
         sink.lock().unwrap().exit(code);
         map.lock().unwrap().remove(&id);
     });
-    Ok(id)
+    s.terms.orphan(id, &s.windows)
 }
 
 // ---- consola serial
@@ -233,7 +309,7 @@ pub async fn term_break(s: State<'_, AppState>, id: u32) -> Result<(), Error> {
 /// Si el agente corre un comando mientras tanto, se ve pasar aca. Arranca mostrando lo que
 /// ya habia pasado por el puerto (lo que el agente leyo o escribio antes de abrirla). Un
 /// Enter despierta al equipo; el login lo hace la persona.
-fn open_serial(s: &State<'_, AppState>, h: &ethereon_core::model::Host, on_event: Events) -> Result<u32, Error> {
+fn open_serial(s: &State<'_, AppState>, h: &ethereon_core::model::Host, on_event: Events, owner: Owner) -> Result<u32, Error> {
     use std::sync::atomic::AtomicBool;
     let b = s.broker.clone();
     let conn = b.serial_connection(h)?;
@@ -243,7 +319,7 @@ fn open_serial(s: &State<'_, AppState>, h: &ethereon_core::model::Host, on_event
     if !past.is_empty() {
         Sink::push(&sink, &past);
     }
-    let id = s.terms.add(Session::Serial(conn.clone(), stop.clone()), sink.clone());
+    let id = s.terms.add(Session::Serial(conn.clone(), stop.clone()), sink.clone(), owner);
     b.audit_log(Entry {
         device: "ui".into(),
         host: h.name.clone(),
@@ -274,7 +350,7 @@ fn open_serial(s: &State<'_, AppState>, h: &ethereon_core::model::Host, on_event
         sink.lock().unwrap().exit(None);
         map.lock().unwrap().remove(&id);
     });
-    Ok(id)
+    s.terms.orphan(id, &s.windows)
 }
 
 // ---- shells locales
@@ -324,6 +400,7 @@ pub fn local_shells() -> Vec<LocalShell> {
 
 #[tauri::command]
 pub fn term_open_local(
+    w: tauri::Webview,
     s: State<'_, AppState>,
     shell: String,
     cols: u32,
@@ -331,6 +408,12 @@ pub fn term_open_local(
     cwd: Option<String>,
     on_event: Events,
 ) -> Result<u32, Error> {
+    let owner = s.windows.owner(w.label());
+    let id = open_local(&s.terms, shell, cols, rows, cwd, on_event, owner)?;
+    s.terms.orphan(id, &s.windows)
+}
+
+fn open_local(terms: &Terms, shell: String, cols: u32, rows: u32, cwd: Option<String>, on_event: Events, owner: Owner) -> Result<u32, Error> {
     let shell_id = shell.clone();
     let (_, path, args) = shells().into_iter().find(|(x, ..)| x.id == shell).ok_or(Error::NotFound(shell))?;
     let pty = native_pty_system()
@@ -361,7 +444,7 @@ pub fn term_open_local(
     let writer = pty.master.take_writer().map_err(pty_err)?;
     let local = Arc::new(Mutex::new(Local { master: Some(pty.master), writer, child }));
     let sink = Sink::new(on_event);
-    let id = s.terms.add(Session::Local(local.clone()), sink.clone());
+    let id = terms.add(Session::Local(local.clone()), sink.clone(), owner);
 
     // La ConPTY de Windows Terminal no cierra su salida cuando la shell termina (`exit`, o
     // matarla al cerrar la pestaña): el lector se quedaria esperando para siempre y la
@@ -385,7 +468,7 @@ pub fn term_open_local(
     });
 
     // Leer del PTY bloquea: va en un hilo propio.
-    let map = s.terms.map.clone();
+    let map = terms.map.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 16 * 1024];
         loop {
@@ -534,39 +617,13 @@ fn close_session(session: Session) {
 /// cierra (por ejemplo si la ventana nueva no llego a abrirse).
 #[tauri::command]
 pub fn term_detach(s: State<'_, AppState>, id: u32) -> Result<(), Error> {
-    let sink = s.terms.map.lock().unwrap().get(&id).map(|e| e.sink.clone()).ok_or(Error::NotFound("terminal session".into()))?;
-    {
-        let mut k = sink.lock().unwrap();
-        k.held = true;
-        k.ch = None;
-    }
-    let map = s.terms.map.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        if sink.lock().unwrap().held {
-            if let Some(e) = map.lock().unwrap().remove(&id) {
-                close_session(e.session);
-            }
-        }
-    });
-    Ok(())
+    s.terms.detach(id, Duration::from_secs(30))
 }
 
 /// Otra ventana toma la terminal: primero recibe lo ultimo que paso y despues sigue en vivo.
 #[tauri::command]
-pub fn term_attach(s: State<'_, AppState>, id: u32, on_event: Events) -> Result<(), Error> {
-    let sink = s.terms.map.lock().unwrap().get(&id).map(|e| e.sink.clone()).ok_or(Error::NotFound("terminal session".into()))?;
-    let mut k = sink.lock().unwrap();
-    // Lo que faltaba mandar ya esta en el historial que se repite.
-    k.pending.clear();
-    let back: Vec<u8> = k.backlog.iter().copied().collect();
-    for chunk in back.chunks(64 * 1024) {
-        let _ = on_event.send(data(chunk.to_vec()));
-    }
-    let _ = on_event.send(event(TermEvent::Replayed));
-    k.ch = Some(on_event);
-    k.held = false;
-    Ok(())
+pub fn term_attach(w: tauri::Webview, s: State<'_, AppState>, id: u32, on_event: Events) -> Result<(), Error> {
+    s.terms.attach(id, on_event, s.windows.owner(w.label()))
 }
 
 #[tauri::command]
@@ -598,10 +655,73 @@ pub async fn term_resize(s: State<'_, AppState>, id: u32, cols: u32, rows: u32) 
 
 #[tauri::command]
 pub async fn term_close(s: State<'_, AppState>, id: u32) -> Result<(), Error> {
-    if let Some(e) = s.terms.map.lock().unwrap().remove(&id) {
-        close_session(e.session);
-    }
+    s.terms.close(id);
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn channel() -> Events {
+        Channel::new(|_| Ok(()))
+    }
+
+    fn child(t: &Terms, id: u32) -> Arc<Mutex<Local>> {
+        match &t.map.lock().unwrap()[&id].session {
+            Session::Local(l) => l.clone(),
+            _ => panic!("no es local"),
+        }
+    }
+
+    fn ends(l: &Arc<Mutex<Local>>) -> bool {
+        for _ in 0..100 {
+            if matches!(l.lock().unwrap().child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// Cerrar la ventana termina sus shells; las de otra ventana y la que solto para otra siguen.
+    #[test]
+    fn closing_a_window_ends_its_shells() {
+        let (t, w) = (Terms::default(), Windows::default());
+        let open = |label: &str| open_local(&t, "cmd".into(), 80, 25, None, channel(), w.owner(label)).unwrap();
+        let (mine, other, moved) = (open("main"), open("term-1"), open("main"));
+        let (a, b, c) = (child(&t, mine), child(&t, other), child(&t, moved));
+        t.detach(moved, Duration::from_secs(30)).unwrap();
+        w.close("main");
+        t.window_gone("main");
+        assert!(ends(&a) && !t.map.lock().unwrap().contains_key(&mine));
+        assert!(b.lock().unwrap().child.try_wait().unwrap().is_none() && c.lock().unwrap().child.try_wait().unwrap().is_none());
+        // La toma la otra ventana: desde ahi es suya.
+        t.attach(moved, channel(), w.owner("term-1")).unwrap();
+        // La ventana se cerro mientras la shell arrancaba.
+        let old = w.owner("term-1");
+        w.close("term-1");
+        t.window_gone("term-1");
+        assert!(ends(&b) && ends(&c));
+        let late = open_local(&t, "cmd".into(), 80, 25, None, channel(), old).unwrap();
+        let d = child(&t, late);
+        assert!(t.orphan(late, &w).is_err() && ends(&d) && t.map.lock().unwrap().is_empty());
+    }
+
+    /// Soltarla dos veces: el plazo de la primera no cierra la que ya se volvio a soltar.
+    #[test]
+    fn each_move_has_its_own_deadline() {
+        let (t, w) = (Terms::default(), Windows::default());
+        let id = open_local(&t, "cmd".into(), 80, 25, None, channel(), w.owner("main")).unwrap();
+        let c = child(&t, id);
+        t.detach(id, Duration::from_millis(400)).unwrap();
+        t.attach(id, channel(), w.owner("term-1")).unwrap();
+        t.detach(id, Duration::from_secs(30)).unwrap();
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(t.map.lock().unwrap().contains_key(&id) && c.lock().unwrap().child.try_wait().unwrap().is_none());
+        t.detach(id, Duration::from_millis(50)).unwrap();
+        assert!(ends(&c), "nadie la tomo");
+    }
 }
 
 /// Pegar una imagen en una terminal SSH: el programa del servidor (Claude Code) no ve el

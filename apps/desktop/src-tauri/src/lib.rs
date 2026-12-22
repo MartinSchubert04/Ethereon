@@ -8,6 +8,7 @@ mod files;
 pub mod handoff;
 mod fonts;
 mod hotkey;
+mod owner;
 mod remember;
 mod sound;
 mod terminal;
@@ -99,6 +100,7 @@ pub struct AppState {
     pub mcp_error: Mutex<Option<String>>,
     pub terms: terminal::Terms,
     pub sftps: files::Sftps,
+    pub windows: owner::Windows,
     /// El servidor TFTP, si esta prendido (ver `files::tftp_start`).
     pub tftp: tokio::sync::Mutex<Option<ethereon_core::tftp::TftpServer>>,
     pub hotkey: hotkey::HotkeyState,
@@ -247,10 +249,16 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .manage(window::PendingTabs::default())
         .manage(etherm::Embeds::default())
-        // Los paneles de Etherm de una ventana se van con ella (ver etherm.rs).
+        // Los paneles de Etherm, las terminales y los archivos de una ventana se van con ella (ver
+        // etherm.rs y owner.rs).
         .on_window_event(|w, e| {
             if let tauri::WindowEvent::Destroyed = e {
                 etherm::window_gone(w.app_handle(), w.label());
+                if let Some(st) = w.app_handle().try_state::<AppState>() {
+                    st.windows.close(w.label());
+                    st.terms.window_gone(w.label());
+                    st.sftps.window_gone(w.label());
+                }
             }
         })
         .setup(|app| {
@@ -276,6 +284,7 @@ pub fn run() {
                 mcp_error: Mutex::new(None),
                 terms: Default::default(),
                 sftps: Default::default(),
+                windows: Default::default(),
                 tftp: Default::default(),
                 hotkey: hotkey::HotkeyState {
                     combo: Mutex::new(config.hotkey.clone()),
