@@ -325,15 +325,7 @@ pub fn run() {
             // Sin pedir la contrasena al arrancar (ver remember.rs).
             let st = handle.state::<AppState>();
             if !st.broker.is_unlocked() && remember::is_on(st.broker.dir()) {
-                match remember::load(st.broker.dir()).map(|k| st.broker.unlock_with_key(k)) {
-                    Some(Ok(())) => log::info!("vault abierto al arrancar"),
-                    // Clave vieja (vault restaurado de un respaldo) o de otro usuario: se borra
-                    // y vuelve a pedir la contrasena; el switch queda prendido otra vez.
-                    other => {
-                        log::warn!("la clave guardada no abre el vault: {:?}", other.map(|r| r.err()));
-                        remember::forget(st.broker.dir());
-                    }
-                }
+                remember::open_at_start(st.broker.dir(), |k| st.broker.unlock_with_key(k));
             }
             // Las copias que guardaron la clave ya terminaron (o terminan enseguida).
             std::thread::spawn(|| {
