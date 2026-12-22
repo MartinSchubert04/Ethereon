@@ -2,6 +2,7 @@
   import { Check, Copy, Plus } from "@lucide/svelte";
   import { api } from "../lib/api";
   import { app, attempt } from "../lib/state.svelte";
+  import { copySecret } from "../lib/secrets";
   import Select from "../components/Select.svelte";
   import Switch from "../components/Switch.svelte";
 
@@ -26,7 +27,8 @@
 
   async function copy() {
     if (!created) return;
-    await navigator.clipboard.writeText(created.command);
+    // Lleva el token.
+    await copySecret(created.command, "Command");
     copied = true;
   }
 

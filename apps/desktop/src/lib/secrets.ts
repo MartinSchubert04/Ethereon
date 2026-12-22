@@ -1,6 +1,6 @@
 // Ver y copiar secretos guardados, como en Bitwarden. Pide la contraseña maestra (el broker
 // la recuerda unos minutos, ver `Broker::reveal`) y el portapapeles se limpia solo.
-import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { readText, writeSecret, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, type Host, type Revealed } from "./api";
 import { prompt } from "./confirm.svelte";
 import { toast } from "./state.svelte";
@@ -33,9 +33,10 @@ export async function reveal(id: string): Promise<Revealed | null> {
 
 let clearTimer: ReturnType<typeof setTimeout> | undefined;
 
-/** Copia un secreto y lo borra del portapapeles a los 30 s, si sigue estando ahi. */
+/** Copia un secreto y lo borra del portapapeles a los 30 s, si sigue estando ahi. No entra en el
+ *  historial de Windows (Win V) ni en el de otras PC: de ahi no se podria borrar. */
 export async function copySecret(text: string, what: string) {
-  await writeText(text);
+  await writeSecret(text);
   toast(`${what} copied. The clipboard is cleared in 30 s.`);
   clearTimeout(clearTimer);
   clearTimer = setTimeout(async () => {
