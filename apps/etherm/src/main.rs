@@ -2457,10 +2457,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 settings::winplace::remember(hwnd);
             }
             with_app_for(hwnd, |a| {
-                // Lo que settings no guardo todavia.
-                if a.edits.as_ref().is_some_and(|e| e.save_due.is_some()) {
-                    a.save_now();
-                }
+                a.save_pending();
                 for t in &a.tabs {
                     t.pty.close();
                 }

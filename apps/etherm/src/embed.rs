@@ -1007,10 +1007,7 @@ fn close(id: u64) {
     // Primero fuera del host: asi `on_destroy` sabe que lo cerro Ethereon.
     let Some(rec) = with_host(|h| h.panes.remove(&id)).flatten() else { return };
     if let Ok(mut a) = rec.app.try_borrow_mut() {
-        // Lo que settings no guardo todavia (se cerro la pestaña con settings abierto).
-        if a.edits.as_ref().is_some_and(|e| e.save_due.is_some()) {
-            a.save_now();
-        }
+        a.save_pending();
         for t in &a.tabs {
             t.pty.close();
         }
@@ -1224,7 +1221,8 @@ fn handle(op: Op) {
 fn quit() {
     let apps: Vec<Rc<RefCell<App>>> = with_host(|h| h.panes.values().map(|r| r.app.clone()).collect()).unwrap_or_default();
     for app in apps {
-        if let Ok(a) = app.try_borrow() {
+        if let Ok(mut a) = app.try_borrow_mut() {
+            a.save_pending();
             for t in &a.tabs {
                 t.pty.close();
             }
@@ -1352,7 +1350,8 @@ pub fn run(parent: u64, loading: Option<std::thread::JoinHandle<config::Loaded>>
 fn quit_ptys() {
     let apps: Vec<Rc<RefCell<App>>> = with_host(|h| h.panes.drain().map(|(_, r)| r.app).collect()).unwrap_or_default();
     for app in apps {
-        if let Ok(a) = app.try_borrow() {
+        if let Ok(mut a) = app.try_borrow_mut() {
+            a.save_pending();
             for t in &a.tabs {
                 t.pty.close();
             }

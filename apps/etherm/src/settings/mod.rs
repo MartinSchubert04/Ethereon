@@ -675,6 +675,14 @@ impl App {
         self.commit_cfg("", start);
     }
 
+    /// Lo que todavia no se guardo (se espera medio segundo despues del ultimo cambio), ya: se cierra la
+    /// pestaña, la ventana o Ethereon.
+    pub(crate) fn save_pending(&mut self) {
+        if self.edits.as_ref().is_some_and(|e| e.save_due.is_some()) {
+            self.save_now();
+        }
+    }
+
     /// Guarda lo elegido: solo las claves que cambiaron desde lo guardado (`file::Doc`).
     pub(crate) fn save_now(&mut self) {
         unsafe {
