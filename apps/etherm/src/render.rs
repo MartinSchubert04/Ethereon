@@ -12,10 +12,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use windows::core::{Interface, Result, HSTRING, PCSTR, PCWSTR};
+use windows::core::{Interface, Result, HRESULT, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -150,6 +150,8 @@ struct Fonts {
 /// dibujar los glifos que ya estan. Cada cuadro vuelve a pedir los casilleros de todas sus celdas
 /// (view.rs), asi que si otro panel vacia el atlas, el cuadro siguiente de este los pide de nuevo.
 struct Glyphs {
+    /// Donde vive el atlas: con otro dispositivo (el de antes se perdio) no sirve.
+    device: ID3D11Device,
     /// La fuente y la escala con las que se armo (para encontrarlo, ver `shared_glyphs`).
     style: Style,
     dpi: u32,
@@ -163,8 +165,8 @@ struct Glyphs {
 }
 
 impl Glyphs {
-    fn new(style: &Style, dpi: u32, fonts: Fonts, atlas: Atlas) -> Glyphs {
-        Glyphs { style: style.clone(), dpi, fonts, atlas, ascii: vec![0; 128 * 4], map: HashMap::new(), next_slot: 1, pending: Vec::new() }
+    fn new(device: &ID3D11Device, style: &Style, dpi: u32, fonts: Fonts, atlas: Atlas) -> Glyphs {
+        Glyphs { device: device.clone(), style: style.clone(), dpi, fonts, atlas, ascii: vec![0; 128 * 4], map: HashMap::new(), next_slot: 1, pending: Vec::new() }
     }
 
     fn fits(&self, style: &Style, dpi: u32) -> bool {
@@ -362,6 +364,11 @@ impl Prepared {
         (!self.warp).then_some(&self.device)
     }
 
+    /// Su dispositivo se perdio: no sirve para otro panel.
+    pub fn lost(&self) -> bool {
+        is_lost(&self.device)
+    }
+
     /// La cadena de intercambio de la ventana: lo unico del renderer que necesita el HWND.
     pub fn attach(self, hwnd: HWND) -> Result<Renderer> {
         unsafe {
@@ -485,23 +492,19 @@ unsafe fn shared_glyphs(device: &ID3D11Device, d2d: &ID2D1DeviceContext, dw: &ID
     let found = SHARED.with(|s| {
         let mut s = s.borrow_mut();
         s.retain(|w| w.strong_count() > 0);
-        s.iter().filter_map(|w| w.upgrade()).find(|g| g.borrow().fits(style, dpi))
+        s.iter().filter_map(|w| w.upgrade()).find(|g| g.borrow().device == *device && g.borrow().fits(style, dpi))
     });
     if let Some(g) = found {
         return Ok(g);
     }
     let fonts = make_fonts(dw, emb, style, dpi)?;
     let atlas = make_atlas(device, d2d, fonts.metrics)?;
-    let g = Rc::new(RefCell::new(Glyphs::new(style, dpi, fonts, atlas)));
+    let g = Rc::new(RefCell::new(Glyphs::new(device, style, dpi, fonts, atlas)));
     SHARED.with(|s| s.borrow_mut().push(Rc::downgrade(&g)));
     Ok(g)
 }
 
 impl Renderer {
-    pub fn new(hwnd: HWND, style: &Style, dpi: u32) -> Result<Self> {
-        Self::prepare(style, dpi, Kind::Gpu)?.attach(hwnd)
-    }
-
     /// Pasa a dibujar con `p` (la placa de video, despues de arrancar con WARP) en la misma
     /// ventana. Una ventana tiene una sola cadena de intercambio: se suelta la de ahora y se crea
     /// la nueva. Los glifos y las imagenes se vuelven a dibujar en el atlas nuevo cuando se usan.
@@ -562,6 +565,23 @@ impl Renderer {
         self.comp = None;
     }
 
+    /// La placa de video se perdio (un TDR, un driver nuevo): nada de lo de este renderer sirve mas.
+    pub fn lost(&self) -> bool {
+        is_lost(&self.device)
+    }
+
+    /// Modo embed: el mismo panel con el dispositivo de `base` (el de este se perdio). La ventana tiene
+    /// una sola cadena de intercambio: la de antes se suelta primero.
+    pub fn renew(&mut self, base: &mut Prepared, hwnd: HWND, style: &Style, dpi: u32) -> Result<()> {
+        let (w, h, fx) = (self.width, self.height, self.fx);
+        self.detach();
+        let mut r = base.attach_shared(hwnd, style, dpi)?;
+        r.resize(w, h)?;
+        r.fx = fx;
+        *self = r;
+        Ok(())
+    }
+
     /// Modo embed: la cadena de intercambio en la ventana nueva del panel.
     pub fn attach(&mut self, hwnd: HWND) -> Result<()> {
         let (w, h) = (self.width, self.height);
@@ -599,6 +619,10 @@ impl Renderer {
             crate::trace::mark(if warp { "warp-device" } else { "d3d-device" });
             let device: ID3D11Device = device.unwrap();
             let ctx: ID3D11DeviceContext = ctx.unwrap();
+            // Uno nuevo puede quedar en la misma direccion que el perdido.
+            for old in [&TOLD, &FAKE_LOST] {
+                let _ = old.compare_exchange(device.as_raw() as usize, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
             let dxgi_device: IDXGIDevice1 = device.cast()?;
             // Un cuadro en cola como mucho: menos latencia entre la tecla y la pantalla.
             dxgi_device.SetMaximumFrameLatency(1)?;
@@ -624,7 +648,7 @@ impl Renderer {
             crate::trace::mark("atlas");
             let ui = Ui::new(&device, &d2d, embedded.as_ref().map(|e| e.main.clone()))?;
             crate::trace::mark("ui-atlas");
-            let glyphs = Some(Glyphs::new(style, dpi, fonts, atlas));
+            let glyphs = Some(Glyphs::new(&device, style, dpi, fonts, atlas));
             Ok(Prepared { warp, device, ctx, factory, vs, ps, consts, d2d, brush, dwrite, embedded, glyphs, ui })
         }
     }
@@ -654,7 +678,7 @@ impl Renderer {
             }
             let fonts = make_fonts(&self.dwrite, self.embedded.as_ref(), style, dpi)?;
             let atlas = make_atlas(&self.device, &self.d2d, fonts.metrics)?;
-            self.gl = Rc::new(RefCell::new(Glyphs::new(style, dpi, fonts, atlas)));
+            self.gl = Rc::new(RefCell::new(Glyphs::new(&self.device, style, dpi, fonts, atlas)));
         }
         self.apply_aa();
         self.clear_glyphs();
@@ -1016,9 +1040,14 @@ impl Renderer {
             // Los paneles de embed comparten el dispositivo, que deja un solo cuadro en cola:
             // esperando el refresco, cada panel que se dibuja en la misma vuelta esperaria al
             // anterior. Sin esperar, DWM igual compone una vez por refresco (sin cortes).
-            let r = swap.Present(if self.share { 0 } else { 1 }, DXGI_PRESENT(0));
+            let r = match fake_loss(&self.device) {
+                Some(e) => e,
+                None => swap.Present(if self.share { 0 } else { 1 }, DXGI_PRESENT(0)),
+            };
             if let Err(e) = r.ok() {
-                lost(&self.device, &e);
+                if lost(&self.device, &e) {
+                    self.over.blame();
+                }
                 return Err(e);
             }
             self.over.hidden = r == windows::Win32::Foundation::DXGI_STATUS_OCCLUDED;
@@ -1415,16 +1444,42 @@ unsafe fn compile(entry: &str, target: &str) -> Result<Vec<u8>> {
     compile_src(SHADER, entry, target)
 }
 
+/// El ultimo dispositivo perdido que ya se conto (`lost`).
+static TOLD: AtomicUsize = AtomicUsize::new(0);
+
 /// Un `Present` que fallo porque se perdio la placa de video (un TDR, un driver nuevo, a veces al
-/// volver de suspender): no se recupera (docs/etherm-embed.md), pero queda en events.rs con el
-/// motivo, una vez por proceso.
-fn lost(device: &ID3D11Device, e: &windows::core::Error) {
-    static TOLD: AtomicBool = AtomicBool::new(false);
-    if ![DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DEVICE_HUNG].contains(&e.code()) || TOLD.swap(true, Ordering::AcqRel) {
-        return;
+/// volver de suspender): se rehace todo (`App::recover_gpu`), y queda en events.rs con el motivo, una
+/// vez por dispositivo. `true`: la primera vez, y lo que la colgo fue lo que dibuja Etherm.
+fn lost(device: &ID3D11Device, e: &windows::core::Error) -> bool {
+    let me = device.as_raw() as usize;
+    if ![DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DEVICE_HUNG].contains(&e.code()) || TOLD.swap(me, Ordering::AcqRel) == me {
+        return false;
     }
-    let why = unsafe { device.GetDeviceRemovedReason() }.err().map(|r| r.code().0 as u32).unwrap_or(0);
-    crate::events::note(&format!("graphics device lost: Present {:#010x}, reason {why:#010x} (not recovered: reopen the tab or the window)", e.code().0 as u32));
+    let why = unsafe { device.GetDeviceRemovedReason() }.err().map_or(HRESULT(0), |r| r.code());
+    crate::events::note(&format!("graphics device lost: Present {:#010x}, reason {:#010x}", e.code().0 as u32, why.0 as u32));
+    why == DXGI_ERROR_DEVICE_HUNG
+}
+
+/// Pruebas (`ETHERM_TEST=1`): con `ETHERM_TEST_LOSE_GPU=N`, el dispositivo que dibuja el cuadro N se da
+/// por perdido. No hay otra forma: D3D11 no deja perder uno a proposito.
+static FAKE_LOST: AtomicUsize = AtomicUsize::new(0);
+
+fn fake_loss(device: &ID3D11Device) -> Option<HRESULT> {
+    static LEFT: std::sync::OnceLock<AtomicUsize> = std::sync::OnceLock::new();
+    if !crate::test_mode() {
+        return None;
+    }
+    let left = LEFT.get_or_init(|| AtomicUsize::new(std::env::var("ETHERM_TEST_LOSE_GPU").ok().and_then(|n| n.parse().ok()).unwrap_or(0)));
+    let n = left.load(Ordering::Acquire);
+    left.store(n.saturating_sub(1), Ordering::Release);
+    if n == 1 {
+        FAKE_LOST.store(device.as_raw() as usize, Ordering::Release);
+    }
+    (FAKE_LOST.load(Ordering::Acquire) == device.as_raw() as usize).then_some(DXGI_ERROR_DEVICE_REMOVED)
+}
+
+fn is_lost(device: &ID3D11Device) -> bool {
+    unsafe { device.GetDeviceRemovedReason() }.is_err() || FAKE_LOST.load(Ordering::Acquire) == device.as_raw() as usize
 }
 
 pub(crate) unsafe fn compile_src(src: &str, entry: &str, target: &str) -> Result<Vec<u8>> {
@@ -1791,6 +1846,37 @@ mod tests {
             let emb = embedded(&dw);
             let f = make_fonts(&dw, emb.as_ref(), &style, 120).unwrap();
             (f.metrics, f.pad_x)
+        }
+    }
+
+    /// Los paneles de embed despues de perder la placa de video: cada uno pasa al dispositivo nuevo en
+    /// su misma ventana, y las letras de uno viejo no se mezclan con las del nuevo.
+    #[test]
+    fn panes_move_to_a_new_device() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let style = resolve(&Config::default(), &Env::default()).style;
+        let window = || unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 80, 60, None, None, None, None).unwrap() };
+        let (one, two) = (window(), window());
+        let mut old = Renderer::prepare(&style, 96, Kind::Warp).unwrap();
+        let mut a = old.attach_shared(one, &style, 96).unwrap();
+        let mut b = old.attach_shared(two, &style, 96).unwrap();
+        assert!(Rc::ptr_eq(&a.gl, &b.gl) && !a.lost());
+        a.resize(80, 60).unwrap();
+        let mut new = Renderer::prepare(&style, 96, Kind::Warp).unwrap();
+        a.renew(&mut new, one, &style, 96).unwrap();
+        assert!(a.device == new.device && a.gl.borrow().device == new.device && (a.width, a.height) == (80, 60));
+        a.draw(&[], &Consts::default(), &[]).unwrap();
+        // El que todavia no se rehizo cambia de fuente: sus letras siguen en su dispositivo.
+        b.set_font(&style, 120).unwrap();
+        assert!(b.gl.borrow().device == old.device);
+        a.set_font(&style, 120).unwrap();
+        assert!(a.gl.borrow().device == new.device);
+        b.renew(&mut new, two, &style, 120).unwrap();
+        assert!(Rc::ptr_eq(&a.gl, &b.gl));
+        drop((a, b));
+        unsafe {
+            let _ = (DestroyWindow(one), DestroyWindow(two));
         }
     }
 

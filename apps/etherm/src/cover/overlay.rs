@@ -100,6 +100,32 @@ pub fn live(cfg: &Config) -> std::result::Result<Option<Pick>, String> {
     Ok(Some(Pick { dir, mode: String::new() }))
 }
 
+/// Cuantas veces cada diseño estaba puesto cuando lo que dibuja Etherm colgo la placa de video.
+static HUNG: Mutex<Vec<(PathBuf, u32)>> = Mutex::new(Vec::new());
+/// Con estas no se vuelve a poner hasta abrir Etherm de nuevo: cada vez congela la pantalla unos
+/// segundos.
+const HUNG_MAX: u32 = 2;
+
+fn hung(dir: &std::path::Path) {
+    let mut h = HUNG.lock().unwrap_or_else(|e| e.into_inner());
+    match h.iter_mut().find(|x| x.0 == dir) {
+        Some(x) => x.1 += 1,
+        None => h.push((dir.to_path_buf(), 1)),
+    }
+}
+
+/// `pick`, salvo que ya haya colgado la placa de video `HUNG_MAX` veces.
+pub fn allowed(pick: Option<Pick>) -> std::result::Result<Option<Pick>, String> {
+    let bad = |p: &Pick| HUNG.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|x| x.0 == p.dir && x.1 >= HUNG_MAX);
+    match pick {
+        Some(p) if bad(&p) => {
+            let name = p.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            Err(format!("The animation of {name:?} is off: it made the graphics driver restart."))
+        }
+        p => Ok(p),
+    }
+}
+
 /// Lo que piden los dos (el del cover y el vivo), para empezar a prepararlo al arrancar (`prewarm`).
 pub fn wanted(cfg: &Config) -> Vec<Pick> {
     [chosen(cfg), live(cfg)].into_iter().filter_map(|p| p.ok().flatten()).collect()
@@ -671,6 +697,14 @@ impl Overlay {
         &mut self.lanes[w as usize]
     }
 
+    /// Lo que se estaba dibujando colgo la placa de video: queda anotado en los que estaban puestos.
+    pub fn blame(&self) {
+        for k in self.lanes.iter().filter(|l| l.gpu.is_some()).filter_map(|l| l.key.as_ref()) {
+            crate::events::note(&format!("overlay {}: was on when the graphics device hung", k.name()));
+            hung(&k.dir);
+        }
+    }
+
     /// Hay alguno puesto.
     pub fn active(&self) -> bool {
         self.lanes.iter().any(|l| l.gpu.is_some())
@@ -1213,6 +1247,19 @@ unsafe fn target(dev: &ID3D11Device, w: u32, h: u32) -> Result<Target> {
 mod tests {
     use super::*;
     use crate::config::schema::Value;
+
+    /// Un diseño que cuelga la placa de video dos veces no se vuelve a poner; los demas si.
+    #[test]
+    fn a_design_that_hangs_the_gpu_is_turned_off() {
+        let pick = |n: &str| Some(Pick { dir: PathBuf::from(format!("C:/designs/{n}")), mode: String::new() });
+        let dir = PathBuf::from("C:/designs/test-heavy");
+        hung(&dir);
+        assert_eq!(allowed(pick("test-heavy")), Ok(pick("test-heavy")));
+        hung(&dir);
+        assert!(allowed(pick("test-heavy")).unwrap_err().contains("test-heavy"));
+        assert_eq!(allowed(pick("test-other")), Ok(pick("test-other")));
+        assert_eq!(allowed(None), Ok(None));
+    }
 
     fn cfg(preset: cs::Preset, design: &str, overlay: Auto<String>) -> Config {
         let mut c = Config::default();

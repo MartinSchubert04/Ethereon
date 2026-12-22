@@ -252,6 +252,10 @@ struct App {
     covered: bool,
     /// Cuando le toca cambiar a la imagen viva que se vio en el ultimo cuadro.
     live_at: Option<Instant>,
+    /// La placa de video se perdio: el proximo cuadro la rehace (`recover_gpu`).
+    gpu_lost: bool,
+    /// Cuando se rehizo la ultima vez.
+    gpu_back: Option<Instant>,
     /// El aviso que se muestra es de un overlay que no anda.
     over_notice: bool,
     /// Las constantes del ultimo cuadro: con `cells` y `quads` alcanzan para volver a presentarlo
@@ -452,7 +456,7 @@ impl App {
         let mut r = None;
         for (w, pick) in [(Which::Cover, cover::overlay::chosen(&self.cfg)), (Which::Live, cover::overlay::live(&self.cfg))] {
             let wake = wake.clone();
-            let this = match pick {
+            let this = match pick.and_then(cover::overlay::allowed) {
                 Ok(p) => self.renderer.over.sync(&dev, w, p, &self.style.palette, wake),
                 Err(e) => {
                     let off = self.renderer.over.sync(&dev, w, None, &self.style.palette, wake);
@@ -500,6 +504,12 @@ impl App {
             }
             e.drawn = true;
             e.stale = false;
+        }
+        if self.gpu_lost && !self.recover_gpu() {
+            // Todavia no se puede (el driver se esta instalando): otra vez en un rato.
+            self.live_at = Some(Instant::now() + Duration::from_secs(1));
+            self.arm_live();
+            return;
         }
         let pal = self.style.palette.clone();
         // "Sample" o la vista previa del cover de settings en vez de la pestaña.
@@ -611,25 +621,42 @@ impl App {
         if drawn.is_ok() {
             trace::frame_presented();
         }
-        if let (Err(e), true) = (&drawn, self.embed.is_some()) {
-            // Panel de embed: el dispositivo es de todos los paneles (pendiente: rehacerlo).
+        if let Err(e) = drawn {
             eprintln!("render: {e}");
-        } else if let Err(e) = drawn {
-            // La GPU se reinicio (driver actualizado, escritorio remoto): renderer nuevo.
-            if let Ok(r) = Renderer::new(self.hwnd, &scaled(&self.style, self.zoom), self.dpi) {
-                self.renderer = r;
-                let mut rc = RECT::default();
-                unsafe {
-                    let _ = GetClientRect(self.hwnd, &mut rc);
-                }
-                let _ = self.renderer.resize((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32);
-            } else {
-                eprintln!("render: {e}");
+            // La GPU se reinicio (driver actualizado, escritorio remoto): todo nuevo, y el cuadro otra vez
+            // (las letras de este estaban en el atlas de antes).
+            if self.embed.is_none() || self.renderer.lost() {
+                self.gpu_lost = true;
+                // Si se acaba de rehacer y volvio a fallar, sin apuro: rehacerlo es caro.
+                let again = self.gpu_back.is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+                self.live_at = Some(Instant::now() + Duration::from_millis(if again { 2000 } else { 20 }));
             }
         }
         self.arm_live();
         self.hud.frames += 1;
         self.hud.frame_time += t0.elapsed();
+    }
+
+    /// Renderer nuevo despues de perder la placa de video. `false`: todavia no hay con que.
+    fn recover_gpu(&mut self) -> bool {
+        let style = scaled(&self.style, self.zoom);
+        let r = if self.embed.is_some() {
+            embed::renew(&mut self.renderer, self.hwnd, &style, self.dpi, &self.cfg)
+        } else {
+            Renderer::prepare(&style, self.dpi, render::Kind::Gpu).and_then(|p| self.renderer.adopt(p, self.hwnd))
+        };
+        if let Err(e) = r {
+            eprintln!("render: {e}");
+            return false;
+        }
+        self.gpu_lost = false;
+        self.gpu_back = Some(Instant::now());
+        events::note("graphics device back: the window draws again");
+        // Los overlays van de nuevo, despues de este cuadro.
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_OVERLAY, WPARAM(0), LPARAM(0));
+        }
+        true
     }
 
     /// Titulo, campana y portapapeles que dejo el parser (de la pestaña activa).
@@ -2880,6 +2907,8 @@ fn run() -> Result<(), String> {
         covered: false,
         over_only: false,
         live_at: None,
+        gpu_lost: false,
+        gpu_back: None,
         over_notice: false,
         last_consts: None,
         last_frame: Instant::now(),

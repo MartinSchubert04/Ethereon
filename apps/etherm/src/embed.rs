@@ -575,11 +575,28 @@ fn base_ready() -> Result<(), String> {
         let b = p.join().map_err(|_| "Could not start Direct3D.".to_string())??;
         with_host(|h| h.base = Some(b));
     }
-    if with_host(|h| h.base.is_some()) == Some(true) {
-        Ok(())
-    } else {
-        Err("Could not start Direct3D.".into())
+    // Sin dispositivo (se perdio y no se pudo rehacer): `open` prueba de nuevo.
+    Ok(())
+}
+
+/// El dispositivo de los paneles, uno nuevo si no hay o si el que habia se perdio.
+fn base_alive<'a>(h: &'a mut Host, style: &config::Style, dpi: u32, cfg: &config::Config) -> windows::core::Result<&'a mut render::Prepared> {
+    if h.base.as_ref().is_none_or(|b| b.lost()) {
+        h.base = None;
+        h.base = Some(Renderer::prepare(style, dpi, gpu_kind(cfg))?);
     }
+    h.base.as_mut().ok_or_else(windows::core::Error::empty)
+}
+
+fn gpu_kind(cfg: &config::Config) -> render::Kind {
+    use config::sections::window::Gpu;
+    if cfg.startup.gpu == Gpu::Warp { render::Kind::Warp } else { render::Kind::Gpu }
+}
+
+/// El panel de `hwnd` perdio la placa de video: el primero que se da cuenta rehace el dispositivo de
+/// todos, los demas toman ese cuando les toca dibujar.
+pub(crate) fn renew(r: &mut Renderer, hwnd: HWND, style: &config::Style, dpi: u32, cfg: &config::Config) -> windows::core::Result<()> {
+    with_host(|h| r.renew(base_alive(h, style, dpi, cfg)?, hwnd, style, dpi)).unwrap_or_else(|| Err(windows::core::Error::empty()))
 }
 
 /// Mismo mapeo que `shell_args` de Ethereon (apps/desktop/src-tauri/src/etherm.rs).
@@ -659,7 +676,10 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
     };
     let dpi = unsafe { crate::window_dpi(parent) };
     let hwnd = unsafe { pane_window(parent, rect)? };
-    let renderer = with_host(|h| h.base.as_mut().map(|b| b.attach_shared(hwnd, &crate::scaled(&style, 0), dpi))).flatten();
+    let renderer = with_host(|h| {
+        let style = crate::scaled(&style, 0);
+        base_alive(h, &style, dpi, own.as_ref().unwrap_or(&cfg))?.attach_shared(hwnd, &style, dpi)
+    });
     let mut renderer = match renderer {
         Some(Ok(r)) => r,
         other => {
@@ -747,6 +767,8 @@ fn open(id: u64, shell: Option<String>, cwd: Option<String>, rect: Rect, visible
         covered: false,
         over_only: false,
         live_at: None,
+        gpu_lost: false,
+        gpu_back: None,
         over_notice: false,
         last_consts: None,
         last_frame: Instant::now(),
@@ -1283,8 +1305,7 @@ pub fn run(parent: u64, loading: Option<std::thread::JoinHandle<config::Loaded>>
     crate::emu::set_options(&loaded.cfg);
     // El dispositivo en otro hilo: el primer panel lo espera (con el host ya andando, no espera).
     let dpi = if unsafe { IsWindow(Some(parent)) }.as_bool() { unsafe { crate::window_dpi(parent) } } else { crate::primary_dpi() };
-    use config::sections::window::Gpu;
-    let kind = if loaded.cfg.startup.gpu == Gpu::Warp { render::Kind::Warp } else { render::Kind::Gpu };
+    let kind = gpu_kind(&loaded.cfg);
     let style = crate::scaled(&loaded.style, 0);
     // El overlay del diseño se empieza a preparar apenas esta el dispositivo, asi la primera pestaña
     // lo tiene en su primer cuadro (cover/overlay.rs).
