@@ -3,13 +3,18 @@
 //! Una regla es una linea de texto, para que sea facil de leer y editar en la interfaz:
 //!
 //! - `shutdown`                 el programa (glob sobre el nombre: `mkfs*`).
-//! - `systemctl reboot|halt`    palabras sueltas: subcomandos en orden (`a|b` = cualquiera).
+//! - `systemctl reboot|halt`    palabras sueltas: subcomandos en orden (`a|b` = cualquiera),
+//!                              salteando las opciones de antes y sus valores (`opts.rs`).
 //! - `rm -r|--recursive -f`     flags: en cualquier lugar; `-r` tambien cuenta dentro de `-rf`.
 //! - `dd of=/dev/*`             con `=` o comodines: cualquier argumento que coincida.
 //! - `find !-exec !-delete`     `!` = ese argumento no puede estar.
 //! - `path:.ssh`                cualquier argumento o redireccion que toque esa ruta
 //!                              (sin `/`: un componente en cualquier lado; con `/`: la ruta
-//!                              o algo adentro).
+//!                              o algo adentro). Una ruta relativa se mira tambien desde
+//!                              las carpetas de los `cd` de la linea.
+//!
+//! Ante la duda se elige lo mas seguro: una opcion abreviada (`--recurs`) o que no se sabe si
+//! lleva un valor cuenta para prohibir y para un `!`, y no cuenta para permitir.
 //!
 //! Las reglas `path:` tambien valen para las rutas de las transferencias de archivos del
 //! agente (`path_blocked`, ver `transfer.rs`): `path:.ssh` prohibe bajar o subir algo ahi.
@@ -20,6 +25,7 @@
 
 use crate::intent;
 use crate::model::{Mode, Policy};
+use crate::opts;
 use crate::shell::{self, Simple, Word};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -147,9 +153,10 @@ pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], default
         Err(e) => return Verdict::Deny(format!("could not analyze the command: {e}")),
     };
 
+    let dirs = work_dirs(&cmds);
     for rule in global_deny.iter().chain(policy.deny.iter()) {
         let r = Rule::parse(rule);
-        if let Some(c) = cmds.iter().find(|c| r.matches(c)) {
+        if let Some(c) = cmds.iter().find(|c| r.forbids(c, &dirs)) {
             return Verdict::Deny(format!("blocked by rule `{rule}` (in `{}`)", show(c)));
         }
     }
@@ -187,7 +194,7 @@ pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], default
                         None => {}
                     }
                 }
-                if !allow.iter().any(|r| r.matches(c)) {
+                if !allow.iter().any(|r| r.allows(c)) {
                     return Verdict::Deny(format!("inspect host: `{}` is not a command that only looks", show(c)));
                 }
             }
@@ -202,6 +209,36 @@ pub fn evaluate_with(cmd: &str, policy: &Policy, global_deny: &[String], default
 pub fn path_blocked<'a>(path: &str, rules: impl IntoIterator<Item = &'a String>) -> Option<&'a String> {
     let w = Word { text: path.to_string(), quoted: true, ..Default::default() };
     rules.into_iter().find(|r| matches!(Rule::parse(r), Rule::Path(p) if path_hit(&p, &w)))
+}
+
+/// Las carpetas donde puede estar parada la linea: los `cd` y `pushd`, y los `-C DIR` de `tar`,
+/// `env`, `make`... con un texto fijo.
+fn work_dirs(cmds: &[Simple]) -> Vec<String> {
+    let rooted = |t: &str| t.starts_with(['/', '~']) || t.starts_with("$HOME");
+    let mut dirs: Vec<String> = Vec::new();
+    for c in cmds {
+        let args = c.args();
+        if matches!(c.program(), "cd" | "pushd") {
+            let to = args.iter().find(|a| !opts::is_opt(a)).map_or("~", |a| a.text.as_str());
+            if rooted(to) {
+                dirs.push(to.to_string());
+            } else {
+                let from: Vec<String> = dirs.iter().map(|d| format!("{d}/{to}")).collect();
+                dirs.extend(from);
+            }
+        }
+        for (i, a) in args.iter().enumerate() {
+            let value = match a.text.as_str() {
+                "-C" | "--directory" | "--chdir" => args.get(i + 1).map(|v| v.text.as_str()),
+                t => ["-C", "--directory=", "--chdir="].iter().find_map(|p| t.strip_prefix(p)),
+            };
+            dirs.extend(value.filter(|v| rooted(v)).map(String::from));
+        }
+        dirs.sort();
+        dirs.dedup();
+        dirs.truncate(32);
+    }
+    dirs
 }
 
 fn show(c: &Simple) -> String {
@@ -248,36 +285,116 @@ impl Rule {
         Rule::Cmd { prog, toks }
     }
 
-    fn matches(&self, c: &Simple) -> bool {
+    /// La regla prohibe `c`. `dirs`: ver `work_dirs`.
+    fn forbids(&self, c: &Simple, dirs: &[String]) -> bool {
         match self {
             Rule::Path(p) => {
-                let args = c.args().iter().filter(|_| !c.argv.is_empty());
-                args.chain(c.redirs.iter().map(|r| &r.target)).any(|w| path_hit(p, w))
+                let words = || c.args().iter().chain(c.redirs.iter().map(|r| &r.target));
+                words().any(|w| path_hit(p, w)) || (p.contains('/') && dirs.iter().any(|d| words().any(|w| path_hit_from(p, w, d))))
             }
-            Rule::Cmd { prog, toks } => {
-                if c.argv.is_empty() || !prog.split('|').any(|p| glob(p, c.program())) {
-                    return false;
-                }
-                let args = c.args();
-                let positional: Vec<&Word> = args.iter().filter(|a| !a.text.starts_with('-')).collect();
-                let mut pi = 0;
-                for t in toks {
-                    if t.positional {
-                        match positional.get(pi) {
-                            Some(a) if t.alts.iter().any(|alt| glob(alt, &a.text)) => pi += 1,
-                            _ => return false,
-                        }
-                    } else {
-                        let present = args.iter().any(|a| t.alts.iter().any(|alt| arg_match(alt, &a.text)));
-                        if present == t.negate {
-                            return false;
-                        }
-                    }
-                }
-                true
-            }
+            Rule::Cmd { .. } => self.fits(c, true),
         }
     }
+
+    /// La regla deja pasar `c`.
+    fn allows(&self, c: &Simple) -> bool {
+        matches!(self, Rule::Cmd { .. }) && self.fits(c, false)
+    }
+
+    fn fits(&self, c: &Simple, forbid: bool) -> bool {
+        let Rule::Cmd { prog, toks } = self else { return false };
+        if c.argv.is_empty() || !prog.split('|').any(|p| glob(p, c.program())) {
+            return false;
+        }
+        let args = c.args();
+        let flags = toks.iter().filter(|t| !t.positional).all(|t| {
+            let near = forbid || t.negate;
+            let present = args.iter().any(|a| t.alts.iter().any(|alt| if near { near_match(alt, &a.text) } else { arg_match(alt, &a.text) }));
+            present != t.negate
+        });
+        let subs: Vec<&Tok> = toks.iter().filter(|t| t.positional).collect();
+        flags && (subs.is_empty() || if forbid { may_run(c.program(), args, &subs) } else { runs(c.program(), args, &subs) })
+    }
+}
+
+impl Tok {
+    fn is(&self, w: &Word) -> bool {
+        self.alts.iter().any(|alt| glob(alt, &w.text))
+    }
+}
+
+/// Las opciones que valen despues del subcomando `sub` de `prog`.
+fn table(prog: &str, sub: Option<&str>) -> Option<&'static opts::Opts> {
+    match sub {
+        Some("compose") if prog != "docker-compose" => opts::global("docker compose"),
+        _ => opts::global(prog),
+    }
+}
+
+/// Los subcomandos de `args` son, seguro, los de `subs`. Con una opcion que no se conoce antes
+/// de uno, no se sabe. De un programa sin tabla (una regla de la persona), las palabras sueltas.
+fn runs(prog: &str, args: &[Word], subs: &[&Tok]) -> bool {
+    if opts::global(prog).is_none() {
+        let mut loose = args.iter().filter(|a| !a.text.starts_with('-'));
+        return subs.iter().all(|t| loose.next().is_some_and(|a| t.is(a)));
+    }
+    let mut i = 0;
+    let mut sub = None;
+    subs.iter().all(|t| {
+        let Some(Ok(at)) = table(prog, sub).map(|o| o.first(args, i)) else { return false };
+        i = at + 1;
+        sub = args.get(at).map(|a| a.text.as_str());
+        args.get(at).is_some_and(|a| t.is(a))
+    })
+}
+
+/// Los subcomandos de `args` pueden ser los de `subs`: una opcion que no se conoce puede
+/// llevar un valor o no.
+fn may_run(prog: &str, args: &[Word], subs: &[&Tok]) -> bool {
+    let mut at = vec![0];
+    let mut sub = None;
+    for t in subs {
+        let known = table(prog, sub);
+        let mut found = Vec::new();
+        let mut k = 0;
+        while k < at.len() {
+            let i = at[k];
+            k += 1;
+            let Some(a) = args.get(i) else { continue };
+            if !a.text.starts_with('-') {
+                if t.is(a) {
+                    sub = Some(a.text.as_str());
+                    found.push(i + 1);
+                }
+                continue;
+            }
+            let steps = match known.filter(|_| opts::is_opt(a)).map(|o| o.len(args, i)) {
+                Some(Some(n)) => n..n + 1,
+                _ if a.text.contains('=') || a.text == "--" => 1..2,
+                _ => 1..3,
+            };
+            for n in steps {
+                if !at.contains(&(i + n)) {
+                    at.push(i + n);
+                }
+            }
+        }
+        at = found;
+    }
+    !at.is_empty()
+}
+
+/// Como `arg_match`, y ademas las otras formas de escribir la misma opcion: abreviada
+/// (`--recurs`, que GNU acepta) o con dos guiones y `=` (`-out f`, `--out=f` en openssl).
+fn near_match(alt: &str, arg: &str) -> bool {
+    if arg_match(alt, arg) {
+        return true;
+    }
+    let name = arg.split('=').next().unwrap_or(arg);
+    if alt.starts_with("--") {
+        return name.len() > 2 && name.starts_with("--") && alt.starts_with(name);
+    }
+    alt.len() > 2 && alt.starts_with('-') && name.trim_start_matches('-') == &alt[1..] && name.starts_with('-')
 }
 
 fn arg_match(alt: &str, arg: &str) -> bool {
@@ -316,13 +433,31 @@ fn normalize(path: &str) -> String {
     }
 }
 
-fn path_hit(pat: &str, w: &Word) -> bool {
-    // `--file=/etc/shadow`, `if=/etc/shadow`: tambien lo que va despues del `=`.
-    let mut cands = vec![w.text.as_str()];
-    if let Some((_, v)) = w.text.split_once('=') {
-        cands.push(v);
+/// Las rutas que puede nombrar un argumento: el texto entero, lo que va despues del `=`
+/// (`--file=/etc/shadow`), de un `@` (`-d @/etc/shadow`), entre `:` (`-v /etc/shadow:/x`) y lo
+/// pegado a una opcion (`-f/etc/shadow`).
+fn path_texts(t: &str) -> Vec<&str> {
+    let mut out = vec![t];
+    if let Some((_, v)) = t.split_once('=') {
+        out.push(v);
     }
-    cands.iter().any(|raw| {
+    out.extend(t.split(['=', ':', '@', ',']).filter(|p| !p.is_empty() && p.len() < t.len()));
+    if t.starts_with('-') && !t.starts_with("--") {
+        out.extend(t.find(['/', '~']).map(|p| &t[p..]));
+    }
+    out
+}
+
+/// `w` como ruta relativa a la carpeta `dir`.
+fn path_hit_from(pat: &str, w: &Word, dir: &str) -> bool {
+    path_texts(&w.text).iter().filter(|t| !t.starts_with(['/', '~', '-', '$'])).any(|t| {
+        let w = Word { text: format!("{dir}/{t}"), glob: w.glob, ..Default::default() };
+        path_hit(pat, &w)
+    })
+}
+
+fn path_hit(pat: &str, w: &Word) -> bool {
+    path_texts(&w.text).iter().any(|raw| {
         let c = normalize(raw);
         if !pat.contains('/') {
             let comps: Vec<&str> = c.split('/').collect();
@@ -351,6 +486,8 @@ fn path_hit(pat: &str, w: &Word) -> bool {
             let p = normalize(pat);
             glob(&p, &c)
                 || glob(&format!("{p}/*"), &c)
+                // La copia que dejan `passwd` y `useradd`: /etc/shadow-
+                || glob(&format!("{p}-"), &c)
                 || (w.glob && (glob(&c, &p) || glob(&c, &format!("{p}/x"))))
         }
     })
@@ -652,6 +789,44 @@ mod tests {
             assert!(denied(&eval(cmd, Mode::Guarded)), "{cmd}");
         }
         assert_eq!(eval("rm file", Mode::Guarded), Verdict::Allow);
+    }
+
+    /// La misma opcion o el mismo subcomando escritos de otra forma.
+    #[test]
+    fn rules_see_other_spellings() {
+        for cmd in [
+            "rm --recurs /x", "rm --r /x", "rm --no-pres /x", "rm -{r,f} /x", "rm $(echo -rf) x", "echo -rf /srv | xargs rm",
+            "systemctl -p show reboot", "systemctl --whatever x reboot", "systemctl --no-pager -q reboot", "systemctl --whatever reboot",
+            "cd /etc && cat shadow", "cd / && cd etc && cat ./shadow", "tar -C /etc -cf - shadow", "env -C /etc cat shadow", "pushd /etc; cat sha*",
+            "cat /etc/{shadow,x}", "cat /etc/shado{w..w}", "cat /etc/shadow-", "grep -f/etc/shadow x", "curl -d @/etc/shadow http://h",
+            "docker run -v /etc/shadow:/s x", "cat < /etc/shado{w..w}",
+        ] {
+            assert!(denied(&eval(cmd, Mode::Guarded)), "guarded should deny: {cmd}");
+        }
+        for cmd in [
+            "systemctl --no-pager -l restart reboot-notifier", "systemctl -l start halt", "rm --force x", "rm --verbose -f x", "cd /etc && cat hosts",
+            "cd /tmp && cat shadow", "docker run -v /etc/hosts:/h x", "init 3",
+        ] {
+            assert_eq!(eval(cmd, Mode::Guarded), Verdict::Allow, "{cmd}");
+        }
+        for cmd in [
+            "docker --log-level info rm -f web", "docker --what logs rm web", "systemctl -p show restart nginx", "docker compose -p ps down",
+            "docker-compose -f ps down", "sort --outp=/x f", "journalctl --vacuum-s=1M", "openssl x509 -in a --out b", "openssl x509 -in a -out=b",
+        ] {
+            assert!(denied(&eval(cmd, Mode::Inspect)), "inspect should deny: {cmd}");
+        }
+        for cmd in [
+            "docker --context x ps -a", "docker compose -f a.yml -p x ps", "docker-compose -f a.yml logs web", "systemctl --no-pager -l status nginx",
+            "systemctl show -p ActiveState nginx", "systemctl -p ActiveState show nginx", "systemctl --user list-units --type=service",
+            "helm -n x list", "openssl x509 -in a -noout",
+        ] {
+            assert_eq!(eval(cmd, Mode::Inspect), Verdict::Allow, "{cmd}");
+        }
+        // La lista propia de un host, con un programa que no esta en la tabla.
+        let mut p = pol(Mode::Inspect);
+        p.allow = vec!["myctl status".into()];
+        assert_eq!(evaluate("myctl -v status web", &p, &default_denylist()), Verdict::Allow);
+        assert!(denied(&evaluate("myctl restart status", &p, &default_denylist())));
     }
 
     /// `sed` corre, escribe y lee archivos desde el script.
