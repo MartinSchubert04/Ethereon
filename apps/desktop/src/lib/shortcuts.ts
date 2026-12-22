@@ -302,7 +302,10 @@ function onKey(e: KeyboardEvent) {
   // formulario maneja Ctrl S y Esc por su cuenta).
   const modal = !!document.querySelector(".drawer, [role=alertdialog]");
 
-  if (matches(e, "newTab") && !modal) app.quickOpen = true;
+  // Una ventana de terminales no tiene "New tab", vault ni ajustes: ahi esas teclas no hacen nada.
+  const vaultOnly = ["newTab", "newItem", "settings", "search"] as const;
+  if (app.detached && vaultOnly.some((k) => matches(e, k))) handled = false;
+  else if (matches(e, "newTab") && !modal) app.quickOpen = true;
   else if (matches(e, "newLocal") && !modal) {
     // La terminal nueva tapa "New tab": se cierra, como si se hubiera elegido desde ahi.
     app.quickOpen = false;

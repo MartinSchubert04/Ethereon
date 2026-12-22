@@ -16,6 +16,7 @@
   import Select from "./Select.svelte";
   import { api, type Approval, type Host } from "../lib/api";
   import { app, attempt, toast } from "../lib/state.svelte";
+  import { moved, SETTLE } from "../lib/settle";
   import { flip } from "svelte/animate";
   import { slide } from "svelte/transition";
   import { flipMs, rise } from "../lib/motion";
@@ -45,11 +46,25 @@
     return s < 60 ? `${s - (s % 5)}s ago` : `${Math.floor(s / 60)}m ago`;
   };
 
+  // Lo que se acaba de mover (se fue el de arriba, aparecio un aviso) no responde por un momento: el
+  // clic era para otra cosa (lib/settle.ts). `above` es lo que hay arriba de la lista.
+  const quiet = new Map<number, number>();
+  let last: { ids: number[]; above: number } = { ids: [], above: 0 };
+  $effect.pre(() => {
+    const ids = app.approvals.map((a) => a.id);
+    const above = windows.length;
+    for (const id of above === last.above ? moved(last.ids, ids) : ids) quiet.set(id, performance.now() + SETTLE);
+    last = { ids, above };
+  });
+  const settled = (a: Approval) => performance.now() >= (quiet.get(a.id) ?? 0);
+
   function approve(a: Approval) {
+    if (!settled(a)) return;
     const c = cmd(a).trim();
     attempt(() => api.resolve(a.id, c === a.command ? { action: "approve" } : { action: "approve_edited", command: c }));
   }
   async function allowInspect(a: Approval) {
+    if (!settled(a)) return;
     const m = Math.min(1440, Math.max(1, Math.round(mins || 0)));
     const ok = await attempt(() => api.resolve(a.id, { action: "approve_inspect", minutes: m }), `Inspect commands on ${a.host} run without asking for ${m} min`);
     if (ok) typedMins = null;
@@ -91,8 +106,11 @@
     openWindows();
   }
   function reject(a: Approval) {
+    if (!settled(a)) return;
     attempt(() => api.resolve(a.id, { action: "reject", note: notes[a.id] }));
   }
+  /** Cuantas lineas tiene, si son mas de las que se ven de una vez. */
+  const lines = (a: Approval) => cmd(a).split("\n").length;
   /** Enter en la nota rechaza con esa nota (sin ir al boton). */
   function noteKey(e: KeyboardEvent, a: Approval) {
     if (e.key !== "Enter" || e.isComposing || e.repeat) return;
@@ -102,7 +120,7 @@
 </script>
 
 {#snippet inspectFor(a: Approval)}
-  <span class="reads" title="Approves this and lets commands that only look (and downloads) on {a.host} run without asking for these minutes. Commands that change something, sudo and uploads still ask.">
+  <span class="reads" title="Approves this and lets commands that only look (and downloads) on {a.host} run without asking for these minutes, including the ones already waiting. Commands that change something, sudo and uploads still ask.">
     <button class="btn" onclick={() => allowInspect(a)}>Allow inspect for</button>
     <input type="number" class="mins" min="1" max="1440" aria-label="Minutes" value={mins} oninput={(e) => (typedMins = e.currentTarget.valueAsNumber)} onkeydown={(e) => minsKey(e, a)} />
     <span class="faint">min</span>
@@ -176,11 +194,13 @@
           oninput={(e) => (edits[a.id] = e.currentTarget.value)}
           spellcheck="false"
         ></textarea>
+        {#if lines(a) > 8}<div class="faint">{lines(a)} lines. Scroll to read all of it.</div>{/if}
         <div class="row actions">
           <button class="btn primary" onclick={() => approve(a)}>
             {cmd(a).trim() === a.command ? "Approve" : "Approve edited"}
           </button>
-          {#if a.inspect}{@render inspectFor(a)}{/if}
+          <!-- "Allow inspect" corre el comando como lo mando el agente: editado, solo se aprueba. -->
+          {#if a.inspect && cmd(a).trim() === a.command}{@render inspectFor(a)}{/if}
           <span class="grow"></span>
           <input class="note" placeholder="Note for the agent" title="Enter rejects with this note" value={notes[a.id] ?? ""} oninput={(e) => (notes[a.id] = e.currentTarget.value)} onkeydown={(e) => noteKey(e, a)} />
           <button class="btn danger" onclick={() => reject(a)}>Reject</button>

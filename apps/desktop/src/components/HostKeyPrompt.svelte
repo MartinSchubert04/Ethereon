@@ -12,10 +12,23 @@
   }: { error: Extract<SshError, { kind: "host_key_unknown" | "host_key_changed" }>; ontrust: () => void; oncancel: () => void } =
     $props();
   const changed = $derived(error.kind === "host_key_changed");
+  // El foco va a Cancel: un Enter que era para la terminal no acepta una huella.
+  let cancel = $state<HTMLButtonElement>();
+  $effect(() => {
+    void error;
+    cancel?.focus();
+  });
+  function onKey(e: KeyboardEvent) {
+    if (e.key !== "Escape") return;
+    e.preventDefault();
+    oncancel();
+  }
 </script>
 
+<svelte:window onkeydown={onKey} />
+
 <div class="scrim" role="presentation" onclick={oncancel} transition:fadeQuick|global></div>
-<div class="wrap-center"><div class="dialog card" class:changed role="dialog" transition:pop|global use:overlay>
+<div class="wrap-center"><div class="dialog card" class:changed role="alertdialog" aria-modal="true" transition:pop|global use:overlay>
   <div class="icon">
     {#if changed}<TriangleAlert size={22} />{:else}<Fingerprint size={22} />{/if}
   </div>
@@ -34,7 +47,7 @@
   {/if}
   <div class="fp"><span class="faint">Address</span><code>{error.addr}</code></div>
   <div class="row actions">
-    <button class="btn" onclick={oncancel}>Cancel</button>
+    <button bind:this={cancel} class="btn" onclick={oncancel}>Cancel</button>
     <button class="btn {changed ? 'danger solid' : 'primary'}" onclick={ontrust}>
       {changed ? "Trust the new key" : "Trust"}
     </button>
