@@ -472,6 +472,8 @@ export const api = {
   hotkeySet: (combo: string | null) => invoke<void>("hotkey_set", { combo }),
   /** Vidrio de Windows detras de todas las ventanas (cuando la opacidad baja del 100 %). */
   windowGlass: (on: boolean) => invoke<void>("window_glass", { on }),
+  /** El fondo del tema, para el pixel del borde que no cubre el WebView (ver window_edge.rs). */
+  windowEdge: (rgb: [number, number, number], alpha: number) => invoke<void>("window_edge", { rgb, alpha }),
   openInGet: () => invoke<{ mode: OpenIn; wt_installed: boolean; etherm_installed: boolean }>("open_in_get"),
   openInSet: (mode: OpenIn) => invoke<void>("open_in_set", { mode }),
   /** Etherm, la terminal nativa: null si no esta (ni al lado de Ethereon ni instalada sola). */

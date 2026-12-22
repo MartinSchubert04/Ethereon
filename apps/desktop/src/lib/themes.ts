@@ -192,6 +192,8 @@ function applyOpacity(pct: number) {
     if (f) body.setProperty("--float", `rgba(${f[0]}, ${f[1]}, ${f[2]}, ${FLOAT_ALPHA})`);
     else body.removeProperty("--float");
   }
+  const bg = resolve(getComputedStyle(document.documentElement).getPropertyValue("--bg"));
+  if (bg) api.windowEdge([Math.round(bg[0]), Math.round(bg[1]), Math.round(bg[2])], a).catch(() => {});
   const on = a < 1;
   if (on !== glassOn) {
     glassOn = on;

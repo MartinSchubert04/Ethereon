@@ -13,6 +13,7 @@ mod sound;
 mod terminal;
 mod updater;
 mod window;
+mod window_edge;
 
 pub use window::show_main;
 
@@ -414,6 +415,7 @@ pub fn run() {
             window::window_at,
             window::drag_hover,
             window::window_glass,
+            window_edge::window_edge,
             window::window_test_mode,
             terminal::term_open_local,
             terminal::local_shells,

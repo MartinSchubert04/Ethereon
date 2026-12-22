@@ -123,6 +123,7 @@ pub fn show_main(app: &AppHandle) {
             return;
         }
     };
+    crate::window_edge::track(&w);
 
     // Primero la posicion y despues el tamaño: si el lugar guardado esta en otro monitor
     // con otra escala, Windows la reescala al llegar.
@@ -297,6 +298,7 @@ pub async fn term_window_open(
         b = b.visible(false);
     }
     let w = b.build().map_err(|e| ethereon_core::Error::Invalid(format!("could not open the window: {e}")))?;
+    crate::window_edge::track(&w);
     if let Some(p) = place.filter(|p| p.width > 0 && p.height > 0) {
         if on_screen(&app, p.x, p.y) {
             place_outer(&w, Some((p.x, p.y)), None);
