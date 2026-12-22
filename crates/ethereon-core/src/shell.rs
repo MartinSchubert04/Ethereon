@@ -21,6 +21,7 @@
 //! que no se sabe si es un numero, la palabra queda con una nota (`note`): corre lo que se
 //! ve, pero no cuenta como inspeccion.
 
+use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -768,6 +769,8 @@ const ARITH_TEST: &[&str] = &["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
 fn read_test(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(Vec<Word>, usize), String> {
     let n = s.len();
     let mut words = vec![op_word("[[")];
+    // Ya paso un `=~`: un `|` es parte de la expresion regular.
+    let mut regex = false;
     loop {
         while i < n && (matches!(s[i], ' ' | '\t' | '\n') || line_end_cr(s, i)) {
             i += 1;
@@ -807,7 +810,7 @@ fn read_test(s: &[char], mut i: usize, out: &mut Out, depth: usize) -> Result<(V
         }
         // Bash no acepta estos adentro; dash corre lo que sigue como otro comando.
         let next = s.get(i + 1);
-        let regex = words.iter().any(|w| !w.quoted && w.text == "=~");
+        regex |= words.last().is_some_and(|w| !w.quoted && w.text == "=~");
         if s[i] == ';' || (s[i] == '&' && next != Some(&'&')) || (s[i] == '|' && next != Some(&'|') && !regex) {
             return Err(format!("unexpected `{}` inside [[ ]]", s[i]));
         }
@@ -930,8 +933,10 @@ const SOME_NUMBER: char = '\0';
 /// None si no hay que expandir. `Err` si son demasiadas.
 fn braces(w: &Word, bare: &[usize]) -> Option<Result<Vec<Word>, ()>> {
     let t: Vec<(char, bool)> = w.text.char_indices().map(|(i, c)| (c, bare.binary_search(&i).is_ok())).collect();
-    if !t.contains(&('{', true)) {
-        return None;
+    match t.iter().filter(|c| **c == ('{', true)).count() {
+        0 => return None,
+        1..=200 => {}
+        _ => return Some(Err(())),
     }
     let all = match brace_list(&t, 0) {
         Ok(all) if all.len() == 1 && all[0].len() == t.len() => return None,
@@ -1087,6 +1092,19 @@ fn line_end(s: &[char], mut i: usize) -> usize {
 /// parentesis o llaves. Con `quoted` se esta entre comillas dobles: `'` es un caracter mas.
 /// Todo lo que busca un cierre pasa por aca, para partir el texto igual que lo hace bash.
 fn skip(s: &[char], i: usize, quoted: bool) -> Result<usize, String> {
+    // Un `$(` adentro de otro es una llamada adentro de otra: con miles se acabaria la pila.
+    thread_local!(static NESTED: Cell<usize> = const { Cell::new(0) });
+    let depth = NESTED.get();
+    if depth > 100 {
+        return Err("command is nested too deeply".into());
+    }
+    NESTED.set(depth + 1);
+    let r = skip_one(s, i, quoted);
+    NESTED.set(depth);
+    r
+}
+
+fn skip_one(s: &[char], i: usize, quoted: bool) -> Result<usize, String> {
     let next = s.get(i + 1).copied();
     match s[i] {
         '\\' => Ok((i + 2).min(s.len())),
@@ -2133,10 +2151,8 @@ fn expand(mut simple: Simple, out: &mut Out, depth: usize) -> Result<(), String>
     if let Some(n) = note {
         simple.note.get_or_insert(n);
     }
-    let mut timed = false;
-    while simple.argv.first().is_some_and(is_keyword) {
-        timed = simple.argv.remove(0).text == "time";
-    }
+    let words = simple.argv.iter().take_while(|w| is_keyword(w)).count();
+    let timed = simple.argv.drain(..words).next_back().is_some_and(|w| w.text == "time");
     // `time -p cmd` (y `time -f FORMATO cmd`, si `time` es el programa).
     if timed && simple.argv.first().is_some_and(opts::is_opt) {
         simple.argv.insert(0, op_word("time"));
@@ -2892,6 +2908,18 @@ mod tests {
         ] {
             assert!(progs(c).contains(&"reboot".to_string()), "{c} -> {:?}", argvs(c));
         }
+    }
+
+    /// Una linea hecha para trabar o voltear la app no lo logra.
+    #[test]
+    fn hostile_input_ends_fast() {
+        let start = std::time::Instant::now();
+        for piece in ["$(", "${", "`", "\"$(", "{", "{a,", "{a,b}", "((", "$((", "<(", "[[ (", "case x in a) ", "if ", "f() { ", "\\", "$'", "sh -c '", "a=$(echo "] {
+            let line = piece.repeat(5_000);
+            let _ = parse(&line);
+            let _ = parse(&format!("echo {line}"));
+        }
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }
 
     #[test]
