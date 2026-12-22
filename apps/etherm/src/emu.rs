@@ -252,6 +252,16 @@ pub struct Images {
     pub live: HashMap<u32, Arc<crate::cover::live::Live>>,
     next: u32,
     bytes: usize,
+    /// Hay un hilo por sacar las vivas que ya no estan (`prune_later`).
+    pruning: bool,
+}
+
+impl Drop for Images {
+    fn drop(&mut self) {
+        if !self.live.is_empty() {
+            crate::cover::live::sweep_later();
+        }
+    }
 }
 
 impl Images {
@@ -555,7 +565,7 @@ impl Emu {
             term_opts: config,
             parser: Processor::new(),
             scan: Scan { st: St::Ground, held: Vec::new(), six: Vec::new(), osc: Vec::new() },
-            images: Images { map: HashMap::new(), live: HashMap::new(), next: 0, bytes: 0 },
+            images: Images { map: HashMap::new(), live: HashMap::new(), next: 0, bytes: 0, pruning: false },
             cwd: None,
             marking: false,
             feeds: 0,
@@ -810,6 +820,31 @@ impl Emu {
         self.cover_for = grid;
         self.note_cover();
         true
+    }
+
+    /// Suelta las imagenes vivas que ya no estan en la grilla, en el historial, en lo cortado del cover
+    /// ni en el cover guardado: cada tamaño de la ventana tiene la suya.
+    fn prune_live(&mut self) {
+        // En la pantalla alternativa no se ve la principal: no se sabe cuales estan.
+        if self.images.live.is_empty() || self.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) {
+            return;
+        }
+        let mut used = self.lift.kept.as_ref().map(|k| crate::cover::live::ids_in(&k.bytes)).unwrap_or_default();
+        let mut see = |c: &Cell| {
+            if let Some((id, ..)) = image_cell(c.c, &c.fg).filter(|i| used.last() != Some(&i.0)) {
+                used.push(id);
+            }
+        };
+        let g = self.term.grid();
+        for l in g.topmost_line().0..=g.bottommost_line().0 {
+            g[Line(l)].into_iter().for_each(&mut see);
+        }
+        self.cover_tails.values().flat_map(|(_, t)| t).for_each(&mut see);
+        let n = self.images.live.len();
+        self.images.live.retain(|id, _| used.contains(id));
+        if self.images.live.len() < n {
+            crate::cover::live::sweep_later();
+        }
     }
 
     /// Anota las filas del cover tal como estan en la grilla (recien dibujado): la huella de cada una y
@@ -1477,11 +1512,29 @@ pub fn refit_cover(emu: &Arc<Mutex<Emu>>, cols: usize, rows: usize) -> Option<Re
         if e.cover_for != (cols, rows) {
             let bytes = e.lift.kept.as_ref().map(|k| k.bytes.clone())?;
             e.redraw_cover(&bytes, (cols, rows), (cols, rows));
+            prune_later(emu, &mut e);
         }
         return None;
     }
     drop(e);
     Some(Refit { emu: emu.clone(), recipe, gen, cols, rows })
+}
+
+/// Despues de rehacer el cover: saca las imagenes vivas de los tamaños de antes. En un rato y una vez
+/// por tanda, que mirar todo el historial en cada paso del borde de la ventana se notaria.
+fn prune_later(emu: &Arc<Mutex<Emu>>, e: &mut Emu) {
+    if e.images.live.len() < 2 || e.images.pruning {
+        return;
+    }
+    let weak = Arc::downgrade(emu);
+    let started = std::thread::Builder::new().name("live-prune".into()).spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        let Some(emu) = weak.upgrade() else { return };
+        let mut e = emu.lock().unwrap();
+        e.images.pruning = false;
+        e.prune_live();
+    });
+    e.images.pruning = started.is_ok();
 }
 
 /// Un cover por rehacer (`refit_cover`).
@@ -1516,7 +1569,9 @@ impl Refit {
             (k.cols, k.rows) = grid;
             k.bytes = bytes.clone();
         }
-        e.redraw_cover(&bytes, built, grid)
+        let changed = e.redraw_cover(&bytes, built, grid);
+        prune_later(&self.emu, &mut e);
+        changed
     }
 
     /// En otro hilo, despues de `wait`, y `wake` si cambio lo que se ve. Mientras se arrastra el borde
@@ -2392,6 +2447,58 @@ mod tests {
         assert!(e.redraw_cover(&fitted(25), (40, 10), (40, 10)));
         e.feed(b"1mx");
         assert_eq!((text(&e, 0), text(&e, 5)), (panel(25, 1), "$ x".into()));
+    }
+
+    /// Cada tamaño trae su imagen viva: al rehacer el cover se sueltan las de antes, y quedan la que se
+    /// ve, la del cover guardado, la cortada y la que esta mas arriba en el historial.
+    #[test]
+    fn live_images_of_old_sizes_are_let_go() {
+        use crate::cover::live;
+        struct Dot;
+        impl live::Source for Dot {
+            fn next(&mut self) -> Option<(live::Frame, u32)> {
+                Some((live::Frame::new(10, 20), 1000))
+            }
+            fn rewind(&mut self) -> bool {
+                false
+            }
+        }
+        let new = || live::create(3, 2, 1.0, Box::new(Dot)).unwrap().id;
+        let with = |id: u32, at: usize| [&fitted(at)[..], format!("\x1b[1;5H{}\x1b[4;1H", live::osc(id)).as_bytes()].concat();
+        let ids = |e: &Emu| {
+            let mut v: Vec<u32> = e.images.live.keys().copied().collect();
+            v.sort();
+            v
+        };
+        let (mut e, _rx) = emu();
+        e.resize(40, 10);
+        let old = new();
+        e.feed(live::osc(old).as_bytes());
+        e.feed("\r\n".repeat(12).as_bytes());
+        e.feed(b"\x1b[H\x1b[2J");
+        let kept = new();
+        e.feed(&with(kept, 30));
+        e.mark_cover();
+        e.keep_cover(with(kept, 30), 40, 10);
+        assert_eq!(live::ids_in(&with(kept, 30)), [kept]);
+        let mut last = 0;
+        for cols in [38, 36, 34] {
+            last = new();
+            e.resize(cols, 10);
+            assert!(e.redraw_cover(&with(last, 20), (cols, 10), (cols, 10)));
+        }
+        assert_eq!(e.images.live.len(), 5);
+        // Con un programa en la pantalla alternativa no se sabe: no se suelta nada.
+        e.feed(b"\x1b[?1049h");
+        e.prune_live();
+        assert_eq!(e.images.live.len(), 5);
+        e.feed(b"\x1b[?1049l");
+        e.prune_live();
+        assert_eq!(ids(&e), [old, kept, last]);
+        // Cortada del todo: sigue guardada para cuando se ensanche.
+        e.resize(4, 10);
+        e.prune_live();
+        assert!(ids(&e).contains(&last));
     }
 
     /// Mas angosta que el diseño: el de su ancho minimo, cortado; al ensanchar vuelve lo cortado.

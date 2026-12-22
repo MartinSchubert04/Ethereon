@@ -15,6 +15,9 @@
 //! El reloj de la animacion avanza solo mientras alguien la dibuja (`current`): con la imagen fuera
 //! de la pantalla, la pestaña atras o la ventana minimizada no se dibuja, el reloj se queda quieto
 //! y el hilo espera. Cuando vuelve a verse sigue desde donde estaba.
+//!
+//! El registro la guarda un rato (`KEEP`) despues de que la suelta la ultima grilla, por si vuelve
+//! (el mismo tamaño de ventana, el cover que se rehace cada minuto), y despues la borra (`sweep`).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -29,6 +32,10 @@ const CACHE_BUDGET: usize = 96 << 20;
 const AHEAD: usize = 6;
 /// Sin dibujarse por este tiempo, el hilo deja de producir.
 const IDLE: Duration = Duration::from_millis(1500);
+/// En una grilla pero sin dibujarse nunca (el repuesto): el hilo adelanta por este tiempo y espera.
+const UNSEEN: Duration = Duration::from_secs(10);
+/// Cuanto queda guardada una que no esta en ninguna grilla, desde la ultima vez que se pidio.
+const KEEP: Duration = Duration::from_secs(30);
 
 /// Un cuadro en BGRA premultiplicado (0xAARRGGBB), del tamaño de las celdas (10x20 por celda).
 pub struct Frame {
@@ -154,7 +161,27 @@ pub struct Live {
     inner: Mutex<Inner>,
     cv: Condvar,
     dead: AtomicBool,
-    created: Instant,
+    /// El hilo la tiene en este momento (`Hold`): esa referencia no es de una grilla.
+    working: AtomicBool,
+    /// La ultima vez que se pidio.
+    used: Mutex<Instant>,
+}
+
+/// La referencia del hilo. `working` se pone despues de tomarla y se saca antes de soltarla: en el
+/// medio cuenta como de una grilla, que solo atrasa el borrado.
+struct Hold(Arc<Live>);
+
+impl Hold {
+    fn new(l: Arc<Live>) -> Self {
+        l.working.store(true, Ordering::Release);
+        Self(l)
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.working.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for Live {
@@ -173,6 +200,27 @@ pub struct Current {
 }
 
 impl Live {
+    fn touch(&self) {
+        *self.used.lock().unwrap() = Instant::now();
+    }
+
+    fn unused(&self) -> Duration {
+        self.used.lock().unwrap().elapsed()
+    }
+
+    /// La tiene alguien mas que el registro y su hilo (una grilla, la vista previa).
+    fn held(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) > 1 + self.working.load(Ordering::Acquire) as usize
+    }
+
+    /// Nadie la mira: el hilo no adelanta mas.
+    fn idle(self: &Arc<Self>, seen: Option<Instant>) -> bool {
+        match seen {
+            Some(s) => s.elapsed() > IDLE,
+            None => self.unused() > if self.held() { UNSEEN } else { IDLE },
+        }
+    }
+
     pub fn set_speed(&self, v: f32) {
         self.speed.store(v.to_bits(), Ordering::Relaxed);
     }
@@ -266,15 +314,15 @@ fn work(live: Arc<Live>, mut src: Box<dyn Source>) {
     let weak = Arc::downgrade(&live);
     drop(live);
     loop {
-        let Some(live) = weak.upgrade() else { return };
+        let Some(hold) = weak.upgrade().map(Hold::new) else { return };
+        let live = &hold.0;
         if live.dead.load(Ordering::Acquire) {
             return;
         }
-        // Esperar si hay suficientes por delante o si nadie la mira (soltando la imagen en cada
-        // vuelta, asi el registro puede borrarla si ya no esta en ninguna grilla).
+        // Esperar si hay suficientes por delante o si nadie la mira.
         {
             let g = live.inner.lock().unwrap();
-            let idle = g.seen.is_some_and(|s| s.elapsed() > IDLE) && !g.frames.is_empty();
+            let idle = !g.frames.is_empty() && live.idle(g.seen);
             let full = g.streaming && g.frames.len() >= AHEAD;
             if idle || full {
                 let _ = live.cv.wait_timeout(g, Duration::from_millis(500)).unwrap();
@@ -332,11 +380,44 @@ fn work(live: Arc<Live>, mut src: Box<dyn Source>) {
 struct Registry {
     by_id: HashMap<u32, Arc<Live>>,
     by_key: HashMap<String, u32>,
+    /// Hay un hilo esperando para borrar (`sweep_later`).
+    sweeping: bool,
+}
+
+/// Borra las que ya no estan en ninguna grilla y nadie pidio hace rato (y termina sus hilos).
+fn sweep(r: &mut Registry) {
+    let stale: Vec<u32> = r.by_id.iter().filter(|(_, l)| !l.held() && l.unused() > KEEP).map(|(id, _)| *id).collect();
+    for id in stale {
+        if let Some(l) = r.by_id.remove(&id) {
+            l.dead.store(true, Ordering::Release);
+            l.cv.notify_all();
+        }
+        r.by_key.retain(|_, v| *v != id);
+    }
+}
+
+/// Una grilla solto imagenes: se borran cuando pase `KEEP`, aunque nadie pida otra.
+pub fn sweep_later() {
+    if std::mem::replace(&mut registry().lock().unwrap().sweeping, true) {
+        return;
+    }
+    let started = std::thread::Builder::new().name("live-sweep".into()).spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let mut r = registry().lock().unwrap();
+        sweep(&mut r);
+        if r.by_id.values().all(|l| l.held()) {
+            r.sweeping = false;
+            return;
+        }
+    });
+    if started.is_err() {
+        registry().lock().unwrap().sweeping = false;
+    }
 }
 
 fn registry() -> &'static Mutex<Registry> {
     static R: OnceLock<Mutex<Registry>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(Registry { by_id: HashMap::new(), by_key: HashMap::new() }))
+    R.get_or_init(|| Mutex::new(Registry { by_id: HashMap::new(), by_key: HashMap::new(), sweeping: false }))
 }
 
 static NEXT: AtomicU32 = AtomicU32::new(LIVE_BASE);
@@ -345,14 +426,8 @@ static NEXT: AtomicU32 = AtomicU32::new(LIVE_BASE);
 /// rehace cada minuto no crea otra); si no hay, la crea con `make` y arranca su hilo.
 pub fn obtain(key: &str, cols: u16, rows: u16, speed: f32, make: impl FnOnce() -> Option<Box<dyn Source>>) -> Option<Arc<Live>> {
     let mut r = registry().lock().unwrap();
-    // Las que ya no estan en ninguna grilla (solo las tiene el registro) y no son recientes.
-    let stale: Vec<u32> = r.by_id.iter().filter(|(_, l)| Arc::strong_count(l) == 1 && l.created.elapsed() > Duration::from_secs(30)).map(|(id, _)| *id).collect();
-    for id in stale {
-        r.by_id.remove(&id);
-        r.by_key.retain(|_, v| *v != id);
-    }
-    if let Some(l) = r.by_key.get(key).and_then(|id| r.by_id.get(id)) {
-        return Some(l.clone());
+    if let Some(l) = known(&mut r, key) {
+        return Some(l);
     }
     let live = add(&mut r, cols, rows, speed, make()?)?;
     r.by_key.insert(key.to_string(), live.id);
@@ -392,7 +467,8 @@ fn add(r: &mut Registry, cols: u16, rows: u16, speed: f32, src: Box<dyn Source>)
         inner: Mutex::new(Inner { frames: VecDeque::new(), complete: false, streaming: false, once: false, hurry: false, bytes: 0, next_n: 0, clock: 0.0, idx: 0, shown_at: 0.0, due: 0.0, last: None, seen: None }),
         cv: Condvar::new(),
         dead: AtomicBool::new(false),
-        created: Instant::now(),
+        working: AtomicBool::new(false),
+        used: Mutex::new(Instant::now()),
     });
     r.by_id.insert(id, live.clone());
     let l2 = live.clone();
@@ -402,13 +478,21 @@ fn add(r: &mut Registry, cols: u16, rows: u16, speed: f32, src: Box<dyn Source>)
 
 /// La imagen viva que ya hay para `key`, si hay.
 pub fn find(key: &str) -> Option<Arc<Live>> {
-    let r = registry().lock().unwrap();
-    r.by_key.get(key).and_then(|id| r.by_id.get(id)).cloned()
+    known(&mut registry().lock().unwrap(), key)
+}
+
+fn known(r: &mut Registry, key: &str) -> Option<Arc<Live>> {
+    let l = r.by_key.get(key).and_then(|id| r.by_id.get(id)).cloned();
+    if let Some(l) = &l {
+        l.touch();
+    }
+    sweep(r);
+    l
 }
 
 /// La imagen viva con ese numero (para la secuencia que la pone en la grilla).
 pub fn get(id: u32) -> Option<Arc<Live>> {
-    registry().lock().unwrap().by_id.get(&id).cloned()
+    registry().lock().unwrap().by_id.get(&id).cloned().inspect(|l| l.touch())
 }
 
 /// La secuencia que pone la imagen en la grilla desde el cursor (la entiende emu.rs; cualquier otra
@@ -418,6 +502,13 @@ pub fn osc(id: u32) -> String {
 }
 
 pub const OSC: u32 = 9271;
+
+/// Los numeros de las imagenes vivas que pone `bytes` (un cover ya armado).
+pub fn ids_in(bytes: &[u8]) -> Vec<u32> {
+    let head = b"\x1b]9271;live;";
+    let at = bytes.windows(head.len()).enumerate().filter(|(_, w)| w == head).map(|(i, _)| i + 2);
+    at.filter_map(|i| parse_osc(bytes[i..].split(|b| *b == 7).next()?)).collect()
+}
 
 /// La secuencia que dice cuantas columnas se corrio el cover de un diseño para quedar centrado (la
 /// guarda emu.rs para el overlay; cualquier otra terminal la ignora).
@@ -572,6 +663,64 @@ mod tests {
         assert_eq!(px(&c) & 0xFF, 2);
         assert!(c.next.unwrap() > Duration::from_secs(13));
         assert_eq!(px(&l.current(t + Duration::from_secs(900)).unwrap()) & 0xFF, 3);
+        retire(l.id);
+    }
+
+    fn long_ago(l: &Live, t: Duration) {
+        *l.used.lock().unwrap() = Instant::now().checked_sub(t).unwrap();
+    }
+
+    /// La que solto la ultima grilla se borra, con el hilo esperando tambien; la que sigue en una, no.
+    #[test]
+    fn images_nobody_has_are_let_go() {
+        for (key, repeats) in [("test-gone", true), ("test-gone-stream", false)] {
+            let make = || Some(Box::new(Count { n: 0, of: 1000, dur: 10, repeats }) as Box<dyn Source>);
+            let l = obtain(key, 1, 1, 1.0, make).unwrap();
+            wait_for(&l, |g| if repeats { g.complete } else { g.frames.len() >= AHEAD });
+            let id = l.id;
+            long_ago(&l, KEEP * 2);
+            find("nothing");
+            assert!(registry().lock().unwrap().by_id.contains_key(&id), "esta en una grilla");
+            let weak = Arc::downgrade(&l);
+            drop(l);
+            // Recien pedida: queda, aunque no este en ninguna.
+            assert_eq!(find(key).unwrap().id, id);
+            long_ago(&weak.upgrade().unwrap(), KEEP * 2);
+            for _ in 0..200 {
+                find("nothing");
+                if weak.strong_count() == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(weak.strong_count(), 0, "{key}: tampoco la tiene el hilo");
+            assert!(get(id).is_none() && find(key).is_none());
+        }
+    }
+
+    /// Sin verse nunca, el hilo no decodifica la vuelta entera; al dibujarla sigue.
+    #[test]
+    fn an_unseen_image_stops_decoding() {
+        struct Slow(u32);
+        impl Source for Slow {
+            fn next(&mut self) -> Option<(Frame, u32)> {
+                std::thread::sleep(Duration::from_millis(2));
+                self.0 += 1;
+                (self.0 < 5000).then(|| (Frame::new(10, 20), 10))
+            }
+            fn rewind(&mut self) -> bool {
+                false
+            }
+        }
+        let l = create(1, 1, 1.0, Box::new(Slow(0))).unwrap();
+        wait_for(&l, |g| g.frames.len() > 2);
+        long_ago(&l, UNSEEN * 2);
+        std::thread::sleep(Duration::from_millis(50));
+        let n = l.inner.lock().unwrap().frames.len();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(l.inner.lock().unwrap().frames.len(), n);
+        l.current(Instant::now());
+        wait_for(&l, |g| g.frames.len() > n + 2);
         retire(l.id);
     }
 
