@@ -302,7 +302,6 @@ async fn receive(sock: &UdpSocket, path: &Path, req: &Request, peer: &str, log: 
             total += n as u64;
             reply = [ACK.to_be_bytes(), expect.to_be_bytes()].concat();
             if n < bs {
-                sock.send(&reply).await.map_err(|e| e.to_string())?;
                 return Ok(total);
             }
             expect = expect.wrapping_add(1);
@@ -314,6 +313,8 @@ async fn receive(sock: &UdpSocket, path: &Path, req: &Request, peer: &str, log: 
             f.flush().await.map_err(|e| e.to_string())?;
             drop(f);
             tokio::fs::rename(&tmp, path).await.map_err(|e| e.to_string())?;
+            // El ultimo ACK le dice al equipo que el archivo quedo guardado: recien ahora es cierto.
+            sock.send(&reply).await.map_err(|e| e.to_string())?;
             Ok(t)
         }
         Err(e) => {
@@ -406,7 +407,13 @@ mod tests {
         assert_eq!(get(addr, "fw.bin", Some(1468)).await.unwrap(), data);
         assert!(get(addr, "nope.bin", None).await.is_err());
         assert!(get(addr, "../x", None).await.is_err());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // El cliente termina apenas llega su ultimo bloque; el servidor avisa un poco despues.
+        for _ in 0..200 {
+            if events.lock().unwrap().iter().filter(|e| matches!(e, TftpEvent::Done { .. })).count() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let ev = events.lock().unwrap();
         assert!(ev.iter().any(|e| matches!(e, TftpEvent::Done { bytes: 1536, .. })));
         assert!(ev.iter().any(|e| matches!(e, TftpEvent::Fail { .. })));
@@ -440,7 +447,7 @@ mod tests {
             let (_, _) = sock.recv_from(&mut buf).await.unwrap();
             assert_eq!(&buf[..4], &[0, 4, 0, (i + 1) as u8]);
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Con el ultimo ACK el archivo ya esta en su lugar.
         assert_eq!(std::fs::read(dir.path().join("cfg/switch.cfg")).unwrap(), body);
     }
 }
