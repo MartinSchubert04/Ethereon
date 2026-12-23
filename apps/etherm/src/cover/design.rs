@@ -481,8 +481,9 @@ pub fn find(name: &str) -> Option<PathBuf> {
     })
 }
 
-/// Las fechas y los tamaños de los archivos de la carpeta y de las de adentro (shaders, imagenes), en un
-/// numero. Hasta tres niveles y mil archivos: se mira seguido.
+/// Los nombres, fechas y tamaños de los archivos de la carpeta y de las de adentro (shaders, imagenes), en
+/// un numero. Hasta tres niveles y mil archivos: se mira seguido. De una carpeta no cuenta la fecha:
+/// Windows la pone al dia un rato despues, y el diseño se recargaba otra vez sin que nadie lo tocara.
 pub fn stamp(dir: &Path) -> u64 {
     let mut s = 0u64;
     let mut left = 1000;
@@ -498,8 +499,14 @@ fn stamp_in(dir: &Path, deep: u32, left: &mut u32, sum: &mut u64) {
         }
         *left -= 1;
         let Ok(m) = e.metadata() else { continue };
-        if m.is_dir() && deep > 1 {
-            stamp_in(&e.path(), deep - 1, left, &mut s);
+        for b in e.file_name().as_encoded_bytes() {
+            s = (s ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        if m.is_dir() {
+            if deep > 1 {
+                stamp_in(&e.path(), deep - 1, left, &mut s);
+            }
+            continue;
         }
         let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
         s = s.wrapping_mul(0x100_0000_01b3) ^ t.wrapping_add(m.len() << 44);
@@ -1395,7 +1402,11 @@ mod tests {
         let before = stamp(&dir);
         assert_eq!(before, stamp(&dir));
         std::fs::write(dir.join("art/small/a.hlsl"), b"other").unwrap();
-        assert_ne!(before, stamp(&dir));
+        let edited = stamp(&dir);
+        assert_ne!(before, edited);
+        std::fs::rename(dir.join("art/small/a.hlsl"), dir.join("art/small/b.hlsl")).unwrap();
+        assert_ne!(edited, stamp(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn tempdir(name: &str) -> PathBuf {
