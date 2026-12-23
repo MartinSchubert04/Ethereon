@@ -6,7 +6,8 @@ edition = "2021"
 
 [lib]
 name = "ethereon_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Solo de escritorio: staticlib y cdylib (la plantilla de Tauri para moviles) se enlazaban en cada build.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
