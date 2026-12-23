@@ -315,6 +315,21 @@
     });
   }
 
+  // Cambio el lugar que tiene. Las pestañas ocultas tambien cambian de tamaño: arrastrar el borde de la
+  // ventana acomodaba el texto de todas en cada paso. Ellas esperan a que la ventana se quede quieta (o
+  // a que las muestren), asi lo que corre adentro igual termina con el tamaño que corresponde.
+  let fitLater: number | undefined;
+  function onBox() {
+    clearTimeout(fitLater);
+    fitLater = undefined;
+    if (shown) fitNow();
+    else
+      fitLater = window.setTimeout(() => {
+        fitLater = undefined;
+        fitNow();
+      }, 300);
+  }
+
   // La terminal mide las letras al abrirse. Si la fuente del tema (por ejemplo la de
   // Athanor) todavia no cargo, mide con otra, calcula mal cuantas filas entran y lo de
   // abajo queda fuera de la vista. Cuando terminan de cargar las fuentes se vuelve a medir:
@@ -606,7 +621,7 @@
     };
     if (got) me().sid = got.id || undefined;
     el.addEventListener("contextmenu", onContextMenu);
-    const ro = new ResizeObserver(() => fitNow());
+    const ro = new ResizeObserver(onBox);
     ro.observe(el);
     window.addEventListener("themechange", onTheme);
     document.fonts.addEventListener("loadingdone", refont);
@@ -618,7 +633,10 @@
       onTheme();
       term.refresh(0, term.rows - 1);
     } else connect();
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      clearTimeout(fitLater);
+    };
   });
 
   // Cambiar el tamaño de letra en Settings se aplica en vivo.
@@ -649,6 +667,7 @@
     const now = shown && !!term;
     if (now && !wasShown)
       queueMicrotask(() => {
+        if (fitLater) onBox();
         term.clearTextureAtlas();
         term.refresh(0, term.rows - 1);
       });
