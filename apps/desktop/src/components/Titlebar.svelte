@@ -384,7 +384,7 @@
         </div>
       {/each}
       {#if !detached}
-        <button class="tab new" bind:offsetWidth={newW} title="New tab (Ctrl T)" onclick={() => (app.quickOpen = true)}>
+        <button class="tab new" bind:offsetWidth={newW} title="New tab ({pretty(prefs.binds.newTab)})" onclick={() => (app.quickOpen = true)}>
           <Plus size={15} /><span>New tab</span>
         </button>
       {/if}
