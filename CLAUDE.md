@@ -33,6 +33,10 @@ Before calling a change done, with no errors or warnings:
 - The interface: `npm run check` and `npm test -w @ethereon/desktop`.
 - `ssh`, `broker`, `policy`, `mcp`, `transfer` or `remote`: also the acceptance tests (see README).
 
+A security hole that is still open never goes to GitHub as a test: the repo is public. It lives in
+`crates/ethereon-core/tests/local_security.rs` (ignored by git, runs with `cargo test` on this PC). Once
+fixed, its test moves to `tests/security.rs`, in the commit that fixes it, and from there runs in CI.
+
 ## Versions: commit, tag and push
 
 Every finished fix or feature (tests and check green) gets published without waiting to be asked:
