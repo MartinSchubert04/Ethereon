@@ -31,6 +31,7 @@
     themeImport,
     type ThemeId,
   } from "../lib/themes";
+  import { ETHERM } from "../lib/defaultterm";
   import { SCHEMES, type Scheme } from "../lib/termschemes";
 
   let theme = $state<ThemeId>(currentTheme());
@@ -240,6 +241,14 @@
   let etherm = $state<{ path: string } | null>(null);
   api.ethermInfo().then((i) => (etherm = i)).catch(() => {});
   const localEngine = $derived(prefs.term.localEngine || (etherm ? "etherm" : "ethereon"));
+
+  // La terminal predeterminada. Si la elegida se desinstalo, vale (y se muestra) Automatic.
+  const defTermOpts = $derived([
+    { value: "", label: "Automatic" },
+    ...(etherm ? [{ value: ETHERM, label: "Etherm", hint: "Native terminal" }] : []),
+    ...shells.map((sh) => ({ value: sh.id, label: sh.label, hint: etherm ? "Ethereon's terminal" : undefined })),
+  ]);
+  const defTerm = $derived(defTermOpts.some((o) => o.value === prefs.term.defaultTerm) ? prefs.term.defaultTerm : "");
 
   // Graba la combinacion: hace falta Ctrl, Alt o Win, y una letra, numero o F1-F12.
   function onHkKey(e: KeyboardEvent) {
@@ -537,6 +546,14 @@
       </div>
       {#if shells.length}
         <div class="grid2">
+          <div class="field">Default terminal
+            <Select value={defTerm} options={defTermOpts} onchange={(v) => (prefs.term.defaultTerm = v)}>
+              {#snippet icon(v)}<Logo id={prefs.term.shellIcons[v] ?? "terminal"} size={14} />{/snippet}
+            </Select>
+            <span class="hint">First in New tab, and the one {prefs.binds.newLocal ? pretty(prefs.binds.newLocal) : "the New local terminal shortcut"} opens{defTerm ? "" : ". Automatic: Etherm is first if it's installed, and the shortcut opens the first shell"}</span>
+          </div>
+        </div>
+        <div class="grid2">
           {#each shells as sh (sh.id)}
             <div class="field">{sh.label} icon
               <Select
@@ -571,7 +588,7 @@
             />
             <span class="hint">
               {localEngine === "etherm"
-                ? "Local tabs opened with Ctrl Shift T or the global hotkey are drawn by Etherm, the native terminal. In New tab, the PowerShell, Command Prompt, Git Bash and WSL rows use Ethereon's terminal and the Etherm row opens Etherm."
+                ? `Local tabs opened with ${defTerm ? "" : `${pretty(prefs.binds.newLocal)} or `}the global hotkey are drawn by Etherm, the native terminal. In New tab, the PowerShell, Command Prompt, Git Bash and WSL rows use Ethereon's terminal and the Etherm row opens Etherm.${defTerm ? " The shortcut opens the default terminal (Terminal section)." : ""}`
                 : "PowerShell, Command Prompt, Git Bash and WSL tabs use Ethereon's terminal. New tab still has an Etherm row."}
             </span>
           </div>
@@ -631,7 +648,7 @@
       <div class="faint small">Closing the window keeps Ethereon in the tray. Quit from the tray menu.</div>
       <Switch bind:checked={prefs.term.shellOnStart}>Open a local shell when the window opens</Switch>
       <div class="faint small">
-        If the window opens with no tabs, it opens one with the first shell of New tab (PowerShell 7 if it's installed).
+        If the window opens with no tabs, it opens one with the default terminal (see Terminal).
       </div>
       <div class="hk">
         <div class="grow">

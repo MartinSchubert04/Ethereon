@@ -21,7 +21,7 @@ it warns and the previous one is kept. That's also where you choose where the fo
 | Shortcut | What it does |
 |---|---|
 | `Ctrl T` ✎ | New tab: search for a host or a shell on this PC |
-| `Ctrl Shift T` ✎ | New local terminal (the first shell in the list, usually PowerShell 7) |
+| `Ctrl Shift T` ✎ | New local terminal: the one in Settings → Terminal → Default terminal (Automatic: the first shell in the list, usually PowerShell 7) |
 | `Ctrl R` ✎ | Refresh the current tab: in SFTP it reloads the folders; in a tab that didn't connect or got cut off, it reconnects right there. In a connected terminal, `Ctrl R` belongs to the shell (history search) |
 | `Ctrl W` ✎ | Close the tab (inside a terminal it goes to the shell if configured that way) |
 | `Ctrl Shift W` ✎ | Close the tab, also from a terminal |

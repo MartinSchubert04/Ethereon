@@ -2,7 +2,7 @@
 // los de copiar y pegar de la terminal los maneja TermPane.
 import { api } from "./api";
 import { comboOf, matches, prefs } from "./prefs.svelte";
-import { app, closeMember, closeTab, currentTabIndex, goToTab, openEtherm, openLocal, refresh, toast, toggleSidebar } from "./state.svelte";
+import { app, closeMember, closeTab, currentTabIndex, goToTab, openDefault, openEtherm, refresh, toast, toggleSidebar } from "./state.svelte";
 import { cssVar } from "./themes";
 import { keyOfChord } from "./chords";
 import { closeLeaf, drop, geometry, leaves, moveLeaf, moveToEdge, swapLeaves, type Rect, type Side } from "./tiles.svelte";
@@ -16,9 +16,7 @@ function zoom(d: number) {
 }
 
 async function newLocal() {
-  const [first] = await api.localShells().catch(() => []);
-  if (first) openLocal(first.id);
-  else toast("No local shell found", true);
+  if (!(await openDefault())) toast("No local shell found", true);
 }
 
 /** Dentro de una terminal: la de Ethereon (xterm) o un panel de Etherm (sus teclas llegan

@@ -2,6 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
+import { defaultTerm } from "./defaultterm";
 import { prefs } from "./prefs.svelte";
 import { api, errText, fileProtoOf, type Alert, type Approval, type InspectWindow, type Snapshot, type Status, type UpdateInfo } from "./api";
 
@@ -179,6 +180,15 @@ export async function localInEtherm(): Promise<boolean> {
 export async function openEtherm(shell?: string, cwd?: string) {
   if (!(await hasEtherm())) return toast("Etherm is not installed", true);
   openLocal(shell ?? "default", cwd, "etherm");
+}
+
+/** La terminal predeterminada (Settings → Terminal). Devuelve si habia alguna para abrir.
+ *  `onlyIfEmpty`: al arrancar, no si mientras tanto aparecio otra pestaña. */
+export async function openDefault(onlyIfEmpty = false): Promise<boolean> {
+  const [shells, etherm] = await Promise.all([api.localShells().catch(() => []), hasEtherm()]);
+  const d = defaultTerm(shells.map((s) => s.id), etherm, prefs.term.defaultTerm);
+  if (d && !(onlyIfEmpty && app.terms.length)) openLocal(d.shell, undefined, d.engine);
+  return !!d;
 }
 
 /** Los settings de Etherm en una pestaña: un panel de Etherm abierto en settings, en vez de su

@@ -28,7 +28,7 @@ export type Action =
 
 export const ACTIONS: { id: Action; label: string; def: string }[] = [
   { id: "newTab", label: "New tab (pick a host or local shell)", def: "Ctrl+T" },
-  { id: "newLocal", label: "New local terminal (first shell in the list)", def: "Ctrl+Shift+T" },
+  { id: "newLocal", label: "New local terminal (the default one, see Terminal)", def: "Ctrl+Shift+T" },
   { id: "openEtherm", label: "New Etherm tab, the native terminal (in the folder of the local tab you're on)", def: "Ctrl+Shift+E" },
   { id: "refresh", label: "Refresh: folders in SFTP, reconnect a tab that lost its connection", def: "Ctrl+R" },
   { id: "closeTab", label: "Close tab", def: "Ctrl+W" },
@@ -98,12 +98,15 @@ const defaults = () => ({
      *  historial y, para rutas, de las carpetas. Se aceptan con el atajo "acceptSuggestion". */
     suggest: true,
     /** Al abrirse la ventana principal sin pestañas (con el vault abierto), abre una con la
-     *  primera shell local (PowerShell 7 si esta). La ventana se crea al abrirla desde la
+     *  terminal predeterminada (sin elegir, la primera shell local: PowerShell 7 si esta). La ventana se crea al abrirla desde la
      *  bandeja y se destruye al cerrarla, asi que pasa cada vez que se abre. */
     shellOnStart: false,
     /** Quien dibuja las pestañas de shells locales: la terminal de Ethereon (xterm) o Etherm
      *  (la nativa, como panel adentro de la pestaña). Vacio = Etherm si esta instalada. */
     localEngine: "" as "" | "ethereon" | "etherm",
+    /** La terminal predeterminada: "etherm" o la id de una shell. Vacio = sin elegir. Ver
+     *  lib/defaultterm.ts. */
+    defaultTerm: "",
   },
   files: {
     /** Donde arranca el panel de esta PC en SFTP: el Escritorio, la carpeta del usuario u otra. */

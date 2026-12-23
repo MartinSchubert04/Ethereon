@@ -8,6 +8,7 @@
   import { Search } from "@lucide/svelte";
   import { addrOf, api, type LocalShell } from "../lib/api";
   import Logo from "./Logo.svelte";
+  import { ETHERM, localRows } from "../lib/defaultterm";
   import { hostIcon } from "../lib/icons";
   import { prefs } from "../lib/prefs.svelte";
   import { app, hasEtherm, openEtherm, openLocal, openSftp, openTerminal } from "../lib/state.svelte";
@@ -34,9 +35,13 @@
     const q = query.toLowerCase();
     const has = (...xs: string[]) => !q || xs.some((x) => x.toLowerCase().includes(q));
     return [
-      // Primero Etherm, la terminal nativa, en una pestaña con la shell que elija Etherm.
-      ...(etherm && has("Etherm", "native terminal", "local") ? [{ kind: "etherm" as const }] : []),
-      ...shells.filter((sh) => has(sh.label, sh.id, "local")).map((shell) => ({ kind: "local" as const, shell })),
+      // Primero la predeterminada. Sin elegir, Etherm: la terminal nativa, en una pestaña con la
+      // shell que elija Etherm.
+      ...localRows(shells.map((sh) => sh.id), etherm, prefs.term.defaultTerm).flatMap((id): Item[] => {
+        if (id === ETHERM) return has("Etherm", "native terminal", "local") ? [{ kind: "etherm" }] : [];
+        const shell = shells.find((sh) => sh.id === id)!;
+        return has(shell.label, shell.id, "local") ? [{ kind: "local", shell }] : [];
+      }),
       ...(app.snap?.hosts ?? [])
         .filter((h) => has(h.name, h.hostname, ...(h.alt_addrs ?? []), h.serial?.port ?? "", h.group ?? "", h.description, ...h.tags))
         .map((host) => ({ kind: "host" as const, host })),
