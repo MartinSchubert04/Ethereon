@@ -48,6 +48,11 @@ export function drop(key: number, l: Live) {
  *  terminal sin pisar la que espera ser adoptada en otro lado. */
 const parkedByKey = new Map<number, Live>();
 
+/** Los paneles de Etherm que otro componente va a tomar en este mismo cambio: el que se desmonta no los
+ *  cierra. No alcanza con `moving`: al desmontarse, Svelte da los valores de antes del cambio, y la
+ *  shell del panel que quedaba solo en un mosaico se cerraba. */
+export const staying = new Set<number>();
+
 /** El panel `key` se va a desmontar y otro va a tomar su terminal. Si nadie la toma en unos
  *  segundos (algo fallo), se cierra para no dejar sesiones colgadas. */
 export function park(key: number): boolean {

@@ -8,6 +8,7 @@
   import { app, closeMember, closeTab, leaving, toast, type TermTab } from "../lib/state.svelte";
   import { closeLeaf } from "../lib/tiles.svelte";
   import { cwdWatcher } from "../lib/cwd";
+  import { staying } from "../lib/live";
   import { claim, close, forget, hereAlready, rectOf, release } from "../lib/etherm.svelte";
 
   let { tab, active, bare = false, shown = active }: { tab: TermTab; active: boolean; bare?: boolean; shown?: boolean } = $props();
@@ -173,7 +174,7 @@
     if (!id || !owner) return;
     // Se esta mudando (a otra pestaña, panel o ventana): el panel espera a quien lo tome.
     const m = me();
-    release(id, owner, !!m.moving || (m.sid != null && leaving.has(m.sid)));
+    release(id, owner, staying.delete(id) || !!m.moving || (m.sid != null && leaving.has(m.sid)));
   });
 </script>
 

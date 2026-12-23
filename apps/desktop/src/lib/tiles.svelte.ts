@@ -6,7 +6,7 @@
 // (term_detach) y el panel nuevo lo toma (term_attach), igual que entre ventanas. La terminal
 // que ya estaba en la pestaña conserva su clave, asi no se vuelve a montar.
 import { api } from "./api";
-import { park } from "./live";
+import { park, staying } from "./live";
 import { app, closeTerminal, leaving, lockedWarn, newKey, openApprovals, toast, type TermTab } from "./state.svelte";
 
 export type Side = "left" | "right" | "top" | "bottom";
@@ -259,7 +259,7 @@ function forget(t: TermTab, key: number) {
 function untile(t: TermTab, m: TermTab) {
   if (m.key !== t.key) {
     // Etherm: la pestaña toma su panel (eid, abajo); el bloque de `m` lo suelta al irse.
-    if (m.engine === "etherm") m.moving = true;
+    if (m.engine === "etherm") m.eid != null && staying.add(m.eid);
     else if (!m.approvals && park(m.key)) t.adopt = m.key;
     // Todavia no montada: lo que iba a tomar el panel lo toma la pestaña.
     else [t.adopt, t.attach, t.size] = [m.adopt, m.attach, m.size];
