@@ -1242,7 +1242,7 @@ impl Recipe {
     /// Lo arma en otro hilo mientras se crea la ventana (o la pestaña).
     pub fn start(self: &Arc<Self>, cols: u16, rows: u16) -> super::Pending {
         let r = self.clone();
-        super::Pending(std::thread::Builder::new().name("cover".into()).spawn(move || r.build(cols, rows)).ok())
+        super::Pending::build(move || r.build(cols, rows))
     }
 }
 
@@ -1263,7 +1263,7 @@ pub fn recipe(cfg: &Config, look: &Look, shell: &crate::pty::Shell, cwd: Option<
 pub fn start(cfg: &Config, look: &Look, shell: &crate::pty::Shell, cwd: Option<&Path>, cols: u16, rows: u16) -> super::Pending {
     match recipe(cfg, look, shell, cwd) {
         Some(r) => r.start(cols, rows),
-        None => super::Pending(None),
+        None => super::Pending::NONE,
     }
 }
 

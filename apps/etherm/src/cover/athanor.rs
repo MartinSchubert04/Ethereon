@@ -696,11 +696,36 @@ pub fn start_dir(shell: &crate::pty::Shell, cwd: Option<PathBuf>) -> Option<Path
 }
 
 /// El cover que se esta armando en otro hilo.
-pub struct Pending(pub(super) Option<std::thread::JoinHandle<Option<Vec<u8>>>>);
+pub struct Pending(Option<std::sync::mpsc::Receiver<Option<Vec<u8>>>>);
+
+/// El cover no estuvo a tiempo.
+#[derive(Debug, PartialEq)]
+pub struct Late;
 
 impl Pending {
+    pub const NONE: Pending = Pending(None);
+
+    pub fn build(f: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) -> Pending {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let run = move || {
+            let _ = tx.send(f());
+        };
+        Pending(std::thread::Builder::new().name("cover".into()).spawn(run).ok().map(|_| rx))
+    }
+
     pub fn wait(self) -> Option<Vec<u8>> {
-        self.0?.join().ok()?
+        self.0?.recv().ok()?
+    }
+
+    /// Como `wait`, pero hasta `max`. Si el hilo que lo arma se cayo, no hay cover y no se espera.
+    pub fn wait_for(self, max: std::time::Duration) -> Result<Option<Vec<u8>>, Late> {
+        use std::sync::mpsc::RecvTimeoutError::*;
+        let Some(rx) = self.0 else { return Ok(None) };
+        match rx.recv_timeout(max) {
+            Ok(b) => Ok(b),
+            Err(Disconnected) => Ok(None),
+            Err(Timeout) => Err(Late),
+        }
     }
 }
 

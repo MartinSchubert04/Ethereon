@@ -292,11 +292,30 @@ pub struct Pre {
     pub again: Box<dyn Fn(u16, u16) -> Option<Vec<u8>> + Send>,
 }
 
+/// Cuanto espera la shell por el cover. Uno normal tarda milisegundos; uno que se quedo esperando algo
+/// (un disco de red que no contesta, un dato del sistema que no llega) no puede dejar la pestaña sin shell.
+const COVER_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Pre {
     /// El cover de `recipe`, que ya se empezo a armar (`pending`) para el tamaño de la pestaña.
     pub fn new(recipe: &Arc<crate::cover::fetch::Recipe>, pending: crate::cover::Pending) -> Pre {
         let r = recipe.clone();
-        Pre { first: Box::new(move || pending.wait()), again: Box::new(move |c, w| r.build(c, w)) }
+        Pre::within(pending, COVER_MAX, move |c, w| r.build(c, w))
+    }
+
+    /// Si `pending` no esta en `max`, la pestaña arranca sin cover (y no se arma otra vez: se
+    /// quedaria esperando lo mismo).
+    fn within(pending: crate::cover::Pending, max: std::time::Duration, build: impl Fn(u16, u16) -> Option<Vec<u8>> + Send + 'static) -> Pre {
+        let late = Arc::new(AtomicBool::new(false));
+        let gave_up = late.clone();
+        let first = move || {
+            pending.wait_for(max).unwrap_or_else(|_| {
+                late.store(true, Ordering::Release);
+                crate::events::note(&format!("cover: not ready after {} s, the shell started without it", max.as_secs()));
+                None
+            })
+        };
+        Pre { first: Box::new(first), again: Box::new(move |c, r| if gave_up.load(Ordering::Acquire) { None } else { build(c, r) }) }
     }
 }
 
@@ -685,6 +704,28 @@ mod pre_tests {
         let e = emu(120, 40);
         let (_g, bytes, _) = fit_pre(&e, pre("first"), (120, 40));
         assert_eq!(bytes.unwrap(), b"first");
+    }
+
+    /// Un cover que no termina de armarse no deja a la pestaña sin shell, y no se vuelve a pedir aunque
+    /// la grilla haya cambiado. Uno que se cae armandose no hace esperar.
+    #[test]
+    fn a_cover_that_never_ends_is_left_out() {
+        use crate::cover::Pending;
+        use std::time::{Duration, Instant};
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let stuck = Pending::build(move || {
+            let _ = held.recv();
+            None
+        });
+        let e = emu(60, 40);
+        let (_g, bytes, _) = fit_pre(&e, Pre::within(stuck, Duration::from_millis(50), |_, _| panic!("asked again")), (120, 40));
+        assert_eq!(bytes, None);
+        drop(hold);
+        let began = Instant::now();
+        let dead = Pending::build(|| panic!("test: the cover thread dies"));
+        assert_eq!(dead.wait_for(Duration::from_secs(20)), Ok(None));
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert_eq!(Pending::build(|| Some(b"x".to_vec())).wait_for(Duration::from_secs(20)), Ok(Some(b"x".to_vec())));
     }
 
     /// Armado para otro tamaño igual (la grilla cambio muchas veces): entra entero y se corta en el

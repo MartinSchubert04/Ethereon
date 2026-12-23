@@ -85,6 +85,7 @@ What it records:
 | `graphics device lost: Present 0x..., reason 0x...` | the GPU device was removed or reset (TDR, driver update). Etherm makes a new one and draws again |
 | `graphics device back: the window draws again` | one per tab or window, after the line above |
 | `overlay <design>: was on when the graphics device hung` | Etherm's own drawing hung the GPU. After two, that design's overlay stays off until Etherm restarts |
+| `cover: not ready after 5 s, the shell started without it` | building the cover got stuck (a network drive, a system query). That tab has no cover |
 | `shader warm-up: N shader(s) compiled in the background in S s` | the background pass (`cover/warm.rs`) compiled N shaders that were not in the cache. Not logged when everything was already there |
 
 A tab whose overlay is missing tries again by itself while the cover is on screen: GPU failures
