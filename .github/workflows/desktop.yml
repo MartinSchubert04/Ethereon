@@ -1,6 +1,6 @@
-name: Escritorio
+name: Ethereon
 
-# - En cada push y PR que toque algo de escritorio: tests de Rust, chequeo de tipos y las pruebas
+# - En cada push y PR que toque algo de Ethereon: tests de Rust, chequeo de tipos y las pruebas
 #   de aceptacion (contra contenedores SSH de verdad, en Linux: ahi hay Docker).
 # - Al etiquetar vX.Y.Z: lo mismo, y si todo pasa compila el instalador de Windows, lo firma y lo publica en el
 #   Release de esa version junto con latest.json (lo que consultan las apps instaladas).
