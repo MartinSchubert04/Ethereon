@@ -936,12 +936,17 @@ fn bounds(id: u64, rect: Rect) -> Result<(), String> {
     .flatten()
     .ok_or_else(|| format!("no pane {id}"))?;
     let Some(hwnd) = hwnd_of(id) else { return Ok(()) };
+    // Los hijos no reciben WM_DPICHANGED: la escala se mira con cada cambio, antes de mover el panel,
+    // asi la grilla se acomoda una vez, con la fuente y el tamaño nuevos.
+    let scaled = with_pane(id, |a| a.embed_scale()) == Some(true);
     unsafe {
         let _ = SetWindowPos(hwnd, None, rect.x, rect.y, rect.w.max(1), rect.h.max(1), SWP_NOZORDER | SWP_NOACTIVATE);
     }
     apply_region(hwnd, rect, &holes);
-    // Los hijos no reciben WM_DPICHANGED: la escala se mira con cada cambio.
-    with_pane(id, |a| a.embed_dpi());
+    if scaled {
+        // Con el mismo tamaño en pixeles no hubo WM_SIZE.
+        with_pane(id, |a| a.on_size());
+    }
     Ok(())
 }
 
@@ -1430,15 +1435,24 @@ impl App {
 
     /// La escala del monitor de la ventana de Ethereon (un hijo no recibe WM_DPICHANGED).
     pub(crate) fn embed_dpi(&mut self) {
+        if self.embed_scale() {
+            self.on_size();
+        }
+    }
+
+    /// Toma la escala de la ventana de arriba y su fuente, sin acomodar la grilla. Devuelve si cambio.
+    fn embed_scale(&mut self) -> bool {
         if self.embed.as_ref().is_none_or(|e| e.orphan) {
-            return;
+            return false;
         }
         let d = unsafe { crate::window_dpi(self.hwnd) };
-        if d != self.dpi {
-            self.dpi = d;
-            self.interval = crate::refresh_interval(self.hwnd);
-            self.set_font();
+        if d == self.dpi {
+            return false;
         }
+        self.dpi = d;
+        self.interval = crate::refresh_interval(self.hwnd);
+        let s = crate::scaled(&self.style, self.zoom);
+        self.renderer.set_font(&s, d).is_ok()
     }
 
     /// La carpeta de la shell cambio: `cwd`.

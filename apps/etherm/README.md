@@ -787,7 +787,7 @@ and `focus` does nothing unless Ethereon's window is the active window of the in
 share with it (`SetFocus` would activate it otherwise).
 Panes present without waiting for vblank (DWM still composes once per refresh), so several panes
 drawing in the same tick do not wait for each other. DPI follows the parent window: checked on
-every `bounds`, `reparent`, `WM_DPICHANGED_AFTERPARENT` and every 250 ms.
+every `bounds` (before moving the pane, so the grid reflows once), `reparent` and every 250 ms.
 
 Test without Ethereon (two plain test windows at the bottom of the z-order, captures with
 `PrintWindow` as PNG and an event log in the folder):

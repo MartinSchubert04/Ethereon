@@ -725,16 +725,20 @@ impl App {
     }
 
     fn on_size(&mut self) {
+        if self.take_size() {
+            self.fit_grid();
+            self.render();
+        }
+    }
+
+    /// El renderer al tamaño que tiene la ventana ahora.
+    fn take_size(&mut self) -> bool {
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
         let (w, h) = ((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32);
-        if self.renderer.resize(w, h).is_err() {
-            return;
-        }
-        self.fit_grid();
-        self.render();
+        self.renderer.resize(w, h).is_ok()
     }
 
     /// Columnas y filas que entran en el panel; si cambian, las grillas y las ConPTY de todas las
@@ -2068,6 +2072,9 @@ impl App {
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, suggested.left, suggested.top, suggested.right - suggested.left, suggested.bottom - suggested.top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        // Primero el tamaño y despues la fuente: al reves la grilla se acomoda dos veces (la fuente nueva
+        // en el tamaño viejo), y con cada una la shell y lo que corre adentro vuelven a dibujar todo.
+        self.take_size();
         self.set_font();
         self.on_size();
     }
@@ -2504,7 +2511,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             Some(())
         }
         // Un panel de embed: la ventana de Ethereon cambio de monitor.
-        WM_DPICHANGED_AFTERPARENT_ => with_app_for(hwnd, |a| a.embed_dpi()),
+        // El `bounds` con el tamaño nuevo esta por llegar: la escala se toma con el, y la grilla se acomoda
+        // una vez sola. Si no llega, la toma TIMER_TICK (250 ms).
+        WM_DPICHANGED_AFTERPARENT_ => Some(()),
         _ => None,
     };
     if handled.is_some() {
