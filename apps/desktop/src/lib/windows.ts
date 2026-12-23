@@ -7,6 +7,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { claimPanes } from "./adopt";
 import { api, type EthermAlive } from "./api";
 import { app, closeTerminal, leaving, newKey, toast, type TermTab, type View } from "./state.svelte";
 import { drop, remap, type Tile } from "./tiles.svelte";
@@ -268,15 +269,7 @@ export async function restoreSession() {
   const parts = (await invoke<Part[] | null>("session_take").catch(() => null)) ?? [];
   // Los paneles de Etherm que siguieron andando: los de la sesion vuelven a su pestaña.
   const alive = await api.ethermAdopted().catch(() => [] as EthermAlive[]);
-  const ids = new Set(alive.map((a) => a.id));
-  const used = new Set<number>();
-  const keep = (m: Moved) => {
-    // Un panel que ya no esta (o que otra pestaña ya tomo) no se toma: se abre uno nuevo.
-    if (m.eid != null && (!ids.has(m.eid) || used.has(m.eid))) m.eid = undefined;
-    if (m.eid != null) used.add(m.eid);
-    m.members?.forEach(keep);
-  };
-  for (const p of parts) p.tabs.forEach(keep);
+  const used = claimPanes(parts.flatMap((p) => p.tabs), new Set(alive.map((a) => a.id)));
   // Los que no estaban en la sesion (el vault estaba bloqueado al actualizar), en pestañas nuevas.
   const loose = alive.filter((a) => !used.has(a.id));
   if (!parts.length && !loose.length) return;
