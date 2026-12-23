@@ -46,6 +46,13 @@
     return s < 60 ? `${s - (s % 5)}s ago` : `${Math.floor(s / 60)}m ago`;
   };
 
+  /** Las ventanas que siguen abiertas, con los minutos que les quedan (redondeado arriba). */
+  const windows = $derived(
+    app.inspectWindows
+      .map((w) => ({ host: w.host, left: Math.ceil((Date.parse(w.until) - now) / 60000) }))
+      .filter((w) => w.left > 0),
+  );
+
   // Lo que se acaba de mover (se fue el de arriba, aparecio un aviso) no responde por un momento: el
   // clic era para otra cosa (lib/settle.ts). `above` es lo que hay arriba de la lista.
   const quiet = new Map<number, number>();
@@ -74,12 +81,6 @@
     e.preventDefault();
     allowInspect(a);
   }
-  /** Las ventanas que siguen abiertas, con los minutos que les quedan (redondeado arriba). */
-  const windows = $derived(
-    app.inspectWindows
-      .map((w) => ({ host: w.host, left: Math.ceil((Date.parse(w.until) - now) / 60000) }))
-      .filter((w) => w.left > 0),
-  );
   // Los hosts donde la ventana sirve de algo: los que estan en modo Approval (propio o del grupo).
   const modeOf = (h: Host) => (h.policy ?? app.snap?.groups.find((g) => g.name === h.group)?.policy)?.mode ?? "approval";
   const askHosts = $derived((app.snap?.hosts ?? []).filter((h) => modeOf(h) === "approval").map((h) => h.name));
