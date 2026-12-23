@@ -1,4 +1,4 @@
-// El arbol del mapa de red: `node --test apps/desktop/tests/nettree.test.mjs` (Node 22.18 o mas,
+// El arbol del mapa de red: `node --test apps/ethereon/tests/nettree.test.mjs` (Node 22.18 o mas,
 // que lee TypeScript solo).
 import test from "node:test";
 import assert from "node:assert/strict";

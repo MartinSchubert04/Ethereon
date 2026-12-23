@@ -1,4 +1,4 @@
-// La terminal predeterminada: `npm test` en apps/desktop.
+// La terminal predeterminada: `npm test` en apps/ethereon.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { defaultTerm, localRows } from "../src/lib/defaultterm.ts";

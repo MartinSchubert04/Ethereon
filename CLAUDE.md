@@ -19,7 +19,7 @@ handing it a credential. Tauri 2 + Svelte 5, with the broker in a separate Rust 
 ```powershell
 npm run dev     # the app with live reload
 npm run check   # svelte-check
-npm test -w @ethereon/desktop   # tests of apps/desktop/src/lib
+npm test -w @ethereon/app   # tests of apps/ethereon/src/lib
 cargo test      # core and app tests
 cargo test -p etherm   # Etherm's (not in the root `cargo test`)
 npm run bump 3.23.0          # new Ethereon version, everywhere it lives
@@ -30,7 +30,7 @@ Before calling a change done, with no errors or warnings:
 
 - Rust in `crates/` or `src-tauri/`: `cargo test`.
 - `apps/etherm/`: `cargo test -p etherm`.
-- The interface: `npm run check` and `npm test -w @ethereon/desktop`.
+- The interface: `npm run check` and `npm test -w @ethereon/app`.
 - `ssh`, `broker`, `policy`, `mcp`, `transfer` or `remote`: also the acceptance tests (see README).
 
 A security hole that is still open never goes to GitHub as a test: the repo is public. It lives in
@@ -85,10 +85,10 @@ crates/ethereon-core/src/   broker without a UI
   transfer.rs             agent files over SFTP (`download` / `upload`): paths, content, local files
   links.rs                folder copies that meet links: a loop ends, a broken one doesn't stop the rest
 crates/ethereon-core/tests/ acceptance tests and the test SSH containers
-apps/desktop/src-tauri/   tray, window, UI commands (commands.rs), terminal (SSH, serial and local), files.rs (SFTP),
+apps/ethereon/src-tauri/  tray, window, UI commands (commands.rs), terminal (SSH, serial and local), files.rs (SFTP),
                           owner.rs (which window owns each session), logfile.rs (`ethereon.log`),
                           hotkey.rs (global hotkey), conpty/ (Windows Terminal's ConPTY, see its README)
-apps/desktop/src/         UI: views/ (one per section), components/, lib/, styles/
+apps/ethereon/src/        UI: views/ (one per section), components/, lib/, styles/
 apps/etherm/               Etherm: native terminal (Win32 + ConPTY + Direct3D 11), see its README; build with
                           `cargo build -p etherm` (not in the root `cargo test`)
 ```

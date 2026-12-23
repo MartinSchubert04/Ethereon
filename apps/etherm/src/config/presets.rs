@@ -8,7 +8,7 @@
 //! cover (`cover::fetch::chosen`):
 //!
 //! - athanor: `ethereon`, la terminal de Ethereon con su tema neovim (`[data-theme="neovim"]` en
-//!   `apps/desktop/src/styles/themes.css` y las opciones de xterm de `TermPane.svelte`): sus colores
+//!   `apps/ethereon/src/styles/themes.css` y las opciones de xterm de `TermPane.svelte`): sus colores
 //!   y sus 16 ANSI, JetBrains Mono de 14 px CSS con Symbols Nerd Font Mono para los iconos (las dos
 //!   adentro del exe), con suavizado, celdas medidas como xterm.js en el navegador, bloques y lineas
 //!   de caja dibujados a mano. La paleta de athanor (`palettes.json`) sigue mandando en lo que la

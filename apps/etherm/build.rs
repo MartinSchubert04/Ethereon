@@ -1,6 +1,6 @@
 // Icono y manifiesto (escala por monitor, UTF-8) dentro del exe, los shaders ya compilados (asi
 // Etherm no llama a D3DCompile al arrancar, ~35 ms) y la ConPTY de Windows Terminal al lado del
-// exe: el ConPTY de Windows descarta Sixel (ver apps/desktop/src-tauri/conpty).
+// exe: el ConPTY de Windows descarta Sixel (ver apps/ethereon/src-tauri/conpty).
 use std::path::PathBuf;
 
 fn main() {
@@ -16,7 +16,7 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     // OUT_DIR = target/<perfil>/build/etherm-<hash>/out
     let Some(dir) = out.ancestors().nth(3) else { return };
-    let src = manifest_dir().join("../desktop/src-tauri/conpty");
+    let src = manifest_dir().join("../ethereon/src-tauri/conpty");
     for f in ["conpty.dll", "OpenConsole.exe"] {
         let (from, to) = (src.join(f), dir.join(f));
         println!("cargo:rerun-if-changed={}", from.display());

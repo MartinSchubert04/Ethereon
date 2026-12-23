@@ -20,7 +20,7 @@ on:
     branches: [main]
     tags: ['v*']
     paths:
-      - 'apps/desktop/**'
+      - 'apps/ethereon/**'
       - 'crates/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -30,7 +30,7 @@ on:
       - '.github/scripts/release.sh'
   pull_request:
     paths:
-      - 'apps/desktop/**'
+      - 'apps/ethereon/**'
       - 'crates/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -100,10 +100,10 @@ jobs:
       - run: npm ci
 
       - name: Chequeo de tipos
-        run: npm run check -w @ethereon/desktop
+        run: npm run check -w @ethereon/app
 
       - name: Tests de la interfaz
-        run: npm test -w @ethereon/desktop
+        run: npm test -w @ethereon/app
 
       - name: Tests de Rust
         run: cargo test -p ethereon -p ethereon-core
@@ -115,7 +115,7 @@ jobs:
 
       - name: Calentar cache de release
         if: github.ref == 'refs/heads/main'
-        working-directory: apps/desktop
+        working-directory: apps/ethereon
         run: |
           cargo build -p etherm --release
           npx tauri build --no-bundle
@@ -140,7 +140,7 @@ jobs:
       - name: Instalador
         if: steps.version.outputs.version
         shell: bash
-        working-directory: apps/desktop
+        working-directory: apps/ethereon
         env:
           # Clave privada de las actualizaciones (Settings > Secrets > Actions). Sin ella
           # el instalador sale igual, pero las apps instaladas no se pueden actualizar solas.

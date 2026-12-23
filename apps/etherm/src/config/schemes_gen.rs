@@ -1,5 +1,5 @@
 // GENERADO por apps/etherm/scripts/gen-schemes.py: no editar a mano.
-// Fuentes: apps/desktop/scripts/termschemes.json y ~/.config/athanor/palettes.json.
+// Fuentes: apps/ethereon/scripts/termschemes.json y ~/.config/athanor/palettes.json.
 
 use super::schemes::Builtin;
 

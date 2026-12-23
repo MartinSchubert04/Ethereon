@@ -1,7 +1,7 @@
 # Interface debug mode
 
 A panel to see what's going on with tabs and terminals when something looks wrong and can't be
-reproduced in a regular browser (WebView2 issues). It lives in `apps/desktop/src/lib/debug.svelte.ts`
+reproduced in a regular browser (WebView2 issues). It lives in `apps/ethereon/src/lib/debug.svelte.ts`
 and only shows up with `npm run dev` (or in the installed app with `localStorage["ethereon.debug"] = "1"`).
 In a release it does nothing.
 

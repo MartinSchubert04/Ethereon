@@ -15,13 +15,13 @@ const json = new RegExp(`^(  "version": ")${V}`, "gm");
 
 const PLACES = {
   ethereon: [
-    ["apps/desktop/package.json", json],
-    ["apps/desktop/src-tauri/tauri.conf.json", json],
-    ["apps/desktop/src-tauri/Cargo.toml", cargo],
+    ["apps/ethereon/package.json", json],
+    ["apps/ethereon/src-tauri/tauri.conf.json", json],
+    ["apps/ethereon/src-tauri/Cargo.toml", cargo],
     ["crates/ethereon-core/Cargo.toml", cargo],
     ["Cargo.lock", lock("ethereon")],
     ["Cargo.lock", lock("ethereon-core")],
-    ["package-lock.json", new RegExp(String.raw`("name": "@ethereon/desktop",\s*"version": ")${V}`, "g")],
+    ["package-lock.json", new RegExp(String.raw`("name": "@ethereon/app",\s*"version": ")${V}`, "g")],
   ],
   etherm: [
     ["apps/etherm/Cargo.toml", cargo],

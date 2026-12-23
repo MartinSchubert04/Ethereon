@@ -106,8 +106,8 @@ The token is shown only once; Ethereon stores only its hash. It can be revoked i
 | Folder | What it is |
 |---|---|
 | `crates/ethereon-core/` | The broker, without a UI: vault, SSH, rules, masking, audit and MCP server. It's what will run on its own on a server in stage 3 |
-| `apps/desktop/src-tauri/` | The app (Rust, Tauri 2): hosts the broker, the tray and the terminal |
-| `apps/desktop/src/` | The interface (Svelte 5). Closing the window destroys the entire WebView |
+| `apps/ethereon/src-tauri/` | The app (Rust, Tauri 2): hosts the broker, the tray and the terminal |
+| `apps/ethereon/src/` | The interface (Svelte 5). Closing the window destroys the entire WebView |
 | `docs/PLAN.md` | Stages, what's missing and why each thing was chosen |
 | `docs/spec.md` | The original spec |
 | `docs/SHORTCUTS.md` | All keyboard shortcuts and conveniences (terminal, SFTP, forms) |

@@ -1,5 +1,5 @@
 ; Lo que comparten el instalador de Etherm (etherm.nsi) y el de Ethereon, que trae etherm.exe al
-; lado de ethereon.exe (apps/desktop/src-tauri/nsis/hooks.nsh): como reemplazar los archivos de Etherm
+; lado de ethereon.exe (apps/ethereon/src-tauri/nsis/hooks.nsh): como reemplazar los archivos de Etherm
 ; con un Etherm abierto desde esa carpeta, el repuesto (`etherm --resident`) y su arranque con Windows.
 ;
 ; Archivos en uso: cada ventana de Etherm bloquea etherm.exe, conpty.dll y OpenConsole.exe (una

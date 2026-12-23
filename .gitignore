@@ -4,4 +4,4 @@ target/
 .claude/worktrees/
 # Pruebas de agujeros de seguridad que pueden seguir abiertos (el repo es publico).
 crates/ethereon-core/tests/local_*.rs
-apps/desktop/src-tauri/gen/
+apps/ethereon/src-tauri/gen/

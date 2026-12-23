@@ -16,7 +16,7 @@ pending approvals, agent access), not in decoration.
 
 ## 2. Colors and roles
 
-All colors are variables in `apps/desktop/src/styles/themes.css`.
+All colors are variables in `apps/ethereon/src/styles/themes.css`.
 
 Each theme also has an opacity (Settings → Appearance, 30–100 %, each theme remembers its own).
 Below 100 % the window is frosted glass: the desktop shows through behind it, blurred (Windows
@@ -42,7 +42,7 @@ over `--bg` at 97 %, so its text never mixes with what's behind. `--float` only 
 Terminal colors can be set separately from the theme (Settings → Terminal → Colors, like in
 Termius): a scheme overrides `--term-bg`, `--term-fg`, `--term-cursor`, `--term-selection`,
 `--term-selection-fg` and `--term-ansi` with a style on `<html>`. They're in
-`apps/desktop/scripts/termschemes.json` (each with its source), which generates `lib/termschemes.ts`.
+`apps/ethereon/scripts/termschemes.json` (each with its source), which generates `lib/termschemes.ts`.
 "Theme colors" (empty) keeps the theme's.
 
 Each host can have its own (edit host → Terminal colors, `term_scheme` in the vault). They're
@@ -51,7 +51,7 @@ in a tiled layout each terminal has its host's colors, with its frame, and the r
 
 Syntax highlighting (off by default; per tab with right click, or for every terminal in Settings → Terminal) colors IPs, MACs, interfaces, up / down, errors, prompts and config lines with the scheme's ANSI colors (bright ones on a dark background), painted over the text with xterm decorations (`lib/highlight.ts`): the data and what gets copied stay plain. Profiles: network gear (serial hosts, and hosts with a switch / router / AP / firewall icon or tag), Linux and Windows; an SSH host without hints gets Linux + network.
 
-Each theme has palettes (Settings → Palette). They're defined in `apps/desktop/scripts/palettes.py`, which
+Each theme has palettes (Settings → Palette). They're defined in `apps/ethereon/scripts/palettes.py`, which
 generates `styles/palettes.css` and `lib/palettes.gen.ts`; each theme remembers its own.
 
 | Theme | Palettes |

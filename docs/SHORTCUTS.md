@@ -170,7 +170,7 @@ browser.
   (`WT_SESSION`, `NO_COLOR`…) and identify themselves as `TERM_PROGRAM=Ethereon`, so the
   PowerShell profile knows where it is.
 - They show Sixel images (`chafa -f sixel`, `img2sixel`…). For that Ethereon uses Windows
-  Terminal's ConPTY (`apps/desktop/src-tauri/conpty`): Windows' own discards images. By
+  Terminal's ConPTY (`apps/ethereon/src-tauri/conpty`): Windows' own discards images. By
   default it scales them like Windows Terminal (10×20 pixels per cell), so what was designed for Windows
   Terminal looks the same; it can be changed in **Settings → Terminal**.
   The Sixel decoder is WebAssembly: the CSP in `tauri.conf.json` needs `'wasm-unsafe-eval'`
@@ -182,7 +182,7 @@ browser.
   Git Bash, whichever are installed), with your profile, oh-my-posh included.
 - Block and box-drawing characters (`█ ▀ ▄ ─ │`), and also the sextants and octants used by
   `chafa` and MOTDs with images, are drawn pixel-exact, with no stripes between rows or glyphs from another
-  font. The sextant and octant table comes from `apps/desktop/scripts/legacy_glyphs.py`.
+  font. The sextant and octant table comes from `apps/ethereon/scripts/legacy_glyphs.py`.
 
 ## Files (SFTP)
 

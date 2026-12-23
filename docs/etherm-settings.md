@@ -318,7 +318,7 @@ Built-in catalog (no file, compiled in, zero parse at startup):
 | `ethereon-neovim` | today's default (`config::neovim()`); `selection = #4C4C4C` as computed there |
 | `dark-plus` | today's illusi0n / no-athanor scheme |
 | `athanor:srcery`, `athanor:umber`, `athanor:cinnabar`, `athanor:vellum`, `athanor:orpiment` | read live from `~/.config/athanor/palettes.json` (cursor = `active`, selection = `dim`, as today), so `theme umber` keeps working |
-| 51 schemes of Ethereon's `apps/desktop/scripts/termschemes.json` (Termius set, Kanagawa, Rosé Pine, Everforest, Catppuccin ×4, Tokyo Night ×3, Gruvbox, Nord, Dracula, Solarized, One Half, GitHub, Campbell, Nightfox, …) | generated into `src/config/schemes_gen.rs` by `apps/etherm/scripts/gen-schemes.py` (same source list, so Ethereon and Etherm match) |
+| 51 schemes of Ethereon's `apps/ethereon/scripts/termschemes.json` (Termius set, Kanagawa, Rosé Pine, Everforest, Catppuccin ×4, Tokyo Night ×3, Gruvbox, Nord, Dracula, Solarized, One Half, GitHub, Campbell, Nightfox, …) | generated into `src/config/schemes_gen.rs` by `apps/etherm/scripts/gen-schemes.py` (same source list, so Ethereon and Etherm match) |
 
 Importers (`config/import.rs`, M3), each a pure function `&str -> Result<Scheme>` with fixtures:
 WT `schemes[]` JSON (serde_json, already a dep), iTerm2 `.itermcolors` plist (tiny XML scan, float

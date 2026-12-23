@@ -25,7 +25,7 @@ Two downloads, both on the [Releases](https://github.com/MartinSchubert04/Ethere
 
 What both installers do with an Etherm that is running from the folder they update
 (`installer/etherm-common.nsh`, used by `installer/etherm.nsi` and by Ethereon's
-`apps/desktop/src-tauri/nsis/hooks.nsh`):
+`apps/ethereon/src-tauri/nsis/hooks.nsh`):
 
 - Open windows keep running: Windows lets a running exe or a loaded DLL be renamed, so the files in
   use become `<file>.<n>.old`, the new ones are written, and the next install or the uninstall deletes
@@ -220,7 +220,7 @@ over it:
 With the `athanor` preset:
 
 - **athanor theme**: the terminal looks like Ethereon's with its Neovim theme
-  (`[data-theme="neovim"]` in `apps/desktop/src/styles/themes.css`, xterm.js options in
+  (`[data-theme="neovim"]` in `apps/ethereon/src/styles/themes.css`, xterm.js options in
   `TermPane.svelte`): background `#0c0c0c`, text `#d4d4d4`, cursor `#d0d0d0`, its 16 ANSI colors,
   block cursor, JetBrains Mono at 14 CSS px (scaled by the monitor's DPI) with Symbols Nerd Font Mono
   for icons (only in Ethereon's unicode-range), then Consolas and Windows' fallback (❯ comes from
@@ -233,7 +233,7 @@ With the `athanor` preset:
 - **illusi0n theme, or no athanor files**: Dark+ and Hack Nerd Font Mono.
 
 The fonts are embedded in the exe (JetBrains Mono latin and latin-ext, regular and bold, as woff2 from
-`@fontsource/jetbrains-mono`, OFL; Symbols Nerd Font Mono from `apps/desktop/src/fonts`, MIT), so
+`@fontsource/jetbrains-mono`, OFL; Symbols Nerd Font Mono from `apps/ethereon/src/fonts`, MIT), so
 nothing has to be installed. Loading them costs about 3.5 ms (once per renderer: 2 ms unpacking the
 four woff2, 1 ms building the collections; Symbols Nerd Font Mono is read in place, not copied).
 
@@ -855,7 +855,7 @@ at most once per monitor refresh while output streams (a high-resolution waitabl
 keystroke echo is drawn immediately.
 
 `build.rs` embeds the icon and manifest and copies Windows Terminal's ConPTY (`conpty.dll`,
-`OpenConsole.exe`, from `apps/desktop/src-tauri/conpty`) next to the exe: Windows' own ConPTY drops Sixel.
+`OpenConsole.exe`, from `apps/ethereon/src-tauri/conpty`) next to the exe: Windows' own ConPTY drops Sixel.
 
 ## Debugging
 

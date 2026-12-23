@@ -1,4 +1,4 @@
-// Que comandos se guardan para las sugerencias: `npm test` en apps/desktop.
+// Que comandos se guardan para las sugerencias: `npm test` en apps/ethereon.
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
 

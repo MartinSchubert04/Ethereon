@@ -599,7 +599,7 @@ pub(crate) fn renew(r: &mut Renderer, hwnd: HWND, style: &config::Style, dpi: u3
     with_host(|h| r.renew(base_alive(h, style, dpi, cfg)?, hwnd, style, dpi)).unwrap_or_else(|| Err(windows::core::Error::empty()))
 }
 
-/// Mismo mapeo que `shell_args` de Ethereon (apps/desktop/src-tauri/src/etherm.rs).
+/// Mismo mapeo que `shell_args` de Ethereon (apps/ethereon/src-tauri/src/etherm.rs).
 fn shell_args(shell: Option<&str>) -> Vec<String> {
     match shell {
         None | Some("") | Some("pwsh") | Some("default") => vec![],

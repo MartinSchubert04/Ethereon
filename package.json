@@ -4,10 +4,10 @@
   "type": "module",
   "workspaces": ["apps/*"],
   "scripts": {
-    "dev": "npm run tauri -w @ethereon/desktop -- dev",
-    "build": "npm run tauri -w @ethereon/desktop -- build",
+    "dev": "npm run tauri -w @ethereon/app -- dev",
+    "build": "npm run tauri -w @ethereon/app -- build",
     "check": "npm run check --workspaces --if-present",
     "bump": "node scripts/bump.mjs",
-    "tauri": "npm run tauri -w @ethereon/desktop --"
+    "tauri": "npm run tauri -w @ethereon/app --"
   }
 }

@@ -88,7 +88,7 @@ to the installed version, and an adopted host quits when its last pane closes. I
 back with their shells. Only Etherm tabs are covered: Ethereon's own xterm tabs and SSH sessions are
 still restored as before (reconnected, with the old text).
 
-Shell ids map like `apps/desktop/src-tauri/src/etherm.rs::shell_args` (powershell, cmd, wsl, gitbash,
+Shell ids map like `apps/ethereon/src-tauri/src/etherm.rs::shell_args` (powershell, cmd, wsl, gitbash,
 pwsh/null = default). If the host process dies, Ethereon shows each pane's "process ended" state with a
 Reopen button (like a dropped connection) and restarts the host on demand.
 

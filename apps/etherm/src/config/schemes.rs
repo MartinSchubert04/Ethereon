@@ -4,7 +4,7 @@
 //!
 //! Ids: `etherm-modern` (el de fabrica), `ethereon-neovim` (la terminal de Ethereon con su tema
 //! neovim), `dark-plus`, los 51 de Ethereon (`schemes_gen.rs`, generado por `scripts/gen-schemes.py` desde
-//! `apps/desktop/scripts/termschemes.json`), `athanor:<paleta>` y el nombre de un archivo de
+//! `apps/ethereon/scripts/termschemes.json`), `athanor:<paleta>` y el nombre de un archivo de
 //! `schemes/`.
 //!
 //! Colores en las opciones (`ColorRef`): `#rrggbb`, `#rrggbbaa` o una referencia al esquema

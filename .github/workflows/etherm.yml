@@ -19,7 +19,7 @@ on:
     tags: ['etherm-v*']
     paths:
       - 'apps/etherm/**'
-      - 'apps/desktop/src-tauri/conpty/**'
+      - 'apps/ethereon/src-tauri/conpty/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/etherm.yml'
@@ -27,7 +27,7 @@ on:
   pull_request:
     paths:
       - 'apps/etherm/**'
-      - 'apps/desktop/src-tauri/conpty/**'
+      - 'apps/ethereon/src-tauri/conpty/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/etherm.yml'
@@ -90,8 +90,8 @@ jobs:
         run: |
           $V = '${{ steps.version.outputs.version }}'
           $D = (New-Item -ItemType Directory -Force dist\Etherm).FullName
-          Copy-Item target\release\etherm.exe, apps\desktop\src-tauri\conpty\conpty.dll, apps\desktop\src-tauri\conpty\OpenConsole.exe $D
-          Copy-Item apps\desktop\src-tauri\conpty\LICENSE "$D\conpty-LICENSE.txt"
+          Copy-Item target\release\etherm.exe, apps\ethereon\src-tauri\conpty\conpty.dll, apps\ethereon\src-tauri\conpty\OpenConsole.exe $D
+          Copy-Item apps\ethereon\src-tauri\conpty\LICENSE "$D\conpty-LICENSE.txt"
 
           # makensis: el de la imagen si esta, si no NSIS de Chocolatey.
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source

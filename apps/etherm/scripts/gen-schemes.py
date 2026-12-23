@@ -1,6 +1,6 @@
 """Genera src/config/schemes_gen.rs: los esquemas de colores que vienen adentro de Etherm.
 
-- Los de Ethereon (apps/desktop/scripts/termschemes.json, la misma lista de Settings -> Terminal ->
+- Los de Ethereon (apps/ethereon/scripts/termschemes.json, la misma lista de Settings -> Terminal ->
   Colors), asi Ethereon y Etherm tienen los mismos.
 - Una copia de las paletas de athanor (~/.config/athanor/palettes.json): Etherm las lee en vivo
   (`athanor:<nombre>`); la copia solo se usa si ese archivo no esta.
@@ -21,7 +21,7 @@ import sys
 import unicodedata
 
 here = pathlib.Path(__file__).resolve().parent
-src = here.parent.parent / "desktop" / "scripts" / "termschemes.json"
+src = here.parent.parent / "ethereon" / "scripts" / "termschemes.json"
 out = here.parent / "src" / "config" / "schemes_gen.rs"
 athanor = pathlib.Path.home() / ".config" / "athanor" / "palettes.json"
 if "--athanor" in sys.argv:
@@ -97,7 +97,7 @@ else:
 
 text = (
     "// GENERADO por apps/etherm/scripts/gen-schemes.py: no editar a mano.\n"
-    "// Fuentes: apps/desktop/scripts/termschemes.json y ~/.config/athanor/palettes.json.\n\n"
+    "// Fuentes: apps/ethereon/scripts/termschemes.json y ~/.config/athanor/palettes.json.\n\n"
     "use super::schemes::Builtin;\n\n"
     "/// Los esquemas de la terminal de Ethereon (Settings -> Terminal -> Colors).\n"
     "pub static TERMSCHEMES: &[Builtin] = &[\n" + "\n".join(lines) + "\n];\n\n"

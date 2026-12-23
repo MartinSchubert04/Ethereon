@@ -1589,7 +1589,7 @@ unsafe fn make_image_atlas(device: &ID3D11Device) -> Result<ImageAtlas> {
 // que usa Ethereon) para los iconos. Asi Etherm se ve igual aunque no esten instaladas.
 const JBM: [&[u8]; 2] = [include_bytes!("../fonts/JetBrainsMono-Regular-latin.woff2"), include_bytes!("../fonts/JetBrainsMono-Bold-latin.woff2")];
 const JBM_EXT: [&[u8]; 2] = [include_bytes!("../fonts/JetBrainsMono-Regular-latin-ext.woff2"), include_bytes!("../fonts/JetBrainsMono-Bold-latin-ext.woff2")];
-const SYMBOLS: &[u8] = include_bytes!("../../desktop/src/fonts/SymbolsNerdFontMono-Regular.ttf");
+const SYMBOLS: &[u8] = include_bytes!("../../ethereon/src/fonts/SymbolsNerdFontMono-Regular.ttf");
 
 #[derive(Clone)]
 struct Embedded {

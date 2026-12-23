@@ -1,4 +1,4 @@
-// Los dialogos de a uno: `npm test` en apps/desktop.
+// Los dialogos de a uno: `npm test` en apps/ethereon.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Turns } from "../src/lib/turns.ts";
