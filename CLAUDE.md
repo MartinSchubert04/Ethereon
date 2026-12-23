@@ -20,16 +20,24 @@ handing it a credential. Tauri 2 + Svelte 5, with the broker in a separate Rust 
 npm run dev     # the app with live reload
 npm run check   # svelte-check
 npm test -w @ethereon/desktop   # tests of apps/desktop/src/lib
-cargo test      # core tests
+cargo test      # core and app tests
+cargo test -p etherm   # Etherm's (not in the root `cargo test`)
+npm run bump 3.23.0          # new Ethereon version, everywhere it lives
+npm run bump etherm 0.23.0   # new Etherm version
 ```
 
-Before calling a change done: `cargo test` and `npm run check` with no errors or warnings. If the
-change touches `ssh`, `broker`, `policy` or `mcp`, also the acceptance tests (see README).
+Before calling a change done, with no errors or warnings:
+
+- Rust in `crates/` or `src-tauri/`: `cargo test`.
+- `apps/etherm/`: `cargo test -p etherm`.
+- The interface: `npm run check` and `npm test -w @ethereon/desktop`.
+- `ssh`, `broker`, `policy`, `mcp`, `transfer` or `remote`: also the acceptance tests (see README).
 
 ## Versions: commit, tag and push
 
 Every finished fix or feature (tests and check green) gets published without waiting to be asked:
-bump the version, commit, tag, and push `main` and the tag.
+bump the version, commit, tag, and push `main` and the tag. Several fixes done in one go (a review, a
+batch) go out in one release, not one each: every release is an update the installed apps download.
 
 - **One commit per fix or improvement**, each with its test and working on its own, so any of them can
   be undone with `git revert`. The release commit (`vX.Y.Z`) comes last and only bumps the version.
@@ -40,13 +48,15 @@ bump the version, commit, tag, and push `main` and the tag.
     breaking anything.
   - `X.0.0` (major): breaks something that already exists (the vault format without a migration, the
     MCP API, removing a feature). Ask before bumping it.
-- **Where the version lives** (all five the same): `apps/desktop/package.json`,
-  `apps/desktop/src-tauri/tauri.conf.json`, `apps/desktop/src-tauri/Cargo.toml`,
-  `crates/ethereon-core/Cargo.toml`, and the `ethereon` / `ethereon-core` entries in
-  `Cargo.lock` and `@ethereon/desktop` in `package-lock.json` (careful with blind replacing:
-  other dependencies may have the same number).
+- **Bumping**: `npm run bump X.Y.Z` writes it in the seven places where it lives (listed in
+  `scripts/bump.mjs`) and changes nothing if one doesn't match. Not by hand.
+- **Etherm has its own version** (`npm run bump etherm X.Y.Z`, tag `etherm-vX.Y.Z`), and Ethereon
+  carries it in its installer: a change in `apps/etherm` needs both releases, Etherm's commit and tag
+  first. Etherm's never becomes GitHub's "latest": the installed apps look for their update there.
 - **Commit**: `vX.Y.Z: <summary>` and in the body one line per change, in Spanish, ending
   with the version (see `git log`). Tag `vX.Y.Z` on that commit.
+- **After pushing**, wait for the runs to finish: the release exists only if CI passes, and `latest` must
+  be the new `vX.Y.Z`.
 - Changes that are neither a fix nor a feature (docs, this file) are committed and pushed without a tag.
 
 ## Structure
@@ -99,6 +109,6 @@ apps/etherm/               Etherm: native terminal (Win32 + ConPTY + Direct3D 11
   - In a worktree (`.claude/worktrees/`) build with `CARGO_TARGET_DIR` pointing to the `target/`
     of the main repo (`$env:CARGO_TARGET_DIR="<repo>\target"`), don't create a new one. When the
     task is done, `git worktree remove` the worktree.
-  - When done testing a task that compiled (before the push that publishes it), `cargo clean`
-    in `target/`: it goes down to 0. Rebuilding takes a few minutes, but the disk doesn't fill up.
-    First, close the test instance running from there (Windows won't let you delete its .exe).
+  - Before the push that publishes a task that compiled, look at the size of `target/`: over 40 GB,
+    `cargo clean`. Under that, leave it: a full batch of work takes about 18 GB, and starting from 0
+    costs minutes of compiling every time. First, close the test instance running from there (Windows won't let you delete its .exe).
