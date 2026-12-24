@@ -1306,6 +1306,11 @@ pub struct OverlayLayer {
     pub pause: bool,
     /// Escucha lo que suena en la PC (audio.rs).
     pub audio: bool,
+    /// Ve quienes estan conectados (people.rs).
+    pub people: bool,
+    /// Cuadros por segundo mientras pasa algo que se mira de cerca: el mouse que se mueve encima,
+    /// alguien que llega o se va (0: los de siempre).
+    pub active: u16,
 }
 
 /// Los shaders de `overlay`: un objeto o una lista (cada uno ve lo que dejo el anterior).
@@ -1338,15 +1343,22 @@ pub fn overlays(d: &Design) -> (Vec<OverlayLayer>, Vec<Issue>) {
         let pause = o.one_of("unfocused", &["run", "pause"]) == "pause";
         let on = o.flag("on", true);
         let audio = o.flag("audio", false);
+        let people = o.flag("people", false);
+        let active = o.int("active", 0, 0, 60) as u16;
         // El que pregunta por ETHERM_AUDIO ya sabe que puede no haber.
         if let (Ok(c), false) = (&code, audio) {
             if !c.text.contains("ETHERM_AUDIO") && c.uses(&["Audio", "Beat", "Spectrum", "Wave", "spectrum_at", "wave_at"]) {
                 o.issue("shader", "it uses sound, but without \"audio\": true it hears nothing", false);
             }
         }
+        if let (Ok(c), false) = (&code, people) {
+            if !c.text.contains("ETHERM_PEOPLE") && c.uses(&["People", "PeopleName", "Online", "person_letter"]) {
+                o.issue("shader", "it draws people, but without \"people\": true it sees nobody", false);
+            }
+        }
         o.done();
         match code {
-            Ok(code) if on => out.push(OverlayLayer { code, files: found.into_iter().take(fx::MAX_IMAGES).collect(), fps, state, pause, audio }),
+            Ok(code) if on => out.push(OverlayLayer { code, files: found.into_iter().take(fx::MAX_IMAGES).collect(), fps, state, pause, audio, people, active }),
             Ok(_) => {}
             Err(e) => o.issue("shader", e, true),
         }
@@ -1363,7 +1375,7 @@ pub fn overlays(d: &Design) -> (Vec<OverlayLayer>, Vec<Issue>) {
 pub fn post_layer(p: &Post) -> OverlayLayer {
     let code = Code { name: "render.hlsl".into(), text: fx::RENDER.into(), params: p.params() };
     // Sin cuadros propios: va al ritmo de las de arriba.
-    OverlayLayer { code, files: Vec::new(), fps: 1, state: 1, pause: false, audio: false }
+    OverlayLayer { code, files: Vec::new(), fps: 1, state: 1, pause: false, audio: false, people: false, active: 0 }
 }
 
 #[cfg(test)]

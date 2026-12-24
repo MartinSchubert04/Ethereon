@@ -37,6 +37,7 @@ use super::audio::{self, Ear, Tap};
 use super::design::{self, Design, OverlayLayer};
 use super::fx::{self, Globals};
 use super::media;
+use super::people;
 use super::shader_cache::Ctx;
 use super::style::Img;
 use crate::config::schema::Auto;
@@ -236,6 +237,8 @@ struct Res {
     fps: u16,
     pause: bool,
     audio: bool,
+    people: bool,
+    active: u16,
 }
 
 // Direct3D 11 deja crear y usar shaders y texturas desde cualquier hilo (el dispositivo no se crea
@@ -278,6 +281,8 @@ unsafe fn upload(dev: &ID3D11Device, built: &[Built]) -> Result<Vec<Res>> {
                 fps: b.layer.fps,
                 pause: b.layer.pause,
                 audio: b.layer.audio,
+                people: b.layer.people,
+                active: b.layer.active,
             })
         })
         .collect()
@@ -492,6 +497,8 @@ struct Pass {
     fps: u16,
     pause: bool,
     audio: bool,
+    people: bool,
+    active: u16,
 }
 
 struct Target {
@@ -559,11 +566,13 @@ struct Lane {
 impl Lane {
     /// Cuanto falta para su proximo cuadro (negativo: ya toca) y cada cuanto le toca. None: no hay
     /// nada puesto, o esta en pausa sin el foco.
-    fn wait(&self, now: f64, focused: bool) -> Option<(f64, f64)> {
+    /// `lively`: pasa algo que se mira de cerca (`Overlay::lively`): los cuadros de `active`. `rest`:
+    /// los que dibujan gente se quedan quietos (`Overlay::rests`).
+    fn wait(&self, now: f64, focused: bool, lively: bool, rest: bool) -> Option<(f64, f64)> {
         let g = self.gpu.as_ref()?;
         // Mientras aparece (`FADE`) sigue aunque pida pausa sin el foco: si no, quedaba quieto en el
         // primer cuadro de la mezcla, la terminal sola sin el dibujo.
-        let fps = g.passes.iter().filter(|p| focused || !p.pause || g.fade.is_some()).map(|p| p.fps).max()?;
+        let fps = g.passes.iter().filter(|p| g.fade.is_some() || ((focused || !p.pause) && !(rest && p.people))).map(|p| if lively { p.fps.max(p.active) } else { p.fps }).max()?;
         // Mientras aparece, a 60 cuadros aunque el shader pida menos.
         let fps = if g.fade.is_some() { fps.max(60) } else { fps };
         let every = 1.0 / fps.max(1) as f64;
@@ -623,6 +632,8 @@ pub struct Overlay {
     born: Instant,
     /// Un reloj a mano (`--check-design`).
     pub clock: Option<f64>,
+    /// Con el reloj a mano, cuanta gente inventada hay (people.rs).
+    pub crowd: usize,
     cell: [f32; 2],
     scale: f32,
     cursor: [f32; 4],
@@ -646,6 +657,8 @@ pub struct Overlay {
     pub focused: bool,
     /// Windows dijo que la ventana no se ve (tapada entera, pantalla bloqueada).
     pub hidden: bool,
+    /// Ahorro de bateria o escritorio remoto (`os::resting`).
+    pub resting: bool,
     /// El overlay del cover es el del diseño del cover (`with_cover`): el que dibuja su arte sobre las
     /// celdas marca. Con otro (o ninguno) las marcas no se pintan (`draws_art`).
     pub art: bool,
@@ -664,6 +677,7 @@ impl Default for Overlay {
             kept: false,
             born: Instant::now(),
             clock: None,
+            crowd: 1,
             cell: [0.0; 2],
             scale: 1.0,
             cursor: [0.0; 4],
@@ -683,6 +697,7 @@ impl Default for Overlay {
             ear: Ear::default(),
             focused: true,
             hidden: false,
+            resting: false,
             art: false,
         }
     }
@@ -691,6 +706,22 @@ impl Default for Overlay {
 impl Overlay {
     fn now(&self) -> f64 {
         self.clock.unwrap_or_else(|| self.born.elapsed().as_secs_f64())
+    }
+
+    /// Pasa algo que se mira de cerca: el mouse se mueve encima, o alguien llego o se fue.
+    fn lively(&self, now: f64) -> bool {
+        now - self.mouse_at < 1.5 || people::news()
+    }
+
+    /// Con el overlay `i` no hace falta moverse: se ahorra bateria, se mira por escritorio remoto, o es
+    /// el arte del cover y el cover no esta en pantalla.
+    fn rests(&self, i: usize) -> bool {
+        self.clock.is_none() && (self.resting || (i == Which::Cover as usize && self.cover.mine && !self.cover.place.on))
+    }
+
+    /// Corre un comando.
+    pub fn busy(&self) -> bool {
+        self.busy
     }
 
     fn lane(&mut self, w: Which) -> &mut Lane {
@@ -873,6 +904,8 @@ impl Overlay {
                 fps: r.fps,
                 pause: r.pause,
                 audio: r.audio,
+                people: r.people,
+                active: r.active,
             });
         }
         let mut globals = Globals::new(pal);
@@ -975,7 +1008,8 @@ impl Overlay {
     /// estan en pausa.
     pub fn due(&self) -> Option<Duration> {
         let now = self.now();
-        let left = self.lanes.iter().filter_map(|l| l.wait(now, self.focused)).map(|w| w.0).min_by(f64::total_cmp)?;
+        let lively = self.lively(now);
+        let left = self.lanes.iter().enumerate().filter_map(|(i, l)| l.wait(now, self.focused, lively, self.rests(i))).map(|w| w.0).min_by(f64::total_cmp)?;
         if self.hidden {
             return Some(Duration::from_millis(500));
         }
@@ -1053,6 +1087,11 @@ impl Overlay {
             (Some(t), true) => Some(*self.ear.listen(t, now)),
             (None, true) => Some(*self.ear.pretend(now)),
         };
+        let folk = self.lanes.iter().filter_map(|l| l.gpu.as_ref()).any(|g| g.passes.iter().any(|p| p.people)).then(|| match self.clock {
+            Some(t) => people::pretend(self.crowd, t),
+            None => people::now(self.busy),
+        });
+        let lively = self.lively(now);
         ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
         ctx.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx.IASetInputLayout(None);
@@ -1060,7 +1099,7 @@ impl Overlay {
         let mut below = false;
         for (n, &i) in on.iter().enumerate() {
             let last = n + 1 == on.len();
-            let due = self.lanes[i].wait(now, self.focused).is_some_and(|(left, every)| left <= every * EARLY);
+            let due = self.lanes[i].wait(now, self.focused, lively, self.rests(i)).is_some_and(|(left, every)| left <= every * EARLY);
             let s = step(fresh, due, below, last, self.kept);
             if s == Step::Skip {
                 continue;
@@ -1068,7 +1107,7 @@ impl Overlay {
             below = true;
             let from = if n == 0 { 0 } else { self.keep.unwrap_or(0) };
             let to = if last { None } else { self.keep };
-            self.lane_run(ctx, vs, i, s == Step::Run, now, heard.as_ref(), (from, to), back);
+            self.lane_run(ctx, vs, i, s == Step::Run, now, (heard.as_ref(), folk.as_ref()), (from, to), back);
             if !last {
                 self.kept = true;
             }
@@ -1078,7 +1117,7 @@ impl Overlay {
     /// Las capas del overlay `i`, de `targets[from]` a `targets[to]` (None: a `back`). `live`: con su
     /// reloj andando; si no, quieto como quedo (ver `Step::Hold`).
     #[allow(clippy::too_many_arguments)]
-    unsafe fn lane_run(&mut self, ctx: &ID3D11DeviceContext, vs: &ID3D11VertexShader, i: usize, live: bool, now: f64, heard: Option<&audio::Heard>, (from, to): (usize, Option<usize>), back: &ID3D11RenderTargetView) {
+    unsafe fn lane_run(&mut self, ctx: &ID3D11DeviceContext, vs: &ID3D11VertexShader, i: usize, live: bool, now: f64, (heard, folk): (Option<&audio::Heard>, Option<&people::Folk>), (from, to): (usize, Option<usize>), back: &ID3D11RenderTargetView) {
         let cursor = [self.cursor, self.cursor_prev];
         let since = [(now - self.cursor_at) as f32, (now - self.key_at) as f32];
         let mouse = [self.mouse[0], self.mouse[1], (now - self.mouse_at) as f32, self.mouse_down as u32 as f32];
@@ -1114,6 +1153,9 @@ impl Overlay {
             u.tell_time();
             if let (Some(h), true) = (heard, g.passes.iter().any(|p| p.audio)) {
                 u.hear(h);
+            }
+            if let (Some(f), true) = (folk, g.passes.iter().any(|p| p.people)) {
+                u.meet(f);
             }
             l.last = now;
             l.frame = l.frame.wrapping_add(1);
@@ -1406,6 +1448,34 @@ mod tests {
         o.lanes[0].gpu.as_mut().unwrap().fade = None;
         assert!(o.due().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un cover con gente se queda quieto con ahorro de bateria, por escritorio remoto y con el cover fuera de la
+    /// pantalla; un overlay sin gente sigue como siempre. Con el mouse encima, va a `active`.
+    #[test]
+    fn people_rest_when_nobody_can_enjoy_it() {
+        let (dev, pal) = (warp(), pal());
+        for (json, people) in [(r#"{"shader": "a.hlsl", "people": true, "fps": 10, "active": 40}"#, true), (r#"{"shader": "a.hlsl", "fps": 10}"#, false)] {
+            let dir = folder(if people { "people" } else { "no-people" }, json);
+            let (d, _) = Design::load_mode(&dir, &pal, "").unwrap();
+            let mut o = Overlay::default();
+            o.install(&dev, Which::Cover, &build(&d).unwrap(), &pal).unwrap();
+            o.lanes[0].gpu.as_mut().unwrap().fade = None;
+            assert!(o.due().is_some());
+            o.resting = true;
+            assert_eq!(o.due().is_none(), people);
+            o.resting = false;
+            let mut seen = super::super::place::Shown { mine: true, ..Default::default() };
+            o.place_cover(seen);
+            assert_eq!(o.due().is_none(), people, "el cover se fue hacia arriba");
+            seen.place.on = true;
+            o.place_cover(seen);
+            assert!(o.due().is_some());
+            let every = |o: &Overlay| o.lanes[0].wait(o.now(), true, o.lively(o.now()), false).unwrap().1;
+            o.mouse(1, 1, None);
+            assert_eq!(every(&o), if people { 1.0 / 40.0 } else { 0.1 });
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Los modos de render son del diseño del cover: uno puesto solo como overlay (o como el vivo) no

@@ -98,6 +98,9 @@ struct Args {
     live: String,
     /// Lineas de salida despues del prompt.
     output: u16,
+    /// Cuantos hay conectados, inventados (people.rs), y donde esta el mouse (en pixeles).
+    people: usize,
+    mouse: Option<(i32, i32)>,
     cols: u16,
     rows: u16,
     at: Vec<f64>,
@@ -105,8 +108,8 @@ struct Args {
 }
 
 fn parse(args: &[String]) -> std::result::Result<Args, String> {
-    const USE: &str = "etherm --check-design <name or folder> [--render mode] [--live design] [--output lines] [--size 164x46] [--at 0,14.5,15.5] [--out folder]";
-    let mut a = Args { design: String::new(), render: String::new(), live: String::new(), output: 0, cols: 164, rows: 46, at: vec![0.0], out: None };
+    const USE: &str = "etherm --check-design <name or folder> [--render mode] [--live design] [--output lines] [--people 1..24] [--mouse x,y] [--size 164x46] [--at 0,14.5,15.5] [--out folder]";
+    let mut a = Args { design: String::new(), render: String::new(), live: String::new(), output: 0, people: 1, mouse: None, cols: 164, rows: 46, at: vec![0.0], out: None };
     let mut it = args.iter();
     while let Some(x) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{x} needs a value.\n{USE}"));
@@ -124,6 +127,14 @@ fn parse(args: &[String]) -> std::result::Result<Args, String> {
             "--out" => a.out = Some(PathBuf::from(val()?)),
             "--render" => a.render = val()?.trim().to_lowercase(),
             "--live" => a.live = val()?.trim().to_string(),
+            "--people" => {
+                let v = val()?;
+                a.people = v.parse().ok().filter(|n| (1..=super::people::SLOTS).contains(n)).ok_or_else(|| format!("--people {v}: from 1 to {}", super::people::SLOTS))?;
+            }
+            "--mouse" => {
+                let v = val()?;
+                a.mouse = Some(v.split_once(',').and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?))).ok_or_else(|| format!("--mouse {v}: pixels, like 400,300"))?);
+            }
             "--output" => {
                 let v = val()?;
                 a.output = v.parse().ok().filter(|n| *n <= 1000).ok_or_else(|| format!("--output {v}: lines, from 0 to 1000"))?;
@@ -268,6 +279,7 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
     let (w, h) = (a.cols as u32 * m.cell_w + pad * 2, a.rows as u32 * m.cell_h + pad * 2);
     r.canvas(w, h).map_err(gpu)?;
     r.over.clock = Some(0.0);
+    r.over.crowd = a.people;
     r.over.install(&r.device.clone(), overlay::Which::Cover, &built, pal).map_err(gpu)?;
     // Su overlay es el del diseño: dibuja el arte sobre las marcas.
     r.over.art = true;
@@ -327,6 +339,9 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
         };
         r.place_over(&consts, 1.0, emu.cover_shift);
         r.place_cover(&consts, emu.cover_place(), true);
+        if let Some((x, y)) = a.mouse {
+            r.over.mouse(x, y, None);
+        }
         // El overlay, cuadro por cuadro hasta ese segundo (lo que recuerda depende de eso).
         if t - clock > JUMP {
             clock = t - RUN_UP;
@@ -353,7 +368,8 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
             // El nombre de la carpeta del vivo (se pudo pedir con su ruta).
             let live = design::find(&a.live).and_then(|d| d.file_name().map(|n| format!("+{}", n.to_string_lossy()))).unwrap_or_default();
             let lines = if a.output == 0 { String::new() } else { format!("-output{}", a.output) };
-            let path = out.join(format!("{}{mode}{live}{lines}-{t:.2}s.png", dir.file_name().unwrap_or_default().to_string_lossy()));
+            let folk = if a.people > 1 { format!("-people{}", a.people) } else { String::new() };
+            let path = out.join(format!("{}{mode}{live}{folk}{lines}-{t:.2}s.png", dir.file_name().unwrap_or_default().to_string_lossy()));
             let img = r.read_back().map_err(gpu)?;
             save_png(&path, &img).map_err(|e| format!("{}: {}", path.display(), e.message()))?;
             let _ = writeln!(log, "picture {}", path.display());
@@ -380,6 +396,14 @@ fn check(a: &Args, cfg: &Config, look: &Style, log: &mut String) -> std::result:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_pretend_people() {
+        let p = |s: &str| parse(&s.split(' ').map(str::to_string).collect::<Vec<_>>());
+        let a = p("x --people 10 --mouse 400,-3").unwrap();
+        assert_eq!((a.people, a.mouse), (10, Some((400, -3))));
+        assert!(p("x --people 0").is_err() && p("x --people 25").is_err() && p("x --mouse 4").is_err());
+    }
 
     #[test]
     fn reads_its_options() {

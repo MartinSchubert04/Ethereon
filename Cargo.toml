@@ -1,8 +1,8 @@
 # Workspace: el nucleo (broker sin interfaz) y la app de escritorio.
 [workspace]
 resolver = "2"
-members = ["crates/ethereon-core", "apps/ethereon/src-tauri", "apps/etherm"]
-# Etherm (terminal nativa) no entra en `cargo test` de la raiz: se compila con `-p etherm`.
+members = ["crates/ethereon-core", "apps/ethereon/src-tauri", "apps/etherm", "services/online"]
+# Etherm (terminal nativa) y el servicio de los covers online (services/online) no entran en `cargo test` de la raiz: se compilan con `-p etherm` y `-p etherm-online`.
 default-members = ["crates/ethereon-core", "apps/ethereon/src-tauri"]
 
 [profile.release]

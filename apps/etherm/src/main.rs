@@ -35,6 +35,7 @@ mod input;
 mod keys;
 mod links;
 mod marks;
+mod online;
 mod os;
 mod overlay;
 mod palette;
@@ -1625,6 +1626,7 @@ impl App {
             TIMER_TICK => {
                 self.sync_focus();
                 self.sync_covered();
+                self.sync_online();
                 // Si avisaron durante un movimiento o cambio de tamaño (WM_GPU_READY lo deja).
                 self.try_gpu();
                 // Un panel no recibe WM_DPICHANGED: se mira aca (y con cada `bounds`).
@@ -2042,9 +2044,20 @@ impl App {
         self.render();
     }
 
+    /// Los covers online: la config y si aca corre algo (online/link.rs). El repuesto oculto y un panel sin
+    /// ventana no cuentan: ahi no hay nadie.
+    fn sync_online(&mut self) {
+        if self.spare.is_some() || self.embed.as_ref().is_some_and(|e| e.orphan) {
+            return;
+        }
+        online::link::sync(&self.cfg.online, self.renderer.over.busy());
+        self.online_status();
+    }
+
     /// Si la tapa entera otra ventana (un juego en pantalla completa): el overlay para y, al
     /// destaparse, sigue desde donde va su reloj.
     fn sync_covered(&mut self) {
+        self.renderer.over.resting = os::resting();
         let covered = self.embed.as_ref().is_none_or(|e| !e.orphan) && os::covered(self.hwnd);
         if covered != self.covered {
             self.covered = covered;
@@ -2654,6 +2667,12 @@ fn run() -> Result<(), String> {
     }
     // etherm [shell] [--cwd carpeta]
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // --online: el proceso que tiene la conexion con los demas (online/host.rs), sin ventana. Antes que
+    // todo lo demas: no abre shells ni la placa de video.
+    if args.first().is_some_and(|a| a == "--online") {
+        online::run();
+        return Ok(());
+    }
     // --embed <hwnd>: paneles adentro de Ethereon, manejados por stdin / stdout (embed.rs).
     if let Some(i) = args.iter().position(|a| a == "--embed") {
         let parent = args.get(i + 1).and_then(|h| h.parse::<u64>().ok()).ok_or("--embed needs the parent window (a number).")?;

@@ -1,0 +1,20 @@
+[package]
+name = "etherm-online"
+version = "0.1.0"
+description = "El servicio de los covers online de Etherm: quien esta conectado, para un grupo de amigos. Sin base de datos y sin nada de lo que hacen en la terminal."
+edition = "2021"
+publish = false
+
+[lib]
+name = "etherm_online"
+path = "src/lib.rs"
+
+[[bin]]
+name = "etherm-online"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Sin TLS: el camino lo cifra Tailscale.
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }

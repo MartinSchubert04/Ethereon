@@ -129,6 +129,7 @@ pub struct Config {
     pub cover_info: cover::CoverInfo,
     pub cover_modules: cover::CoverModules,
     pub live: cover::Live,
+    pub online: sections::online::Online,
 }
 
 /// La carpeta de la config: `ETHERM_CONFIG_DIR` (las pruebas nunca tocan la del usuario) o

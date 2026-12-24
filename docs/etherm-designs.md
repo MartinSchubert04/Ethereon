@@ -34,7 +34,7 @@ sprites, living in the terminal ([below](#a-mascot-without-writing-a-shader)).
 
 ```powershell
 etherm --check-design <name or folder> --size 164x46 --at 0,14.5,15.5,40 --out C:\some\folder [--render hd]
-  [--live <name>] [--output <lines>]
+  [--live <name>] [--output <lines>] [--people <n>] [--mouse <x,y>]
 ```
 
 `--render` checks and draws one mode ([Render modes](#render-modes)); the pictures take its name. Without it, the
@@ -45,6 +45,9 @@ default mode is drawn and the others are read too: their problems end in `(rende
 `<design>+<live>-<t>s.png`. `--output <lines>` writes that many lines of a listing after the prompt, as a command
 would, followed by a new prompt: with more lines than the cover leaves free, the cover scrolls away and the
 picture shows what stays (the live overlay, or the cover's overlay over plain output).
+
+`--people <n>` (1 to 24) makes up a group for overlays with [people](#people): the last one arrives at second 2
+and, with more than three, another leaves at second 9. `--mouse <x,y>` leaves the mouse there, in pixels.
 
 It prints every problem of the JSON and the shaders with its place (`cover.layers[3].color`,
 `cat.hlsl(41,12)`), draws the terminal at each second of `--at` with the real renderer (cover, a prompt
@@ -215,7 +218,9 @@ of integers that starts at 0 every frame) and `Next` (`state` float4s that last)
 ```
 
 A list of them is applied in order, each over the previous one. `"unfocused": "pause"` freezes it without the
-focus; `"on": false` turns one off; `"audio": true` lets it hear the PC ([Sound](#sound)).
+focus; `"on": false` turns one off; `"audio": true` lets it hear the PC ([Sound](#sound)); `"people": true` lets it
+see who is online ([People](#people)); `"active": 30` is its frame rate while the mouse moves over the window or
+someone arrives or leaves.
 
 ```hlsl
 float4 overlay(float2 px) {          // every pixel of the window, premultiplied
@@ -440,6 +445,21 @@ float4 overlay(float2 px) {          // the border breathes with the bass
 `--check-design` plays a pretend song (120 beats per minute) to these overlays, without making a sound. The images
 of the cover do not hear: their frames are made ahead of time. A shader that should also work before Etherm 0.12
 can ask `#ifdef ETHERM_AUDIO`.
+
+### People
+
+With `"people": true` the shader sees who is [online](etherm-online.md), up to 24 people. Without friends connected
+there is one person, the user.
+
+| | |
+|---|---|
+| `Online` | How many there are, the user's slot, the connection (0 off, 1 no answer, 2 connected) |
+| `People[i]` | Slot `i`: look (0 to 5, which figure each one is is up to the design; -1 for an empty slot), state (0 here, 1 busy, 2 away), seconds since they arrived, seconds since they left (-1 while they are there; the slot empties at 8) |
+| `person_letter(i, n)` | Letter `n` (0 to 15) of their nickname in ASCII, 0 after the last one |
+
+An overlay with people rests (no frames of its own) in battery saver and over remote desktop. `#ifdef
+ETHERM_PEOPLE` tells an Etherm that has this from an older one. The example is
+[campfire](https://github.com/MartinSchubert04/dotfiles/tree/main/etherm/designs/campfire).
 
 ### A mascot without writing a shader
 

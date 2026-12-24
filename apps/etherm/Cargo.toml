@@ -16,6 +16,8 @@ serde = { version = "1", features = ["derive"] }
 # preserve_order: el prompt de oh-my-posh (shell/prompt.rs) se reescribe con las claves en su orden.
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+# Los covers con gente (online/): los mensajes, y su WebSocket.
+etherm-online = { path = "../../services/online" }
 # etherm.toml: `toml` lee (rapido, con posiciones), `toml_edit` escribe sin tocar los comentarios.
 toml = "1.1"
 toml_edit = "0.25"

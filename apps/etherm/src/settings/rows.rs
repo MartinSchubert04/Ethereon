@@ -704,6 +704,9 @@ pub fn build(section: Section, query: &str, cfg: &Config, keymap: &keys::Keymap,
         if matches!(section, Section::Prompt | Section::PsReadLine) {
             hook_row(shell, &mut out);
         }
+        if section == Section::Online {
+            out.push(Row::new(RowKind::Note, crate::online::link::status(&cfg.online), "", 0));
+        }
         for s in settings_of(section) {
             rows_of(s, cfg, keymap, open, shell, &mut out);
         }

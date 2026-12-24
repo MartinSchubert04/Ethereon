@@ -44,11 +44,18 @@ cbuffer Globals : register(b0) {
     uint CoverCol;        // columna de las marcas (lo que se corrio el cover para quedar centrado)
     uint CoverMine;       // 1 si el overlay es el del diseño del cover (`Grid.x` va corrido igual)
     uint2 CoverSpare;
+    // Overlay con "people": true, quienes estan (cover/people.rs); sin eso, todo 0.
+    uint4 Online;         // cuantos hay, mi lugar, la conexion (0 apagada, 1 sin respuesta, 2 anda), libre
+    float4 People[24];    // aspecto (-1: lugar vacio), estado (0 presente, 1 ocupado, 2 ausente),
+                          // segundos desde que llego, segundos desde que se fue (-1: esta)
+    uint4 PeopleName[24]; // el apodo: 16 letras ASCII (0: no hay mas), person_letter
 };
 // Para un shader que tambien quiera andar en un Etherm de antes: #ifdef ETHERM_AUDIO.
 #define ETHERM_AUDIO 1
 // Lo mismo para los Cover* de arriba: #ifdef ETHERM_COVER.
 #define ETHERM_COVER 1
+// Y para People: #ifdef ETHERM_PEOPLE.
+#define ETHERM_PEOPLE 1
 
 // Imagenes sin premultiplicar. En una transicion: 0 la que se va, 1 la que llega.
 Texture2DArray<float4> Images : register(t0);
@@ -125,6 +132,9 @@ float wave_at(float t) {
     uint i = uint(x), j = min(i + 1, 255);
     return lerp(Wave[i >> 2][i & 3], Wave[j >> 2][j & 3], x - i);
 }
+
+// La letra `n` (0 a 15) del apodo de quien esta en el lugar `i`; 0 si no hay.
+uint person_letter(uint i, uint n) { return n > 15 ? 0 : (PeopleName[i][n >> 2] >> ((n & 3) * 8)) & 0xff; }
 
 // La terminal en ese pixel.
 float4 term(float2 px) { return Screen.Load(int3(clamp(px, 0, Size - 1), 0)); }

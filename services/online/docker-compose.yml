@@ -1,0 +1,34 @@
+# El servicio de los covers online en el server: publica solo 127.0.0.1:7740; afuera se llega por la tailnet con
+# `tailscale serve` (deploy.sh). Ver README.md.
+name: etherm-online
+
+services:
+  online:
+    build:
+      context: ../..
+      dockerfile: services/online/Dockerfile
+    image: etherm-online:latest
+    container_name: etherm-online
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # Opcional, en services/online/.env (fuera de git): ONLINE_CODE=...
+      ONLINE_CODE: ${ONLINE_CODE:-}
+    ports:
+      - "127.0.0.1:7740:7740"
+    mem_limit: 64m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "/etherm-online", "--health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "2"

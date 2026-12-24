@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::athanor::{self, Now};
 use super::audio;
+use super::people;
 use super::style::Img;
 use crate::config::Palette;
 
@@ -71,6 +72,10 @@ pub struct Globals {
     pub cover_col: u32,
     pub cover_mine: u32,
     pub cover_spare: [u32; 2],
+    /// Quienes estan conectados (people.rs); sin `"people": true`, todo en cero.
+    pub online: [u32; 4],
+    pub people: [[f32; 4]; people::SLOTS],
+    pub names: [[u32; 4]; people::SLOTS],
 }
 
 pub fn rgba(c: u32) -> [f32; 4] {
@@ -102,6 +107,11 @@ impl Globals {
     /// Lo que suena (audio.rs).
     pub fn hear(&mut self, h: &audio::Heard) {
         (self.audio, self.beat, self.spectrum, self.wave) = (h.levels, h.beat, h.bands, h.wave);
+    }
+
+    /// Quienes estan (people.rs).
+    pub fn meet(&mut self, f: &people::Folk) {
+        (self.online, self.people, self.names) = (f.online, f.people, f.names);
     }
 
     /// Donde quedo el cover (place.rs).
@@ -283,12 +293,14 @@ mod tests {
     /// El cbuffer mide lo mismo en los dos lados: el ultimo campo cae donde dice HLSL.
     #[test]
     fn globals_match_the_shader() {
-        assert_eq!(std::mem::size_of::<Globals>(), 16 * (6 + 16 + 3 + 2 + 2 + 16 + 2 + 16 + 64 + 3));
+        assert_eq!(std::mem::size_of::<Globals>(), 16 * (6 + 16 + 3 + 2 + 2 + 16 + 2 + 16 + 64 + 3 + 1 + 24 + 24));
         assert_eq!(std::mem::offset_of!(Globals, image_size), 16 * 29);
         assert_eq!(std::mem::offset_of!(Globals, audio), 16 * 45);
         assert_eq!(std::mem::offset_of!(Globals, cover_rect), 16 * 127);
         assert_eq!(std::mem::offset_of!(Globals, cover_on), 16 * 128);
         assert_eq!(std::mem::offset_of!(Globals, cover_col), 16 * 129);
+        assert_eq!(std::mem::offset_of!(Globals, online), 16 * 130);
+        assert_eq!(std::mem::offset_of!(Globals, names), 16 * 155);
         assert_eq!(std::mem::offset_of!(Globals, cell) % 16, 0);
     }
 

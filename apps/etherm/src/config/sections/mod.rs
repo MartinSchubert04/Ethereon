@@ -6,13 +6,14 @@
 pub mod appearance;
 pub mod shell;
 pub mod cover;
+pub mod online;
 pub mod terminal;
 pub mod window;
 
 use super::schema::Setting;
 
 /// Todos los archivos de secciones, en el orden de `--print-config`.
-static FILES: [&[&[Setting]]; 5] = [appearance::SETTINGS, terminal::SETTINGS, window::SETTINGS, shell::SETTINGS, cover::SETTINGS];
+static FILES: [&[&[Setting]]; 6] = [appearance::SETTINGS, terminal::SETTINGS, window::SETTINGS, shell::SETTINGS, cover::SETTINGS, online::SETTINGS];
 
 /// Todas las opciones del registro.
 pub fn all() -> impl Iterator<Item = &'static Setting> {

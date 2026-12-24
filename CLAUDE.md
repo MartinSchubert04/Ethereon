@@ -12,6 +12,7 @@ handing it a credential. Tauri 2 + Svelte 5, with the broker in a separate Rust 
 | How the interface should look | `DESIGN.md` |
 | What each broker module does | header comment of each file in `crates/ethereon-core/src/` |
 | How to debug the interface (debug mode, test copy) | `docs/DEBUG.md` |
+| Covers with friends online (`[online]`, `"people": true`) and their server | `docs/etherm-online.md`, `services/online/README.md` |
 | How to make an Etherm design (cover, animations, shaders over the terminal) without a release | `docs/etherm-designs.md` |
 
 ## Commands
@@ -22,6 +23,7 @@ npm run check   # svelte-check
 npm test -w @ethereon/app   # tests of apps/ethereon/src/lib
 cargo test      # core and app tests
 cargo test -p etherm   # Etherm's (not in the root `cargo test`)
+cargo test -p etherm-online   # the service behind the online covers
 npm run bump 3.23.0          # new Ethereon version, everywhere it lives
 npm run bump etherm 0.23.0   # new Etherm version
 ```

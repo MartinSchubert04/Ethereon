@@ -154,6 +154,15 @@ pub fn dark_menus(dark: bool) {
     }
 }
 
+/// Ahorro de bateria prendido, o la sesion se ve por escritorio remoto: lo que se mueve por adorno se
+/// queda quieto.
+pub fn resting() -> bool {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+    let mut s = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 || (GetSystemPowerStatus(&mut s).is_ok() && s.SystemStatusFlag == 1) }
+}
+
 /// La ventana `hwnd` (o el panel, en modo embed) queda entera detras de la ventana en primer plano de
 /// otro programa que ocupa todo su monitor: un juego en pantalla completa, un video a pantalla
 /// completa. No se ve nada de ella, asi que el overlay no tiene por que dibujar. DXGI no lo avisa

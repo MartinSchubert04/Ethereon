@@ -2874,6 +2874,17 @@ impl App {
         }
     }
 
+    /// Cambio lo que dice la pagina Online (la conexion va por su lado): se arma de nuevo.
+    pub(crate) fn online_status(&mut self) {
+        let Some(d) = self.drawer.as_ref().filter(|d| d.section == Section::Online && d.edit.is_none() && d.popup.is_none()) else { return };
+        let says = crate::online::link::status(&self.cfg.online);
+        let shown = d.rows.iter().find_map(|r| (r.kind == RowKind::Note).then_some(&r.label));
+        if shown.is_some_and(|s| *s != says) && d.search.text.trim().is_empty() {
+            self.refresh_rows();
+            self.render();
+        }
+    }
+
     /// "Move to Live overlay": un cambio mas (se guarda y se deshace como los otros). La fila de
     /// Overlay se va con el (queda en auto); queda elegida la de Live overlay.
     fn overlay_move(&mut self) {
